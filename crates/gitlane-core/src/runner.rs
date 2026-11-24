@@ -102,6 +102,7 @@ impl GitRunner {
         cmd.env_clear();
         cmd.envs(&self.env);
         cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("SSH_ASKPASS_REQUIRE", "never");
         if access == Access::Read {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -273,6 +274,7 @@ mod tests {
         let s = String::from_utf8(read.stdout).unwrap();
         for want in [
             "GIT_TERMINAL_PROMPT=0",
+            "LC_ALL=en_US.UTF-8",
             "SSH_ASKPASS_REQUIRE=never",
             "ARG:color.ui=false",
             "ARG:core.quotepath=false",

@@ -74,7 +74,13 @@ pub fn open_repo(runner: &GitRunner, path: &Path) -> Result<RepoInfo, RepoError>
         return Err(RepoError::Bare(path.to_path_buf()));
     }
 
-    let out = read(&["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+    let out = match read(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]) {
+        Ok(out) => out,
+        Err(GitError::Failed { stderr, .. }) if stderr.contains("must be run in a work tree") => {
+            return Err(RepoError::NotARepo(path.to_path_buf()));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
     let (Some(top), Some(git_dir)) = (lines.next(), lines.next()) else {
@@ -164,6 +170,25 @@ mod tests {
     fn not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
         let err = open_repo(&real_runner(), dir.path()).unwrap_err();
+        assert!(matches!(err, RepoError::NotARepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn not_a_repo_under_foreign_locale() {
+        let mut env: Env = std::env::vars().collect();
+        env.insert("LANG".into(), "vi_VN.UTF-8".into());
+        env.insert("LC_ALL".into(), "de_DE.UTF-8".into());
+        let runner = GitRunner::new(find_git(&env).expect("git"), env);
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_repo(&runner, dir.path()).unwrap_err();
+        assert!(matches!(err, RepoError::NotARepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn opening_inside_git_dir_is_not_a_repo() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a.txt", "a")]);
+        let err = open_repo(&real_runner(), &repo.path().join(".git")).unwrap_err();
         assert!(matches!(err, RepoError::NotARepo(_)), "{err:?}");
     }
 
