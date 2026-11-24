@@ -32,13 +32,25 @@ pub enum EnvError {
 pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, EnvError> {
     let script = "printf \"__GITLANE_ENV_START__\"; /usr/bin/env -0; printf \"__GITLANE_ENV_END__\"";
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new(shell)
-        .args(["-l", "-i", "-c", script])
+    let mut cmd = Command::new(shell);
+    cmd.args(["-l", "-i", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .stderr(Stdio::null());
+    // New session: no controlling terminal, so an interactive shell cannot be
+    // stopped by SIGTTIN/SIGTTOU when Gitlane itself is launched from a tty.
+    // The shell is its own session and group leader, so pid == pgid.
+    // SAFETY: setsid is async-signal-safe and allowed between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd.spawn()?;
     let pgid = child.id() as libc::pid_t;
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
@@ -86,11 +98,13 @@ pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, E
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-    } else if matches!(child.try_wait(), Ok(Some(_))) {
-        exited = true;
     }
+    // Clean exit after the END marker: nothing to kill. Otherwise (timeout, or
+    // still running) always kill the group, even if the shell itself already
+    // exited, since a grandchild may still hold the pipe open.
     if !exited {
-        // SAFETY: plain syscall; the group leader has not been reaped, so pgid is still ours.
+        // SAFETY: plain syscall; the pgid is the shell's pid and is not reused
+        // while group members (or the unreaped leader) remain.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.wait();
     }
@@ -169,8 +183,12 @@ mod tests {
 
     fn fake_shell(dir: &Path, body: &str) -> std::path::PathBuf {
         let p = dir.join("fakesh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS scans a fresh executable on its first exec (slow, queued
+        // system-wide); do it now so timing assertions measure only capture.
+        let st = Command::new(&p).arg("__warm").status().unwrap();
+        assert!(st.success());
         p
     }
 
@@ -249,6 +267,27 @@ sleep 30 &"#,
         let env = capture_login_shell_env(&sh, Duration::from_secs(10)).unwrap();
         assert_eq!(env["FOO"], "bar");
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn capture_runs_shell_in_its_own_session() {
+        let d = tempfile::tempdir().unwrap();
+        let sh = fake_shell(
+            d.path(),
+            r#"printf '__GITLANE_ENV_START__STAT=%s\0__GITLANE_ENV_END__' "$(ps -o stat= -p $$)""#,
+        );
+        let env = capture_login_shell_env(&sh, Duration::from_secs(5)).unwrap();
+        assert!(env["STAT"].contains('s'), "not a session leader: {:?}", env["STAT"]);
+    }
+
+    /// Manual: `script -q /dev/null cargo test -p gitlane-core real_zsh -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_zsh_under_pty() {
+        let t = Instant::now();
+        let r = capture_login_shell_env(Path::new("/bin/zsh"), Duration::from_secs(5));
+        println!("real zsh: {:?} in {:?}", r.as_ref().map(|e| e.len()), t.elapsed());
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]

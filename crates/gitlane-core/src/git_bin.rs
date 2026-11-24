@@ -91,8 +91,10 @@ mod tests {
 
     fn stub_git(dir: &Path, version_line: &str) -> PathBuf {
         let p = dir.join("git");
-        std::fs::write(&p, format!("#!/bin/sh\necho '{version_line}'\n")).unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\necho '{version_line}'\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Absorb macOS's slow first-exec scan of fresh executables.
+        assert!(std::process::Command::new(&p).arg("__warm").status().unwrap().success());
         p
     }
 

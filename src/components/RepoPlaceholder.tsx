@@ -5,7 +5,7 @@ export function headText(head: HeadState): string {
     case "Branch":
       return head.name;
     case "Detached":
-      return `detached at ${head.sha}`;
+      return `detached at ${head.sha.slice(0, 7)}`;
     case "Unborn":
       return `${head.name} (no commits yet)`;
   }

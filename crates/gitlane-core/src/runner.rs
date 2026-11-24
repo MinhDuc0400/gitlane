@@ -228,8 +228,10 @@ mod tests {
     fn stub_runner(body: &str, env: Env) -> (tempfile::TempDir, GitRunner) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("git");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Absorb macOS's slow first-exec scan of fresh executables.
+        assert!(std::process::Command::new(&path).arg("__warm").status().unwrap().success());
         let git = GitBinary { path, version: (2, 51, 0) };
         (dir, GitRunner::new(git, env))
     }

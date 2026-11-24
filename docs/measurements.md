@@ -12,7 +12,7 @@ only `~/code/team-repo` open and idle, total <= 1/3 of GitKraken and <= 300 MB; 
 
 ## Phase 0 baseline
 
-Date: 2026-11-24. Git sha: 64b4e83 (script re-run with peak capture; app code unchanged since 97860ca). Debug build (`pnpm tauri build --debug`), settle 60 s.
+Date: 2026-11-24. Git sha: d69bf81 (commit of the measured build and measurement script; app code unchanged since 97860ca). Debug build (`pnpm tauri build --debug`), settle 60 s.
 Phase 0 has no target to meet.
 
 Gitlane on `~/code/team-repo`:

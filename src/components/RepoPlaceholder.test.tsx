@@ -9,6 +9,7 @@ afterEach(cleanup);
 test("headText formats each state", () => {
   expect(headText({ kind: "Branch", name: "main" })).toBe("main");
   expect(headText({ kind: "Detached", sha: "1a2b3c4" })).toBe("detached at 1a2b3c4");
+  expect(headText({ kind: "Detached", sha: "1a2b3c4d5e6f7081920a" })).toBe("detached at 1a2b3c4");
   expect(headText({ kind: "Unborn", name: "main" })).toBe("main (no commits yet)");
 });
 
