@@ -36,6 +36,8 @@ pub struct GenSummary {
     pub merges: usize,
     pub remote_branches: usize,
     pub local_branches: usize,
+    pub max_open_branches: usize,
+    pub max_closed_branch_len: usize,
 }
 
 /// xorshift64* PRNG.
@@ -64,11 +66,12 @@ struct OpenBranch {
     tip: usize,
     made: usize,
     target: usize,
+    synced: usize,
 }
 
 const EPOCH: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 const IDENT: &str = "Gitlane Synth <synth@example.com>";
-const MIN_OPEN: usize = 6;
+const MIN_OPEN: usize = 8;
 const MAX_OPEN: usize = 12;
 const TMP_REF: &str = "refs/gen/tmp";
 
@@ -185,82 +188,61 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
 
     let mut main_tip = s.commit("refs/heads/main", &[], "root commit\n", true)?;
     commits += 1;
+    let mut max_open = 0usize;
+    let mut max_closed_len = 0usize;
 
     while commits < opts.commits {
         let deficit = opts.merge_ratio * (commits as f64 + 1.0) - merges as f64;
+        let behind = deficit >= 0.5;
         let finished: Vec<usize> = (0..open.len())
             .filter(|&i| open[i].made >= open[i].target)
             .collect();
         let unfinished: Vec<usize> = (0..open.len())
             .filter(|&i| open[i].made < open[i].target)
             .collect();
-        let behind = deficit >= 0.5;
+        let syncable: Vec<usize> = (0..open.len())
+            .filter(|&i| open[i].synced != main_tip)
+            .collect();
+        let r = s.rng.below(100);
 
-        #[derive(PartialEq)]
-        enum Act {
-            Merge,
-            Start,
-            Advance,
-            Main,
-        }
-        let act = if behind {
-            if !finished.is_empty() {
-                Act::Merge
-            } else if open.len() < MAX_OPEN || unfinished.is_empty() {
-                Act::Start
-            } else {
-                Act::Advance
-            }
+        if open.len() < MIN_OPEN || (!behind && r >= 15 && r < 25 && open.len() < MAX_OPEN) {
+            // Start a new branch (its first commit counts).
+            let target = match s.rng.below(100) {
+                0..=39 => 1 + s.rng.below(3),
+                40..=79 => 4 + s.rng.below(7),
+                _ => 11 + s.rng.below(10),
+            };
+            let name = format!("feature/b{branch_id}");
+            branch_id += 1;
+            let tip = s.commit(TMP_REF, &[main_tip], &format!("{name}: change 1\n"), true)?;
+            open.push(OpenBranch { name, tip, made: 1, target, synced: main_tip });
+            max_open = max_open.max(open.len());
+        } else if behind && !finished.is_empty() && (r < 50 || syncable.is_empty()) {
+            // PR merge: branch -> main, closing the branch.
+            let i = finished[s.rng.below(finished.len())];
+            let b = open.swap_remove(i);
+            let msg = format!("Merge branch '{}'\n", b.name);
+            main_tip = s.commit("refs/heads/main", &[main_tip, b.tip], &msg, false)?;
+            merges += 1;
+            max_closed_len = max_closed_len.max(b.made);
+            merged.push((b.name, b.tip));
+        } else if behind && !syncable.is_empty() {
+            // Sync merge: main -> open branch, branch stays open.
+            let i = syncable[s.rng.below(syncable.len())];
+            let b = &mut open[i];
+            let msg = format!("Merge main into '{}'\n", b.name);
+            b.tip = s.commit(TMP_REF, &[b.tip, main_tip], &msg, false)?;
+            b.synced = main_tip;
+            merges += 1;
+        } else if r < 15 || unfinished.is_empty() {
+            let msg = format!("main: change {commits}\n");
+            main_tip = s.commit("refs/heads/main", &[main_tip], &msg, true)?;
         } else {
-            let r = s.rng.below(100);
-            if r < 20 {
-                Act::Main
-            } else if open.len() < MIN_OPEN || (r < 40 && open.len() < MAX_OPEN) {
-                Act::Start
-            } else if !unfinished.is_empty() {
-                Act::Advance
-            } else if open.len() < MAX_OPEN {
-                Act::Start
-            } else {
-                Act::Main
-            }
-        };
-
-        match act {
-            Act::Merge => {
-                let i = finished[s.rng.below(finished.len())];
-                let b = open.swap_remove(i);
-                let msg = format!("Merge branch '{}'\n", b.name);
-                main_tip = s.commit("refs/heads/main", &[main_tip, b.tip], &msg, false)?;
-                merges += 1;
-                merged.push((b.name, b.tip));
-            }
-            Act::Start => {
-                let target = if behind {
-                    1
-                } else {
-                    match s.rng.below(100) {
-                        0..=59 => 1,
-                        60..=89 => 2 + s.rng.below(4),
-                        _ => 6 + s.rng.below(15),
-                    }
-                };
-                let name = format!("feature/b{branch_id}");
-                branch_id += 1;
-                let tip = s.commit(TMP_REF, &[main_tip], &format!("{name}: change 1\n"), true)?;
-                open.push(OpenBranch { name, tip, made: 1, target });
-            }
-            Act::Advance => {
-                let i = unfinished[s.rng.below(unfinished.len())];
-                let b = &mut open[i];
-                b.made += 1;
-                let msg = format!("{}: change {}\n", b.name, b.made);
-                b.tip = s.commit(TMP_REF, &[b.tip], &msg, true)?;
-            }
-            Act::Main => {
-                let msg = format!("main: change {commits}\n");
-                main_tip = s.commit("refs/heads/main", &[main_tip], &msg, true)?;
-            }
+            let i = unfinished[s.rng.below(unfinished.len())];
+            let b = &mut open[i];
+            b.made += 1;
+            let msg = format!("{}: change {}\n", b.name, b.made);
+            b.tip = s.commit(TMP_REF, &[b.tip], &msg, true)?;
         }
         commits += 1;
     }
@@ -301,6 +283,8 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
         merges,
         remote_branches: remote.len() + 1,
         local_branches: local,
+        max_open_branches: max_open,
+        max_closed_branch_len: max_closed_len,
     })
 }
 
@@ -341,12 +325,14 @@ fn main() {
     };
     match generate(&opts, Path::new("git")) {
         Ok(s) => println!(
-            "generated {}: commits={} merges={} remote_branches={} local_branches={}",
+            "generated {}: commits={} merges={} remote_branches={} local_branches={} max_open={} max_closed_len={}",
             opts.out.display(),
             s.commits,
             s.merges,
             s.remote_branches,
-            s.local_branches
+            s.local_branches,
+            s.max_open_branches,
+            s.max_closed_branch_len
         ),
         Err(e) => {
             eprintln!("error: {e}");
@@ -368,8 +354,8 @@ mod tests {
     fn gen(dir: &Path) -> GenSummary {
         let opts = GenOpts {
             out: dir.join("repo"),
-            commits: 500,
-            branches: 20,
+            commits: 2000,
+            branches: 40,
             seed: 7,
             ..GenOpts::default()
         };
@@ -381,16 +367,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let summary = gen(tmp.path());
         let repo = tmp.path().join("repo");
-        assert_eq!(git_out(&repo, &["rev-list", "--all", "--count"]), "500");
+        assert_eq!(git_out(&repo, &["rev-list", "--all", "--count"]), "2000");
         let merges: usize = git_out(&repo, &["rev-list", "--all", "--merges", "--count"])
             .parse()
             .unwrap();
-        assert!((125..=225).contains(&merges), "merges={merges}");
-        assert_eq!(summary.commits, 500);
+        assert!((500..=900).contains(&merges), "merges={merges}");
+        assert_eq!(summary.commits, 2000);
         assert_eq!(summary.merges, merges);
         let remotes = git_out(&repo, &["for-each-ref", "refs/remotes/origin"]);
         assert!(remotes.lines().count() >= 1);
         assert_eq!(remotes.lines().count(), summary.remote_branches);
+        assert!(summary.max_open_branches >= 6, "{summary:?}");
+        assert!(summary.max_closed_branch_len >= 5, "{summary:?}");
+        let graph = git_out(&repo, &["log", "--graph", "--oneline", "--all"]);
+        let cols = graph
+            .lines()
+            .map(|l| {
+                l.chars()
+                    .take_while(|c| !c.is_alphanumeric())
+                    .filter(|c| matches!(c, '*' | '|'))
+                    .count()
+            })
+            .max()
+            .unwrap();
+        assert!(cols >= 4, "max graph columns {cols}");
         git_out(&repo, &["fsck", "--no-progress"]);
 
         let tmp2 = tempfile::tempdir().unwrap();
