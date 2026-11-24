@@ -8,7 +8,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
@@ -30,32 +31,84 @@ pub enum EnvError {
 /// The child is killed if it does not finish within `timeout`.
 pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, EnvError> {
     let script = "printf \"__GITLANE_ENV_START__\"; /usr/bin/env -0; printf \"__GITLANE_ENV_END__\"";
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new(shell)
         .args(["-l", "-i", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
+    let pgid = child.id() as libc::pid_t;
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = mpsc::channel();
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel::<std::io::Result<()>>();
+    let reader_buf = Arc::clone(&buf);
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout.read_to_end(&mut buf).map(|_| buf);
-        let _ = tx.send(res);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(()));
+                    return;
+                }
+                Ok(n) => {
+                    let mut b = reader_buf.lock().unwrap();
+                    b.extend_from_slice(&chunk[..n]);
+                    if complete(&b) {
+                        let _ = tx.send(Ok(()));
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
     });
 
-    // Not joined on timeout: a grandchild may keep the pipe open after the kill.
+    // Not joined: the reader exits on END marker/EOF, or when the pipe closes after the kill.
     let received = rx.recv_timeout(timeout);
-    // Ensure the shell is gone and reaped in every case.
-    let _ = child.kill();
-    let _ = child.wait();
 
+    // Give a well-behaved shell a moment to exit on its own; if it is still
+    // running (timeout, or lingering after the END marker) kill its whole
+    // process group so no grandchild keeps our pipe open.
+    let mut exited = false;
+    if received.is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else if matches!(child.try_wait(), Ok(Some(_))) {
+        exited = true;
+    }
+    if !exited {
+        // SAFETY: plain syscall; the group leader has not been reaped, so pgid is still ours.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+
+    let parsed = parse_env_output(&buf.lock().unwrap());
     match received {
-        Ok(Ok(bytes)) => parse_env_output(&bytes).ok_or(EnvError::MarkersNotFound),
         Ok(Err(e)) => Err(EnvError::Io(e)),
-        Err(RecvTimeoutError::Timeout) => Err(EnvError::Timeout),
-        Err(RecvTimeoutError::Disconnected) => Err(EnvError::MarkersNotFound),
+        Ok(Ok(())) => parsed.ok_or(EnvError::MarkersNotFound),
+        // Timed out: still use the output if both markers arrived.
+        Err(RecvTimeoutError::Timeout) => parsed.ok_or(EnvError::Timeout),
+        Err(RecvTimeoutError::Disconnected) => parsed.ok_or(EnvError::MarkersNotFound),
+    }
+}
+
+fn complete(bytes: &[u8]) -> bool {
+    match find(bytes, START) {
+        Some(i) => find(&bytes[i + START.len()..], END).is_some(),
+        None => false,
     }
 }
 
@@ -113,7 +166,6 @@ pub fn launch_env() -> Env {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
 
     fn fake_shell(dir: &Path, body: &str) -> std::path::PathBuf {
         let p = dir.join("fakesh");
@@ -148,13 +200,38 @@ mod tests {
         assert_eq!(env["PATH"], "/x");
     }
 
+    fn pid_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
     #[test]
     fn capture_times_out_and_falls_back() {
         let d = tempfile::tempdir().unwrap();
-        let sh = fake_shell(d.path(), "sleep 30");
+        let pidfile = d.path().join("pid");
+        let sh = fake_shell(
+            d.path(),
+            &format!("sleep 30 &\necho $! > {}\nwait", pidfile.display()),
+        );
         let t = Instant::now();
-        let r = capture_login_shell_env(&sh, Duration::from_millis(200));
+        let r = capture_login_shell_env(&sh, Duration::from_millis(1500));
         assert!(matches!(r, Err(EnvError::Timeout)), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!pid_alive(pid), "grandchild sleep still alive");
+    }
+
+    #[test]
+    fn capture_returns_at_end_marker_even_if_pipe_held_open() {
+        let d = tempfile::tempdir().unwrap();
+        let sh = fake_shell(
+            d.path(),
+            r#"printf '__GITLANE_ENV_START__FOO=bar\0__GITLANE_ENV_END__'
+sleep 30 &"#,
+        );
+        let t = Instant::now();
+        let env = capture_login_shell_env(&sh, Duration::from_secs(5)).unwrap();
+        assert_eq!(env["FOO"], "bar");
         assert!(t.elapsed() < Duration::from_secs(1));
     }
 
