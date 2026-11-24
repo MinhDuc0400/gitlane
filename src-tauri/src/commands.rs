@@ -1,10 +1,10 @@
-use crate::state::{open_tab, restore, restore_failed, TabsView};
+use crate::state::{apply_cli_once, apply_open, open_info, restore, restore_failed, TabsView};
 use gitlane_core::env::launch_env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::{save_tabs, SavedTabs};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tauri::State;
 
 /// Built once (login-shell env + git lookup); the error is the message shown on every tab.
@@ -15,20 +15,39 @@ pub static RUNNER: LazyLock<Result<GitRunner, String>> = LazyLock::new(|| {
 });
 
 pub struct AppState {
+    /// Every mutation (apply + persist) happens inside this lock, on the current state.
     pub saved: Mutex<SavedTabs>,
     pub file: PathBuf,
-    /// Positional CLI path, applied by the first `get_tabs` (after the runner is ready).
-    pub pending_cli: Mutex<Option<String>>,
-    /// Serializes writes: the UI may issue overlapping commands (e.g. StrictMode double effects).
-    pub save_lock: Mutex<()>,
+    /// Positional CLI path; consumed exactly once by `init`.
+    pub cli: Mutex<Option<String>>,
 }
 
 impl AppState {
     fn persist(&self, saved: &SavedTabs) {
-        let _guard = self.save_lock.lock().unwrap();
         if let Err(e) = save_tabs(&self.file, saved) {
             log::warn!("could not save tabs to {}: {e}", self.file.display());
         }
+    }
+
+    /// Every command calls this first (on a blocking thread): waits for RUNNER, then applies
+    /// the CLI path once. Later calls are no-ops.
+    fn init(&self) {
+        match &*RUNNER {
+            Ok(runner) => {
+                apply_cli_once(&self.cli, runner, &self.saved, &|s| self.persist(s));
+            }
+            Err(_) => {
+                self.cli.lock().unwrap().take();
+            }
+        }
+    }
+
+    /// Mutate the current state and persist, in one critical section; returns a snapshot.
+    fn mutate(&self, f: impl FnOnce(&mut SavedTabs)) -> SavedTabs {
+        let mut s = self.saved.lock().unwrap();
+        f(&mut s);
+        self.persist(&s);
+        s.clone()
     }
 }
 
@@ -46,58 +65,47 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn get_tabs(state: State<'_, AppState>) -> Result<TabsView, String> {
-    let cli = state.pending_cli.lock().unwrap().take();
-    let has_cli = cli.is_some();
-    let mut saved = state.saved.lock().unwrap().clone();
-    let (v, saved) = blocking(move || {
-        if let (Some(arg), Ok(runner)) = (cli, &*RUNNER) {
-            if let Err(e) = open_tab(runner, &mut saved, Path::new(&arg)) {
-                log::warn!("ignoring CLI path {arg}: {e}");
-            }
-        }
-        Ok((view(&saved), saved))
+pub async fn get_tabs(state: State<'_, Arc<AppState>>) -> Result<TabsView, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.init();
+        let saved = st.saved.lock().unwrap().clone();
+        Ok(view(&saved))
     })
-    .await?;
-    if has_cli {
-        state.persist(&saved);
-        *state.saved.lock().unwrap() = saved;
-    }
-    Ok(v)
+    .await
 }
 
 #[tauri::command]
-pub async fn open_repo_tab(state: State<'_, AppState>, path: String) -> Result<TabsView, String> {
-    let runner = RUNNER.as_ref().map_err(|e| e.clone());
-    let mut saved = state.saved.lock().unwrap().clone();
-    let (view, saved) = blocking(move || {
-        let v = open_tab(runner?, &mut saved, Path::new(&path))?;
-        Ok((v, saved))
+pub async fn open_repo_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<TabsView, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.init();
+        let runner = RUNNER.as_ref().map_err(|e| e.clone())?;
+        let info = open_info(runner, Path::new(&path))?; // slow, outside the lock
+        let saved = st.mutate(|s| apply_open(s, info));
+        Ok(view(&saved))
     })
-    .await?;
-    state.persist(&saved);
-    *state.saved.lock().unwrap() = saved;
-    Ok(view)
+    .await
 }
 
 #[tauri::command]
-pub async fn close_tab(state: State<'_, AppState>, index: usize) -> Result<TabsView, String> {
-    let saved = {
-        let mut s = state.saved.lock().unwrap();
-        s.close(index);
-        state.persist(&s);
-        s.clone()
-    };
-    blocking(move || Ok(view(&saved))).await
+pub async fn close_tab(state: State<'_, Arc<AppState>>, index: usize) -> Result<TabsView, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.init();
+        let saved = st.mutate(|s| s.close(index));
+        Ok(view(&saved))
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn set_active_tab(state: State<'_, AppState>, index: usize) -> Result<TabsView, String> {
-    let saved = {
-        let mut s = state.saved.lock().unwrap();
-        s.set_active(index);
-        state.persist(&s);
-        s.clone()
-    };
-    blocking(move || Ok(view(&saved))).await
+pub async fn set_active_tab(state: State<'_, Arc<AppState>>, index: usize) -> Result<TabsView, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.init();
+        let saved = st.mutate(|s| s.set_active(index));
+        Ok(view(&saved))
+    })
+    .await
 }

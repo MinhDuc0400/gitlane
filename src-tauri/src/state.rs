@@ -5,6 +5,7 @@ use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::SavedTabs;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Serialize, Debug)]
 pub struct TabView {
@@ -42,11 +43,44 @@ pub fn restore_failed(saved: &SavedTabs, message: &str) -> TabsView {
     TabsView { tabs, active: saved.active }
 }
 
-/// Open `path` (any folder inside a repo), dedupe on the repo root, and activate it.
-pub fn open_tab(runner: &GitRunner, saved: &mut SavedTabs, path: &Path) -> Result<TabsView, String> {
-    let info = open_repo(runner, path).map_err(|e| e.to_string())?;
+/// Validate `path` (any folder inside a repo). Slow: call without holding the state lock.
+pub fn open_info(runner: &GitRunner, path: &Path) -> Result<RepoInfo, String> {
+    open_repo(runner, path).map_err(|e| e.to_string())
+}
+
+/// Activate (adding if needed) the tab for `info`, deduping on the repo root.
+/// Cheap: apply it to the *current* state inside the same critical section as the save.
+pub fn apply_open(saved: &mut SavedTabs, info: RepoInfo) {
     saved.add_or_activate(info.root);
+}
+
+/// Open and apply in one go (used by tests).
+#[cfg(test)]
+pub fn open_tab(runner: &GitRunner, saved: &mut SavedTabs, path: &Path) -> Result<TabsView, String> {
+    apply_open(saved, open_info(runner, path)?);
     Ok(restore(runner, saved))
+}
+
+/// Apply the startup CLI path exactly once. The `cli` lock is held for the whole operation, so
+/// concurrent callers wait for it and then find nothing left to do. Returns true if it ran.
+/// `persist` is called while the `saved` lock is held.
+pub fn apply_cli_once(
+    cli: &Mutex<Option<String>>,
+    runner: &GitRunner,
+    saved: &Mutex<SavedTabs>,
+    persist: &dyn Fn(&SavedTabs),
+) -> bool {
+    let mut guard = cli.lock().unwrap();
+    let Some(arg) = guard.take() else { return false };
+    match open_info(runner, Path::new(&arg)) {
+        Ok(info) => {
+            let mut s = saved.lock().unwrap();
+            apply_open(&mut s, info);
+            persist(&s);
+        }
+        Err(e) => log::warn!("ignoring CLI path {arg}: {e}"),
+    }
+    true
 }
 
 #[cfg(test)]
@@ -106,5 +140,55 @@ mod tests {
         let saved = SavedTabs { paths: vec!["/a".into(), "/b".into()], active: Some(0) };
         let v = restore_failed(&saved, "no git");
         assert!(v.tabs.iter().all(|t| t.error.as_deref() == Some("no git")));
+    }
+
+    #[test]
+    fn apply_open_preserves_concurrent_close() {
+        let a = TestRepo::new();
+        a.commit("1", &[("a", "a")]);
+        let b = TestRepo::new();
+        b.commit("1", &[("a", "a")]);
+        let c = TestRepo::new();
+        c.commit("1", &[("a", "a")]);
+        let runner = real_runner();
+        let canon = |r: &TestRepo| std::fs::canonicalize(r.path()).unwrap();
+        let mut state = SavedTabs::default();
+        open_tab(&runner, &mut state, a.path()).unwrap();
+        open_tab(&runner, &mut state, b.path()).unwrap();
+        // Open of C is computed (slowly) against the older snapshot...
+        let info_c = open_info(&runner, c.path()).unwrap();
+        // ...meanwhile A is closed on the current state.
+        state.close(0);
+        apply_open(&mut state, info_c);
+        assert_eq!(state.paths, vec![canon(&b), canon(&c)]);
+        assert_eq!(state.active, Some(1));
+    }
+
+    #[test]
+    fn cli_applies_once_even_if_invoked_twice() {
+        let repo = TestRepo::new();
+        repo.commit("1", &[("a", "a")]);
+        let runner = real_runner();
+        let cli = Mutex::new(Some(repo.path().to_string_lossy().into_owned()));
+        let saved = Mutex::new(SavedTabs::default());
+        let saves = std::sync::atomic::AtomicUsize::new(0);
+        let persist = |_: &SavedTabs| {
+            saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        assert!(apply_cli_once(&cli, &runner, &saved, &persist));
+        // user closes it; a second init must not resurrect it
+        saved.lock().unwrap().close(0);
+        assert!(!apply_cli_once(&cli, &runner, &saved, &persist));
+        assert!(saved.lock().unwrap().paths.is_empty());
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bad_cli_path_is_consumed_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Mutex::new(Some(dir.path().to_string_lossy().into_owned()));
+        let saved = Mutex::new(SavedTabs::default());
+        assert!(apply_cli_once(&cli, &real_runner(), &saved, &|_| panic!("no save")));
+        assert!(!apply_cli_once(&cli, &real_runner(), &saved, &|_| panic!("no save")));
     }
 }

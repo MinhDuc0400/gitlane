@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { closeTab, getTabs, openRepoTab, setActiveTab } from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
@@ -12,11 +12,18 @@ export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
   const [error, setError] = useState<string | null>(null);
 
+  const latest = useRef(0);
+
+  // Only the most recently started request may update the UI; older, slower ones are dropped.
   const run = useCallback(async (action: () => Promise<TabsView>) => {
+    const id = ++latest.current;
     try {
-      setView(await action());
+      const next = await action();
+      if (id !== latest.current) return;
+      setView(next);
+      setError(null);
     } catch (e) {
-      setError(message(e));
+      if (id === latest.current) setError(message(e));
     }
   }, []);
 
@@ -25,8 +32,12 @@ export default function App() {
   }, [run]);
 
   const onAdd = async () => {
-    const picked = await open({ directory: true, multiple: false });
-    if (typeof picked === "string") await run(() => openRepoTab(picked));
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked === "string") await run(() => openRepoTab(picked));
+    } catch (e) {
+      setError(message(e));
+    }
   };
 
   const current = view.active !== null ? view.tabs[view.active] : undefined;
