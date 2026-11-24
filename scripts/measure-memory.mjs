@@ -7,13 +7,15 @@ import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { sumMB, totalsFromFootprintJson } from "./lib/footprint.mjs";
+import { sumMB, sumPeakMB, totalsFromFootprintJson } from "./lib/footprint.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+class Fail extends Error {}
+
+// Throws (never process.exit) so every `finally` cleanup runs; main() sets the exit code.
 function fail(msg) {
-  console.error(`error: ${msg}`);
-  process.exit(1);
+  throw new Fail(msg);
 }
 
 function parseArgs(argv) {
@@ -93,13 +95,15 @@ function report(label, rows, targetPids) {
   }
   if (rows.length === 0) fail(`no processes measured for ${label}`);
   console.log(`\n${label}`);
-  console.log("pid".padEnd(8) + "name".padEnd(48) + "MB".padStart(10));
+  console.log("pid".padEnd(8) + "name".padEnd(48) + "MB".padStart(10) + "PEAK MB".padStart(10));
   for (const r of [...rows].sort((a, b) => b.bytes - a.bytes)) {
     console.log(
-      String(r.pid).padEnd(8) + r.name.slice(0, 46).padEnd(48) + (r.bytes / 1048576).toFixed(1).padStart(10),
+      String(r.pid).padEnd(8) + r.name.slice(0, 46).padEnd(48) + (r.bytes / 1048576).toFixed(1).padStart(10) +
+        (r.peakBytes / 1048576).toFixed(1).padStart(10),
     );
   }
   console.log(`TOTAL ${sumMB(rows)} MB (${rows.length} processes)`);
+  console.log(`PEAK TOTAL ${sumPeakMB(rows)} MB (upper bound: sum of per-process peaks, which may not coincide)`);
 }
 
 async function runGitlane(opts) {
@@ -117,14 +121,24 @@ async function runGitlane(opts) {
   });
   let exited = false;
   child.on("exit", () => (exited = true));
-  child.on("error", (e) => fail(`could not launch ${binary}: ${e.message}`));
+  // Spawn failure and SIGINT/SIGTERM both reject this, so the finally below always cleans up.
+  const interrupt = new Promise((_, reject) => {
+    child.on("error", (e) => {
+      exited = true;
+      reject(new Fail(`could not launch ${binary}: ${e.message}`));
+    });
+    for (const sig of ["SIGINT", "SIGTERM"]) {
+      process.once(sig, () => reject(new Fail(`interrupted by ${sig}`)));
+    }
+  });
+  interrupt.catch(() => {});
 
   try {
     console.log(`launched pid ${child.pid}; settling ${opts.settle}s ...`);
     console.error(
       "warning: other apps starting WebKit views during the settle window could be miscounted.",
     );
-    await sleep(opts.settle * 1000);
+    await Promise.race([sleep(opts.settle * 1000), interrupt]);
     if (exited) fail("app exited before measurement");
 
     const procs = listProcesses();
@@ -156,7 +170,16 @@ function runGitkraken() {
   report("GitKraken", measure(pids), pids);
 }
 
-const opts = parseArgs(process.argv.slice(2));
-if (opts.mode === "gitlane") await runGitlane(opts);
-else if (opts.mode === "gitkraken") runGitkraken();
-else fail("usage: measure-memory.mjs gitlane|gitkraken [...]");
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.mode === "gitlane") await runGitlane(opts);
+  else if (opts.mode === "gitkraken") runGitkraken();
+  else fail("usage: measure-memory.mjs gitlane|gitkraken [...]");
+}
+
+try {
+  await main();
+} catch (e) {
+  console.error(`error: ${e instanceof Fail ? e.message : (e?.stack ?? e)}`);
+  process.exitCode = 1;
+}

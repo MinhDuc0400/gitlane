@@ -12,18 +12,22 @@ only `~/code/team-repo` open and idle, total <= 1/3 of GitKraken and <= 300 MB; 
 
 ## Phase 0 baseline
 
-Date: 2026-11-24. Git sha: 97860ca. Debug build (`pnpm tauri build --debug`), settle 60 s.
+Date: 2026-11-24. Git sha: 64b4e83 (script re-run with peak capture; app code unchanged since 97860ca). Debug build (`pnpm tauri build --debug`), settle 60 s.
 Phase 0 has no target to meet.
 
 Gitlane on `~/code/team-repo`:
 
-| pid   | process                     | MB   |
-|-------|-----------------------------|------|
-| 37292 | com.apple.WebKit.WebContent | 53.1 |
-| 37288 | gitlane                     | 25.0 |
-| 37290 | com.apple.WebKit.GPU        | 15.4 |
-| 37291 | com.apple.WebKit.Networking | 6.1  |
-| **TOTAL** |                         | **99.7** |
+| pid   | process                     | MB   | PEAK MB |
+|-------|-----------------------------|------|---------|
+| 41050 | com.apple.WebKit.WebContent | 31.7 | 54.6    |
+| 41047 | gitlane                     | 24.0 | 25.2    |
+| 41048 | com.apple.WebKit.GPU        | 11.2 | 70.5    |
+| 41049 | com.apple.WebKit.Networking | 5.4  | 7.2     |
+| **TOTAL** |                         | **72.2** | |
+| **PEAK TOTAL** (upper bound: sum of per-process peaks, may not coincide) | | | **157.6** |
+
+Run-to-run variance is large at this size: an earlier identical run gave TOTAL 99.7 MB
+(WebContent 53.1). Peaks are footprint's `phys_footprint_peak` since each process started.
 
 GitKraken (repos open: unknown — not a like-for-like comparison; re-measure with only
 team-repo open): TOTAL **1200.4 MB** over 9 processes (largest: one Renderer at 750.3 MB,
