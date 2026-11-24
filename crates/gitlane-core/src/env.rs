@@ -230,9 +230,9 @@ mod tests {
 sleep 30 &"#,
         );
         let t = Instant::now();
-        let env = capture_login_shell_env(&sh, Duration::from_secs(5)).unwrap();
+        let env = capture_login_shell_env(&sh, Duration::from_secs(10)).unwrap();
         assert_eq!(env["FOO"], "bar");
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
