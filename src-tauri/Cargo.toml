@@ -24,3 +24,7 @@ tauri = { version = "2.12.7", features = [] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 gitlane-core = { path = "../crates/gitlane-core" }
+
+[dev-dependencies]
+gitlane-core = { path = "../crates/gitlane-core", features = ["testutil"] }
+tempfile = "3"

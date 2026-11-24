@@ -6,3 +6,4 @@ pub mod runner;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 pub mod repo;
+pub mod tabs;

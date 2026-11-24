@@ -1,0 +1,19 @@
+:root { color-scheme: dark; }
+html, body, #root { height: 100%; margin: 0; }
+body { background: #1b1d23; color: #d7dae0; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+.app { display: flex; flex-direction: column; height: 100%; }
+.tab-strip { display: flex; background: #14161a; border-bottom: 1px solid #2a2d35; overflow-x: auto; }
+.tab { display: flex; align-items: center; border-right: 1px solid #2a2d35; }
+.tab.active { background: #1b1d23; box-shadow: inset 0 2px 0 #4c8dff; }
+.tab-label { padding: 8px 6px 8px 14px; }
+.tab-close { padding: 8px 10px 8px 4px; color: #7d8390; }
+.tab-close:hover { color: #fff; }
+.tab-add { padding: 8px 14px; font-size: 16px; }
+.banner { display: flex; justify-content: space-between; gap: 12px; padding: 8px 14px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
+main { flex: 1; padding: 24px; overflow: auto; }
+.repo-body h2 { margin: 0 0 4px; }
+.path { color: #7d8390; font-family: ui-monospace, Menlo, monospace; }
+.head { color: #7fd4a0; }
+.repo-body.error { color: #ffb3b8; }
+.empty { color: #7d8390; }
