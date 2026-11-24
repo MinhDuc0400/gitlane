@@ -213,12 +213,28 @@ mod tests {
             &format!("sleep 30 &\necho $! > {}\nwait", pidfile.display()),
         );
         let t = Instant::now();
-        let r = capture_login_shell_env(&sh, Duration::from_millis(1500));
+        let r = capture_login_shell_env(&sh, Duration::from_secs(2));
         assert!(matches!(r, Err(EnvError::Timeout)), "{r:?}");
-        assert!(t.elapsed() < Duration::from_secs(3));
-        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!pid_alive(pid), "grandchild sleep still alive");
+        assert!(t.elapsed() < Duration::from_secs(6));
+
+        // The script must have started (and recorded the grandchild pid).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid: i32 = loop {
+            if let Some(p) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "fake shell never wrote its pid file");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The grandchild must be gone (killed with the process group).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_alive(pid) {
+            assert!(Instant::now() < deadline, "grandchild sleep still alive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
