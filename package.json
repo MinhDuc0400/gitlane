@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests",
+    "measure": "node scripts/measure-memory.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2",
