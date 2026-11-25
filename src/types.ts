@@ -180,6 +180,8 @@ export interface SidePanelData {
   tags: TagRef[];
   stashes: StashEntry[];
   worktrees: Worktree[];
+  /** One message per section that failed to load (that section is empty). */
+  errors: string[];
 }
 
 // ---- Working copy (Phase 2) ----

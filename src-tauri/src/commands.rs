@@ -376,7 +376,7 @@ fn runner() -> Result<&'static GitRunner, String> {
 
 #[tauri::command]
 pub async fn side_panel(root: String) -> Result<SidePanelData, String> {
-    blocking(move || refs::side_panel(runner()?, Path::new(&root)).map_err(|e| e.to_string())).await
+    blocking(move || Ok(refs::side_panel(runner()?, Path::new(&root)))).await
 }
 
 #[tauri::command]

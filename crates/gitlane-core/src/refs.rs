@@ -61,6 +61,8 @@ pub struct SidePanelData {
     pub tags: Vec<TagRef>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<Worktree>,
+    /// One message per section that failed to load (that section is empty); empty when all loaded.
+    pub errors: Vec<String>,
 }
 
 /// `%(upstream:track,nobracket)`: `"ahead 3, behind 2"` → (3, 2, false); `"gone"` → (0, 0, true).
@@ -176,14 +178,34 @@ fn worktrees(runner: &GitRunner, root: &Path) -> Result<Vec<Worktree>, GitError>
     Ok(list)
 }
 
-pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitError> {
+/// Loads every section it can. A section whose git command fails is left empty and its error
+/// (git's, verbatim, prefixed with the section) goes to `errors`, so one broken part of a repo
+/// (a corrupt stash ref, an unreadable worktree) does not blank the rest of the panel.
+pub fn side_panel(runner: &GitRunner, root: &Path) -> SidePanelData {
     let mut data = SidePanelData::default();
+    let mut errors = Vec::new();
+    let mut keep = |section: &str, r: Result<(), GitError>| {
+        if let Err(e) = r {
+            errors.push(format!("{section}: {e}"));
+        }
+    };
+    keep("Branches", branches(runner, root, &mut data));
+    keep("Tags", tags(runner, root, &mut data));
+    keep("Stashes", stash_list(runner, root).map(|v| data.stashes = v));
+    keep("Worktrees", worktrees(runner, root).map(|v| data.worktrees = v));
+    data.errors = errors;
+    data
+}
+
+fn branches(runner: &GitRunner, root: &Path, data: &mut SidePanelData) -> Result<(), GitError> {
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
     for [full, sha, _, upstream, track, head] in
         for_each_ref(runner, root, "refname", &["refs/heads", "refs/remotes"])?
     {
         if let Some(name) = full.strip_prefix("refs/heads/") {
             let (ahead, behind, gone) = parse_track(&track);
-            data.local.push(LocalBranch {
+            local.push(LocalBranch {
                 name: name.to_string(),
                 sha,
                 upstream: opt(&upstream),
@@ -198,17 +220,21 @@ pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitE
             if name.ends_with("/HEAD") {
                 continue;
             }
-            let remote = name.split('/').next().unwrap_or(name).to_string();
-            data.remote.push(RemoteBranch { name: name.to_string(), remote, sha, full });
+            let remote_name = name.split('/').next().unwrap_or(name).to_string();
+            remote.push(RemoteBranch { name: name.to_string(), remote: remote_name, sha, full });
         }
     }
+    data.local = local;
+    data.remote = remote;
+    Ok(())
+}
+
+fn tags(runner: &GitRunner, root: &Path, data: &mut SidePanelData) -> Result<(), GitError> {
     for [full, sha, peeled, ..] in for_each_ref(runner, root, "-creatordate", &["refs/tags"])? {
         let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
         data.tags.push(TagRef { name, sha: if peeled.is_empty() { sha } else { peeled }, full });
     }
-    data.stashes = stash_list(runner, root)?;
-    data.worktrees = worktrees(runner, root)?;
-    Ok(data)
+    Ok(())
 }
 
 /// A hash of every ref, of HEAD (what it names and the commit it resolves to), of the stash
@@ -252,7 +278,7 @@ mod tests {
     }
 
     fn panel(r: &TestRepo) -> SidePanelData {
-        side_panel(&runner(), r.path()).unwrap()
+        side_panel(&runner(), r.path())
     }
 
     #[test]
@@ -322,6 +348,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_section_leaves_the_rest_loaded() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1")]);
+        r.git(&["tag", "v1"]);
+        assert!(panel(&r).errors.is_empty());
+        // A stash ref naming an object that does not exist makes `git stash list` fail.
+        std::fs::write(
+            r.path().join(".git/refs/stash"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        let p = panel(&r);
+        assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
+        assert!(p.errors[0].starts_with("Stashes: "), "{:?}", p.errors);
+        assert!(p.stashes.is_empty());
+        assert_eq!(p.local.len(), 1);
+        assert_eq!(p.tags.len(), 1);
+        assert_eq!(p.worktrees.len(), 1);
+    }
+
+    #[test]
     fn annotated_tag_is_peeled() {
         let r = TestRepo::new();
         let sha = r.commit("base", &[("a", "1")]);
@@ -376,7 +423,7 @@ mod tests {
         assert_eq!(wt.sha.as_deref(), Some(sha.as_str()));
         assert!(!wt.locked && !wt.prunable);
         // From inside the linked worktree, its own branch is the HEAD one.
-        let inner = side_panel(&runner(), Path::new(&wt.path)).unwrap();
+        let inner = side_panel(&runner(), Path::new(&wt.path));
         assert!(inner.local.iter().find(|b| b.name == "wtb").unwrap().is_head);
         assert!(!inner.local.iter().find(|b| b.name == "main").unwrap().is_head);
     }
@@ -463,7 +510,7 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         let root = Path::new(&home).join("code/team-repo");
         let t = std::time::Instant::now();
-        let p = side_panel(&runner(), &root).unwrap();
+        let p = side_panel(&runner(), &root);
         println!(
             "team-repo: local={} remote={} tags={} stashes={} worktrees={} in {:?}",
             p.local.len(), p.remote.len(), p.tags.len(), p.stashes.len(), p.worktrees.len(), t.elapsed()
