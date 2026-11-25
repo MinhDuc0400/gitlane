@@ -212,13 +212,13 @@ fn dispatch(
             let message = remote::push(runner, root, *force, cancel, on_line)?;
             return Ok(OpResult { message: Some(message), ..OpResult::default() });
         }
-        Op::Checkout { name } => branch::checkout(runner, root, name)?,
+        Op::Checkout { name } => branch::checkout(runner, root, name, cancel)?,
         Op::CheckoutRemote { remote, name } => {
-            let message = branch::checkout_remote(runner, root, remote, name)?;
+            let message = branch::checkout_remote(runner, root, remote, name, cancel)?;
             return Ok(OpResult { message: Some(message), ..OpResult::default() });
         }
         Op::CreateBranch { name, start, checkout } => {
-            branch::create_branch(runner, root, name, start.as_deref(), *checkout)?
+            branch::create_branch(runner, root, name, start.as_deref(), *checkout, cancel)?
         }
         Op::RenameBranch { old, new } => branch::rename_branch(runner, root, old, new)?,
         Op::DeleteBranch { name, force } => branch::delete_branch(runner, root, name, *force)?,

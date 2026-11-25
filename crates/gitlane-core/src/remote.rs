@@ -90,7 +90,10 @@ pub fn push_remote(runner: &GitRunner, root: &Path) -> Result<String, GitError> 
     }
 }
 
-/// Pushes the current branch (`--force-with-lease` when `force`); returns the toast text.
+/// Pushes the current branch (`--force-with-lease --force-if-includes` when `force`); returns
+/// the toast text. `--force-if-includes` matters because background fetch moves the
+/// remote-tracking ref the bare lease checks: without it, a colleague's push that we fetched
+/// but never integrated would be overwritten.
 /// A branch without upstream is pushed with `-u` to `push_remote`. A forced push with an
 /// upstream names its refspec (`<branch.X.remote> refs/heads/X:<branch.X.merge>`).
 pub fn push(
@@ -108,7 +111,7 @@ pub fn push(
     let upstream = read_value(runner, root, &["for-each-ref", "--format=%(upstream)", &full])?;
     let mut args = vec!["push"];
     if force {
-        args.push("--force-with-lease");
+        args.extend(["--force-with-lease", "--force-if-includes"]);
     }
     if !upstream.is_empty() {
         // A forced push names only the branch the confirm named: a bare one would also force
@@ -343,6 +346,27 @@ mod tests {
         assert!(e.contains("[rejected]") && e.contains("fetch first"), "{e}");
         let e = do_push(&ours, true).unwrap_err().to_string();
         assert!(e.contains("stale info"), "{e}");
+        assert_eq!(remote_head(&origin, "main"), theirs);
+    }
+
+    #[test]
+    fn force_push_refuses_commits_seen_only_by_fetch() {
+        // Background auto-fetch moves refs/remotes/origin/main to a colleague's push; a bare
+        // lease would then pass. --force-if-includes refuses: we never integrated their commit.
+        let origin = TestRepo::bare();
+        let a = TestRepo::clone_of(&origin);
+        a.commit("base", &[("f", "1\n")]);
+        do_push(&a, false).unwrap();
+        let ours = TestRepo::clone_of(&origin);
+        a.commit("theirs", &[("t", "1\n")]);
+        do_push(&a, false).unwrap();
+        let theirs = a.head();
+        do_fetch(&ours).unwrap();
+        ours.commit("ours", &[("o", "1\n")]);
+        let e = do_push(&ours, false).unwrap_err().to_string();
+        assert!(e.contains("[rejected]") && e.contains("non-fast-forward"), "{e}");
+        let e = do_push(&ours, true).unwrap_err().to_string();
+        assert!(e.contains("[rejected]") && e.contains("remote ref updated since checkout"), "{e}");
         assert_eq!(remote_head(&origin, "main"), theirs);
     }
 

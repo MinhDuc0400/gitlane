@@ -15,6 +15,17 @@ fn write(runner: &GitRunner, root: &Path, args: &[&str]) -> Result<(), GitError>
     runner.run(root, args, Access::Write).map(|_| ())
 }
 
+/// A write that can run hooks (`post-checkout`), so it is cancellable. Shared with `history`.
+pub(crate) fn write_cancellable(
+    runner: &GitRunner,
+    root: &Path,
+    args: &[&str],
+    cancel: &CancelToken,
+) -> Result<(), GitError> {
+    let ro = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
+    runner.run_with(root, args, Access::Write, &ro, None).map(|_| ())
+}
+
 fn validate(runner: &GitRunner, root: &Path, name: &str, what: &str, args: &[&str]) -> Result<(), GitError> {
     if name.is_empty() || name.starts_with('-') {
         return Err(plain_error(format!("Invalid {what} name: {name}")));
@@ -50,14 +61,20 @@ fn check_remote_name(runner: &GitRunner, root: &Path, remote: &str) -> Result<()
     Ok(())
 }
 
-pub fn checkout(runner: &GitRunner, root: &Path, name: &str) -> Result<(), GitError> {
+pub fn checkout(runner: &GitRunner, root: &Path, name: &str, cancel: &CancelToken) -> Result<(), GitError> {
     check_branch_name(runner, root, name)?;
-    write(runner, root, &["switch", name])
+    write_cancellable(runner, root, &["switch", name], cancel)
 }
 
 /// Switches to the local branch that tracks `name` (`origin/feature/x`), else to the local
 /// branch of the same short name, else creates it tracking `name`. Returns the toast text.
-pub fn checkout_remote(runner: &GitRunner, root: &Path, remote: &str, name: &str) -> Result<String, GitError> {
+pub fn checkout_remote(
+    runner: &GitRunner,
+    root: &Path,
+    remote: &str,
+    name: &str,
+    cancel: &CancelToken,
+) -> Result<String, GitError> {
     check_remote_name(runner, root, remote)?;
     let branch = name
         .strip_prefix(remote)
@@ -81,9 +98,9 @@ pub fn checkout_remote(runner: &GitRunner, root: &Path, remote: &str, name: &str
     }
     let target = tracking.unwrap_or_else(|| branch.to_string());
     if target != branch || same_name {
-        write(runner, root, &["switch", &target])?;
+        write_cancellable(runner, root, &["switch", &target], cancel)?;
     } else {
-        write(runner, root, &["switch", "-c", branch, "--track", name])?;
+        write_cancellable(runner, root, &["switch", "-c", branch, "--track", name], cancel)?;
     }
     Ok(format!("Checked out {target}"))
 }
@@ -94,6 +111,7 @@ pub fn create_branch(
     name: &str,
     start: Option<&str>,
     checkout: bool,
+    cancel: &CancelToken,
 ) -> Result<(), GitError> {
     check_branch_name(runner, root, name)?;
     if let Some(s) = start {
@@ -101,7 +119,7 @@ pub fn create_branch(
     }
     let mut args = if checkout { vec!["switch", "-c", name] } else { vec!["branch", name] };
     args.extend(start);
-    write(runner, root, &args)
+    write_cancellable(runner, root, &args, cancel)
 }
 
 pub fn rename_branch(runner: &GitRunner, root: &Path, old: &str, new: &str) -> Result<(), GitError> {
@@ -245,6 +263,48 @@ mod tests {
         let c = TestRepo::clone_of(&origin);
         c.git(&["fetch", "origin"]);
         (origin, c)
+    }
+
+    /// Runs `op` with a post-checkout hook that sleeps 30 s and cancels it after 300 ms.
+    fn run_cancelled_with_slow_hook(r: &TestRepo, op: Op) -> (Result<crate::ops::OpResult, GitError>, std::time::Duration) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = r.path().join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = CancelToken::new();
+        let c = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.cancel();
+        });
+        let start = std::time::Instant::now();
+        let res = run_op(&rn(), r.path(), &op, &cancel, &mut |_| {});
+        canceller.join().unwrap();
+        std::fs::remove_file(&hook).unwrap();
+        (res, start.elapsed())
+    }
+
+    #[test]
+    fn checkouts_with_hooks_are_cancellable() {
+        let limit = std::time::Duration::from_secs(10);
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.branch("dev");
+        let (res, took) = run_cancelled_with_slow_hook(&r, Op::Checkout { name: "dev".into() });
+        assert!(matches!(res, Err(GitError::Cancelled)), "checkout: {res:?}");
+        assert!(took < limit, "checkout took {took:?}");
+
+        let op = Op::CreateBranch { name: "new".into(), start: None, checkout: true };
+        let (res, took) = run_cancelled_with_slow_hook(&r, op);
+        assert!(matches!(res, Err(GitError::Cancelled)), "create_branch: {res:?}");
+        assert!(took < limit, "create_branch took {took:?}");
+
+        let (_origin, c) = clone_with_remote_feature();
+        let op = Op::CheckoutRemote { remote: "origin".into(), name: "origin/feature/x".into() };
+        let (res, took) = run_cancelled_with_slow_hook(&c, op);
+        assert!(matches!(res, Err(GitError::Cancelled)), "checkout_remote: {res:?}");
+        assert!(took < limit, "checkout_remote took {took:?}");
     }
 
     #[test]

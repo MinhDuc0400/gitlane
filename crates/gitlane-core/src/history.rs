@@ -2,7 +2,7 @@
 //! in-progress operation controls (continue / skip / abort) and restoring a previous HEAD.
 //! Every sha goes through `check_sha` before git runs; failures are git's own text.
 
-use crate::branch::check_branch_name;
+use crate::branch::{check_branch_name, write_cancellable};
 use crate::diff::check_sha;
 use crate::ops::{head_ref, head_sha, ResetMode, RestorePoint};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
@@ -21,12 +21,6 @@ pub(crate) fn short(sha: &str) -> &str {
 
 fn write(runner: &GitRunner, root: &Path, args: &[&str]) -> Result<(), GitError> {
     runner.run(root, args, Access::Write).map(|_| ())
-}
-
-/// A write that can run hooks (`post-checkout`), so it is cancellable.
-fn write_cancellable(runner: &GitRunner, root: &Path, args: &[&str], cancel: &CancelToken) -> Result<(), GitError> {
-    let ro = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
-    runner.run_with(root, args, Access::Write, &ro, None).map(|_| ())
 }
 
 /// The git command (and the operation's name in messages) for an operation in progress.
