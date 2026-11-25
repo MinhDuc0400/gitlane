@@ -74,6 +74,21 @@ impl TabCache {
     }
 }
 
+/// Re-key every tab whose repo root differs from its saved path (e.g. a subfolder, or a
+/// symlinked path) to the root, so saved paths equal canonical roots. True if anything changed.
+pub fn rekey(saved: &mut SavedTabs, view: &TabsView) -> bool {
+    let mut changed = false;
+    for tab in &view.tabs {
+        if let Some(repo) = &tab.repo {
+            if repo.root != tab.path && saved.index_of(&tab.path).is_some() {
+                saved.replace_path(&tab.path, repo.root.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// The positional repo path from process arguments (program name first). Flags are ignored
 /// (macOS may pass -psn_...); only a bare path is a repo to open.
 pub fn cli_path(args: &[String]) -> Option<String> {
@@ -149,6 +164,37 @@ mod tests {
             name: "r".into(),
             head: gitlane_core::repo::HeadState::Branch { name: "main".into() },
         }
+    }
+
+    fn view_of(saved: &SavedTabs) -> TabsView {
+        TabCache::default().view(saved, &|p| Ok(info(&p.to_string_lossy().replace("/sub", ""))))
+    }
+
+    #[test]
+    fn rekey_replaces_subfolder_path_with_root() {
+        let mut saved = SavedTabs { paths: vec!["/repo/sub".into()], active: Some(0) };
+        let v = view_of(&saved);
+        assert!(rekey(&mut saved, &v));
+        assert_eq!(saved.paths, vec![PathBuf::from("/repo")]);
+        let v = view_of(&saved);
+        assert!(!rekey(&mut saved, &v));
+    }
+
+    #[test]
+    fn rekey_dedupes_when_root_already_open() {
+        let mut saved = SavedTabs { paths: vec!["/repo".into(), "/repo/sub".into()], active: Some(1) };
+        let v = view_of(&saved);
+        assert!(rekey(&mut saved, &v));
+        assert_eq!(saved.paths, vec![PathBuf::from("/repo")]);
+        assert_eq!(saved.active, Some(0));
+    }
+
+    #[test]
+    fn rekey_leaves_error_tabs_alone() {
+        let mut saved = SavedTabs { paths: vec!["/gone".into()], active: Some(0) };
+        let v = TabCache::default().view(&saved, &|_| Err("gone".into()));
+        assert!(!rekey(&mut saved, &v));
+        assert_eq!(saved.paths, vec![PathBuf::from("/gone")]);
     }
 
     #[test]

@@ -59,6 +59,20 @@ export default function App() {
     }
   }, []);
 
+  // Watcher refreshes have their own sequence: a refresh applies only if no user action
+  // started since it was issued and no newer refresh exists, and it never touches the banner.
+  const refreshSeq = useRef(0);
+  const refresh = useCallback(async (path: string) => {
+    const mine = ++refreshSeq.current;
+    const user = latest.current;
+    try {
+      const next = await refreshTab(path);
+      if (mine === refreshSeq.current && user === latest.current) setView(next);
+    } catch {
+      // Background refresh: the next user action or event shows any persistent problem.
+    }
+  }, []);
+
   useEffect(() => {
     void run(getTabs);
   }, [run]);
@@ -109,7 +123,7 @@ export default function App() {
     void listen<RepoChangedEvent>("repo-changed", (e) => {
       const { root, path } = active.current;
       if (!e.payload.refs || e.payload.root !== root || path === null) return;
-      void run(() => refreshTab(path));
+      void refresh(path);
       setSideReload((n) => n + 1);
     }).then((un) => {
       if (disposed) un();
@@ -119,7 +133,7 @@ export default function App() {
       disposed = true;
       off?.();
     };
-  }, [run]);
+  }, [refresh]);
 
   // Selection and pending jumps belong to one repo.
   useEffect(() => {

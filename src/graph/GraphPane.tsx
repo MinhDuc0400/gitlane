@@ -61,6 +61,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
   const inflight = useRef(new Set<number>());
   const resyncing = useRef(false);
   const findSeq = useRef(0);
+  /** The find bar's state as the async code needs it: re-run the query after a refresh. */
+  const findState = useRef({ open: false, query: "" });
   /** The scroll request already applied; a request is applied exactly once. */
   const scrolled = useRef<object | null>(null);
   /** The sha the graph itself last selected (as opposed to a selection made outside it). */
@@ -108,6 +110,19 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
           );
         }
         setMatches(null);
+        // Row numbers changed: find again with the last query; keep the match position.
+        const { open, query } = findState.current;
+        if (open && query.trim()) {
+          const fid = ++findSeq.current;
+          graphFind(root, query).then(
+            (res) => {
+              if (fid !== findSeq.current || res.generation !== summaryRef.current?.generation) return;
+              setMatches(res.rows);
+              setMatchIdx((i) => Math.max(0, Math.min(i, res.rows.length - 1)));
+            },
+            (e) => fid === findSeq.current && setError(message(e)),
+          );
+        }
       }
       latest.current.onFilterChange?.(s.filter);
       setSummary(s);
@@ -127,6 +142,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     setSelRow(null);
     setPendingRow(null);
     setMatches(null);
+    findState.current.query = "";
     setScrollReq(null);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     perf.current = { t0: performance.now(), done: false };
@@ -301,6 +317,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        findState.current.open = true;
         setFindOpen(true);
         findInput.current?.focus();
         findInput.current?.select();
@@ -312,6 +329,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
 
   const onSearch = (query: string) => {
     const id = ++findSeq.current;
+    findState.current.query = query;
     if (!query.trim()) return setMatches(null);
     graphFind(root, query).then(
       (res) => {
@@ -333,6 +351,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
 
   const closeFind = () => {
     findSeq.current++;
+    findState.current = { open: false, query: "" };
     setFindOpen(false);
     setMatches(null);
     scrollRef.current?.focus();

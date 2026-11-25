@@ -218,6 +218,26 @@ test("find_shows_k_of_n_and_enter_selects_the_next_match", async () => {
   expect(screen.queryByRole("searchbox")).toBeNull();
 });
 
+test("find_reruns_after_refresh", async () => {
+  serve(100);
+  vi.mocked(api.graphFind).mockResolvedValueOnce({ generation: 1, rows: [3, 40, 70] });
+  render(<Harness onSelect={() => {}} />);
+  await screen.findByText("commit 0");
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Find commits" }), { target: { value: "fix" } });
+  expect(await screen.findByText("1 of 3")).toBeInTheDocument();
+
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(101, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => shiftedPage(2, start, count, 101, 1));
+  vi.mocked(api.graphRowOf).mockResolvedValue(null);
+  vi.mocked(api.graphFind).mockResolvedValueOnce({ generation: 2, rows: [4, 41] });
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+
+  await waitFor(() => expect(api.graphFind).toHaveBeenCalledTimes(2));
+  expect(api.graphFind).toHaveBeenLastCalledWith(ROOT, "fix");
+  expect(await screen.findByText("1 of 2")).toBeInTheDocument();
+});
+
 test("find_without_matches_says_so", async () => {
   serve(100);
   vi.mocked(api.graphFind).mockResolvedValue({ generation: 1, rows: [] });

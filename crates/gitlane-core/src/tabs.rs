@@ -61,6 +61,23 @@ impl SavedTabs {
         };
     }
 
+    /// Replace `old` with `new` in place. If `new` is already open, `old` is removed instead.
+    /// `active` keeps pointing at the same tab (the surviving one when two merge).
+    pub fn replace_path(&mut self, old: &Path, new: PathBuf) {
+        let Some(i) = self.index_of(old) else { return };
+        let Some(j) = self.index_of(&new).filter(|&j| j != i) else {
+            self.paths[i] = new;
+            return;
+        };
+        self.paths.remove(i);
+        let j = if j > i { j - 1 } else { j };
+        self.active = match self.active {
+            Some(a) if a == i => Some(j),
+            Some(a) if a > i => Some(a - 1),
+            other => other,
+        };
+    }
+
     pub fn set_active(&mut self, index: usize) {
         if index < self.paths.len() {
             self.active = Some(index);
@@ -123,5 +140,21 @@ mod tests {
         let t = SavedTabs { paths: vec![p("/a"), p("/b")], active: Some(1) };
         save_tabs(&f, &t).unwrap();
         assert_eq!(load_tabs(&f), t);
+    }
+
+    #[test]
+    fn replace_path_in_place_and_dedupe() {
+        let mut t = SavedTabs { paths: vec![p("/a/sub"), p("/b")], active: Some(1) };
+        t.replace_path(Path::new("/a/sub"), p("/a"));
+        assert_eq!(t, SavedTabs { paths: vec![p("/a"), p("/b")], active: Some(1) });
+        // `new` already open: old is removed and active follows the surviving tab.
+        let mut t = SavedTabs { paths: vec![p("/b"), p("/a"), p("/a/sub")], active: Some(2) };
+        t.replace_path(Path::new("/a/sub"), p("/a"));
+        assert_eq!(t, SavedTabs { paths: vec![p("/b"), p("/a")], active: Some(1) });
+        let mut t = SavedTabs { paths: vec![p("/a/sub"), p("/b"), p("/a")], active: Some(2) };
+        t.replace_path(Path::new("/a/sub"), p("/a"));
+        assert_eq!(t, SavedTabs { paths: vec![p("/b"), p("/a")], active: Some(1) });
+        t.replace_path(Path::new("/missing"), p("/z"));
+        assert_eq!(t.paths, vec![p("/b"), p("/a")]);
     }
 }

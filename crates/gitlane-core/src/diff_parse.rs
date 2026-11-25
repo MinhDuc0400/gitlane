@@ -45,13 +45,74 @@ fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// `/dev/null` becomes `None`; a `a/` or `b/` prefix and git's trailing tab are removed.
+/// Decode git's C-style quoting (`"a\tb"`, `"\303\244"`): `None` unless `raw` starts with `"`.
+/// Decodes `\a \b \t \n \v \f \r \" \\` and 3-digit octal up to the closing quote.
+pub fn unquote_c(raw: &[u8]) -> Option<Vec<u8>> {
+    unquote_prefix(raw).map(|(bytes, _)| bytes)
+}
+
+/// Like `unquote_c`, also returning how many input bytes the quoted string used.
+fn unquote_prefix(raw: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut it = raw.strip_prefix(b"\"")?.iter().copied().enumerate();
+    let mut out = Vec::new();
+    while let Some((i, b)) = it.next() {
+        match b {
+            b'"' => return Some((out, i + 2)),
+            b'\\' => {
+                let (_, e) = it.next()?;
+                out.push(match e {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'"' | b'\\' => e,
+                    b'0'..=b'3' => {
+                        let (_, d2) = it.next()?;
+                        let (_, d3) = it.next()?;
+                        if !matches!(d2, b'0'..=b'7') || !matches!(d3, b'0'..=b'7') {
+                            return None;
+                        }
+                        ((e - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0')
+                    }
+                    _ => return None,
+                });
+            }
+            _ => out.push(b),
+        }
+    }
+    None
+}
+
+/// `/dev/null` becomes `None`; quoting is decoded, then a `a/` or `b/` prefix and git's
+/// trailing tab are removed.
 fn clean_path(raw: &[u8], prefix: &[u8]) -> Option<String> {
-    let raw = raw.strip_suffix(b"\t").unwrap_or(raw);
-    if raw == b"/dev/null" {
+    let bytes = match unquote_c(raw) {
+        Some(b) => b,
+        None => raw.strip_suffix(b"\t").unwrap_or(raw).to_vec(),
+    };
+    if bytes == b"/dev/null" {
         return None;
     }
-    Some(lossy(raw.strip_prefix(prefix).unwrap_or(raw)))
+    Some(lossy(bytes.strip_prefix(prefix).unwrap_or(&bytes)))
+}
+
+/// Split `X<sep>Y` where X or Y (or both) is C-quoted; `None` when neither is.
+fn split_quoted_pair<'a>(rest: &'a [u8], sep: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if rest.starts_with(b"\"") {
+        let (_, n) = unquote_prefix(rest)?;
+        return Some((&rest[..n], rest[n..].strip_prefix(sep)?));
+    }
+    if !rest.ends_with(b"\"") {
+        return None;
+    }
+    (0..rest.len().saturating_sub(sep.len())).find_map(|i| {
+        let tail = rest[i..].strip_prefix(sep)?;
+        let (_, n) = unquote_prefix(tail)?;
+        (n == tail.len()).then(|| (&rest[..i], tail))
+    })
 }
 
 /// `-12,3` / `+4` (counts default to 1).
@@ -79,8 +140,12 @@ fn parse_hunk_header(line: &[u8]) -> Option<Hunk> {
     })
 }
 
-/// Both paths of `diff --git a/X b/X` when unambiguous (same path on both sides).
+/// Both paths of `diff --git a/X b/X` when unambiguous (same path on both sides, or either
+/// side quoted).
 fn git_header_paths(rest: &[u8]) -> (Option<String>, Option<String>) {
+    if let Some((a, b)) = split_quoted_pair(rest, b" ") {
+        return (clean_path(a, b"a/"), clean_path(b, b"b/"));
+    }
     if rest.len() % 2 == 1 {
         let k = rest.len() / 2;
         if rest[k] == b' ' {
@@ -228,9 +293,9 @@ pub fn parse_patch(bytes: &[u8]) -> Vec<ParsedFile> {
             is_deleted = true;
             file.new_path = None;
         } else if let Some(p) = line.strip_prefix(b"rename from ") {
-            rename_from = Some(lossy(p));
+            rename_from = Some(lossy(&unquote_c(p).unwrap_or_else(|| p.to_vec())));
         } else if let Some(p) = line.strip_prefix(b"rename to ") {
-            rename_to = Some(lossy(p));
+            rename_to = Some(lossy(&unquote_c(p).unwrap_or_else(|| p.to_vec())));
         } else if let Some(rest) = line.strip_prefix(b"Binary files ") {
             file.binary = true;
             let rest = rest.strip_suffix(b" differ").unwrap_or(rest);
@@ -240,10 +305,15 @@ pub fn parse_patch(bytes: &[u8]) -> Vec<ParsedFile> {
                 .filter(|(_, w)| *w == b" and ")
                 .map(|(i, _)| i)
                 .collect();
-            if sep.len() == 1 && !saw_paths {
-                let i = sep[0];
-                file.old_path = clean_path(&rest[..i], b"a/");
-                file.new_path = clean_path(&rest[i + 5..], b"b/");
+            if !saw_paths {
+                if let Some((a, b)) = split_quoted_pair(rest, b" and ") {
+                    file.old_path = clean_path(a, b"a/");
+                    file.new_path = clean_path(b, b"b/");
+                } else if sep.len() == 1 {
+                    let i = sep[0];
+                    file.old_path = clean_path(&rest[..i], b"a/");
+                    file.new_path = clean_path(&rest[i + 5..], b"b/");
+                }
             }
             if is_new {
                 file.old_path = None;
@@ -379,5 +449,33 @@ mod tests {
         let f = parse_patch(p);
         assert_eq!(f[0].hunks[0].lines[0].text, "a\r");
         assert_eq!(f[0].hunks[0].lines[1].text, "\u{FFFD}");
+    }
+
+    #[test]
+    fn unquote_c_cases() {
+        assert_eq!(unquote_c(b"\"a\\tb\""), Some(b"a\tb".to_vec()));
+        assert_eq!(unquote_c(b"\"q\\\"d\""), Some(b"q\"d".to_vec()));
+        assert_eq!(unquote_c(b"\"\\303\\244.txt\""), Some("ä.txt".as_bytes().to_vec()));
+        assert_eq!(unquote_c(b"plain"), None);
+    }
+
+    #[test]
+    fn quoted_header_paths() {
+        let p = b"diff --git \"a/t\\tab.txt\" \"b/t\\tab.txt\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/t\\tab.txt\"\n@@ -0,0 +1 @@\n+x\n";
+        let f = parse_patch(p);
+        assert_eq!(f[0].new_path.as_deref(), Some("t\tab.txt"));
+        let p = b"diff --git \"a/t\\tab.txt\" \"b/t\\tab.txt\"\n--- \"a/t\\tab.txt\"\n+++ \"b/t\\tab.txt\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let f = parse_patch(p);
+        assert_eq!(f[0].old_path.as_deref(), Some("t\tab.txt"));
+        assert_eq!(f[0].new_path.as_deref(), Some("t\tab.txt"));
+        let p = b"diff --git \"a/x\\ny\" b/plain\nsimilarity index 100%\nrename from \"x\\ny\"\nrename to plain\n";
+        let f = parse_patch(p);
+        assert_eq!(f[0].old_path.as_deref(), Some("x\ny"));
+        assert_eq!(f[0].new_path.as_deref(), Some("plain"));
+        let p = b"diff --git a/plain \"b/x\\ny\"\nBinary files a/plain and \"b/x\\ny\" differ\n";
+        let f = parse_patch(p);
+        assert!(f[0].binary);
+        assert_eq!(f[0].old_path.as_deref(), Some("plain"));
+        assert_eq!(f[0].new_path.as_deref(), Some("x\ny"));
     }
 }

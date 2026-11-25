@@ -1,5 +1,5 @@
 use crate::session::{FindResult, GraphSummary, RowsPage, Sessions};
-use crate::state::{apply_cli_once, apply_open, open_info, restore_failed, TabCache, TabsView};
+use crate::state::{apply_cli_once, apply_open, open_info, rekey, restore_failed, TabCache, TabsView};
 use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
@@ -53,15 +53,23 @@ impl AppState {
 
     /// Tabs for a snapshot of the saved state, opening only tabs that are not cached yet.
     /// Git-not-found errors are not cached: they apply to every tab and have no repo to refresh.
+    ///
+    /// Tabs saved under a path other than their repo root (a subfolder) are re-keyed to the
+    /// root first, so `is_open` and `close_tab` compare like with like.
     fn view(&self, saved: &SavedTabs) -> TabsView {
-        match &*RUNNER {
-            Ok(r) => self
-                .cache
-                .lock()
-                .unwrap()
-                .view(saved, &|p| open_info(r, p)),
-            Err(msg) => restore_failed(saved, msg),
+        let r = match &*RUNNER {
+            Ok(r) => r,
+            Err(msg) => return restore_failed(saved, msg),
+        };
+        let build = |s: &SavedTabs| self.cache.lock().unwrap().view(s, &|p| open_info(r, p));
+        let view = build(saved);
+        if !rekey(&mut saved.clone(), &view) {
+            return view;
         }
+        let rekeyed = self.mutate(|s| {
+            rekey(s, &view);
+        });
+        build(&rekeyed)
     }
 
     /// Open (or activate) `path` in the saved tabs; used by commands and second launches.

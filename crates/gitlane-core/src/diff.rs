@@ -303,19 +303,17 @@ pub fn file_diff(
         return Ok(result);
     }
     let mut parsed = parse_patch(&patch);
-    if let Some(i) = parsed
-        .iter()
-        .position(|f| f.new_path.as_deref() == Some(path))
-    {
+    // A deleted file has no new path; match it by its old one.
+    if let Some(i) = parsed.iter().position(|f| match &f.new_path {
+        Some(n) => n == path,
+        None => f.old_path.as_deref() == Some(path),
+    }) {
         let f = parsed.swap_remove(i);
         result.binary = f.binary;
         result.hunks = f.hunks;
         if f.old_path.is_some() {
             result.old_path = f.old_path.filter(|o| o != path).or(result.old_path);
         }
-    } else if let Some(f) = parsed.into_iter().next() {
-        result.binary = f.binary;
-        result.hunks = f.hunks;
     }
     Ok(result)
 }
@@ -588,6 +586,26 @@ mod tests {
         let lines = &d.hunks[0].lines;
         assert_eq!(lines[0].text, "a\r");
         assert_eq!(lines[1].text, "b\u{FFFD}");
+    }
+
+    #[test]
+    fn file_diff_of_paths_needing_quotes() {
+        let r = TestRepo::new();
+        r.commit("base", &[("z", "z\n")]);
+        let names = ["tab\there.txt", "new\nline.txt", "back\\slash.txt", "quo\"te.txt"];
+        let sha = r.commit(
+            "quoted",
+            &names.iter().map(|n| (*n, "x\n")).collect::<Vec<_>>(),
+        );
+        let mut listed: Vec<String> = files(&r, &sha, None).into_iter().map(|f| f.path).collect();
+        listed.sort();
+        let mut want: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(listed, want);
+        for n in names {
+            let d = diff(&r, &sha, n, DiffOptions::default());
+            assert_eq!(d.hunks.len(), 1, "{n:?}");
+        }
     }
 
     #[test]

@@ -306,3 +306,51 @@ test("repo-changed with ref changes refreshes the active tab and the side panel 
   act(() => lastPane().onSelect(null));
   expect(screen.queryByTestId("details")).toBeNull();
 });
+
+const named = (name: string): TabsView => ({
+  tabs: [{ ...repoTab.tabs[0], repo: { ...repoTab.tabs[0].repo!, name } }],
+  active: 0,
+});
+
+async function repoTabWithListener() {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.refreshTab).mockReset();
+  vi.mocked(api.setActiveTab).mockReset();
+  render(<App />);
+  const tab = await screen.findByRole("tab", { name: /r/ });
+  await vi.waitFor(() => expect(listeners["repo-changed"]).toBeDefined());
+  return tab;
+}
+const emitRefs = () =>
+  act(async () => listeners["repo-changed"]({ payload: { root: "/r", generation: 7, refs: true, worktree: false } }));
+
+test("watcher_refresh_does_not_override_tab_click", async () => {
+  const tab = await repoTabWithListener();
+  const click = deferred<TabsView>();
+  vi.mocked(api.setActiveTab).mockReturnValueOnce(click.promise);
+  vi.mocked(api.refreshTab).mockResolvedValueOnce(named("from-refresh"));
+  fireEvent.click(tab);
+  await emitRefs();
+  await act(async () => click.resolve(named("from-click")));
+  expect(screen.getByRole("tab", { name: /from-click/ })).toBeInTheDocument();
+  expect(screen.queryByRole("tab", { name: /from-refresh/ })).toBeNull();
+});
+
+test("watcher_refresh_keeps_error_banner", async () => {
+  const tab = await repoTabWithListener();
+  vi.mocked(api.setActiveTab).mockRejectedValueOnce("click failed");
+  fireEvent.click(tab);
+  expect(await screen.findByRole("alert")).toHaveTextContent("click failed");
+
+  vi.mocked(api.refreshTab).mockResolvedValueOnce(named("refreshed"));
+  await emitRefs();
+  expect(await screen.findByRole("tab", { name: /refreshed/ })).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("click failed");
+
+  // A failing watcher refresh shows no banner of its own.
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  vi.mocked(api.refreshTab).mockRejectedValueOnce("watch failed");
+  await emitRefs();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
