@@ -79,13 +79,25 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx & CommitMenuRewrite
       })(),
   });
   const rewriteEntries = (): MenuEntry[] => {
-    if (!info) return [rewrite("Edit commit message…", INFO_FAILED, (c) => editMessageFlow(row, c)), warning(INFO_FAILED)];
+    if (!info) {
+      const blocked = INFO_FAILED;
+      return [
+        rewrite(`Rebase ${ctx.status?.branch ?? "HEAD"} onto this commit`, blocked, async () => {}),
+        rewrite("Interactive rebase of the children…", blocked, async () => {}),
+        { label: "", separator: true },
+        rewrite("Edit commit message…", blocked, async () => {}),
+        rewrite("Drop commit…", blocked, async () => {}),
+        rewrite("Move commit up", blocked, async () => {}),
+        rewrite("Move commit down", blocked, async () => {}),
+        warning(INFO_FAILED),
+      ];
+    }
     const branch = info.branch ?? "HEAD";
     const n = info.children;
     const upBlocked = info.edit_blocked ?? (info.is_head ? NEWEST : null);
     const items = [
       rewrite(`Rebase ${branch} onto this commit`, info.onto_blocked, (c) => rebaseOntoFlow(row.sha, c)),
-      rewrite(`Interactive rebase of the ${n === 1 ? "child" : `${n} children`}…`, info.children_blocked, (c) => interactiveFlow(row, c)),
+      rewrite(`Interactive rebase of the ${n === 1 ? "child" : n === 0 ? "children" : `${n} children`}…`, info.children_blocked, (c) => interactiveFlow(row, c)),
     ];
     const group = [
       rewrite("Edit commit message…", info.edit_blocked, (c) => editMessageFlow(row, c)),

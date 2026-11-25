@@ -237,8 +237,21 @@ test("detached info disables the rewrite items with its reason", () => {
 test("a failed info query disables the rewrite items with one error line", () => {
   ctx.info = null;
   const items = commitMenu(row, ctx);
-  expect(find(items, "Edit commit message…").enabled).toBe(false);
+  const all = [
+    "Rebase main onto this commit",
+    "Interactive rebase of the children…",
+    "Edit commit message…",
+    "Drop commit…",
+    "Move commit up",
+    "Move commit down",
+  ];
+  for (const l of all) expect([l, find(items, l).enabled]).toEqual([l, false]);
   expect(warnings(items)).toHaveLength(1);
+});
+
+test("zero children reads 'children' without a count", () => {
+  ctx.info = { ...clean, children: 0, children_blocked: "No commits after this one." };
+  expect(commitMenu(row, ctx).some((i) => i.label === "Interactive rebase of the children…")).toBe(true);
 });
 
 test("busy disables every rewrite item", () => {
