@@ -255,7 +255,7 @@ Run on a **throwaway clone** of team-repo with a local bare remote, set up as in
 Memory was not re-measured in Phase 3 (builder call 10); the intermittent idle-memory issue stays on the backlog.
 
 Tidy-up through the UI
-- [ ] Fetch, then Rebase `feature` onto `origin/main` from the branch menu: the graph shows `feature` on top of `origin/main`, and the toast offers Restore.
+- [ ] Fetch, then with `feature` checked out drag `feature` onto `origin/main` in the side panel and choose *Rebase feature onto origin/main* (or use *Rebase feature onto this commit* in the commit menu on `origin/main`'s tip): the graph shows `feature` on top of `origin/main`, and the toast says "Rebased feature onto origin/main." and offers Restore.
 - [ ] Commit menu, "Interactive rebase of the N children": the editor opens with the newest commit at the top. Drag rows to reorder; Squash and Fixup combine a row into the one below it; a group with a Squash shows one combined-message box.
 - [ ] Reword a row in the editor and fill in a Squash combined message: after Start the new messages match `git log`.
 - [ ] Drop the experiment and its revert in the editor, then run the rebase: both are gone and the files match `git diff` against the old tip minus those two commits.
