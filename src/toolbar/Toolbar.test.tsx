@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, test, vi, type Mock } from "vitest";
 import type { MenuEntry } from "../menu";
 import type { OpOutcome, RunOp } from "../ops/useOps";
-import type { WorkingStatus } from "../types";
+import type { Prompt } from "../dialogs/InputDialog";
+import type { StashEntry, WorkingStatus } from "../types";
 
 vi.mock("../api", () => ({}));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
@@ -44,11 +45,14 @@ beforeEach(() => {
   localStorage.clear();
   run = vi.fn<RunOp>(async () => ok());
   toast = vi.fn<ToastFn>();
+  prompt = vi.fn<Prompt>();
 });
 afterEach(cleanup);
 
-const bar = (s: WorkingStatus | null = status()) =>
-  render(<Toolbar root="/repo" status={s} ops={{ run }} toast={toast} />);
+let prompt: Mock<Prompt>;
+const stash0 = { index: 0, name: "stash@{0}", sha: "s0", message: "WIP" };
+const bar = (s: WorkingStatus | null = status(), stashes: StashEntry[] = []) =>
+  render(<Toolbar root="/repo" status={s} ops={{ run }} toast={toast} stashes={stashes} prompt={prompt} />);
 const click = (name: string | RegExp) => act(async () => void fireEvent.click(screen.getByRole("button", { name })));
 
 /** Opens the ▾ menu `name` and returns its entries. */
@@ -184,4 +188,43 @@ test("a failed background fetch shows a red dot with the error as title", async 
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("Branch prompts for a name and creates it from HEAD", async () => {
+  prompt.mockResolvedValueOnce({ name: "topic", checkout: true });
+  bar();
+  await click("Branch");
+  expect(prompt).toHaveBeenCalledWith(
+    expect.objectContaining({
+      fields: [expect.objectContaining({ label: "Branch name" })],
+      checkbox: { name: "checkout", label: "Check out", initial: true },
+    }),
+  );
+  expect(run).toHaveBeenCalledWith({ kind: "CreateBranch", name: "topic", start: null, checkout: true });
+});
+
+test("a cancelled Branch prompt runs nothing", async () => {
+  prompt.mockResolvedValueOnce(null);
+  bar();
+  await click("Branch");
+  expect(run).not.toHaveBeenCalled();
+});
+
+test("Stash saves with the message, or null when blank", async () => {
+  prompt.mockResolvedValueOnce({ message: "wip" });
+  bar();
+  await click("Stash");
+  expect(run).toHaveBeenLastCalledWith({ kind: "StashSave", message: "wip" });
+  prompt.mockResolvedValueOnce({ message: "" });
+  await click("Stash");
+  expect(run).toHaveBeenLastCalledWith({ kind: "StashSave", message: null });
+});
+
+test("Pop is disabled without stashes and pops the newest by sha otherwise", async () => {
+  bar();
+  expect((screen.getByRole("button", { name: "Pop" }) as HTMLButtonElement).disabled).toBe(true);
+  cleanup();
+  bar(status(), [stash0, { ...stash0, index: 1, name: "stash@{1}", sha: "s1" }]);
+  await click("Pop");
+  expect(run).toHaveBeenCalledWith({ kind: "StashPop", sha: "s0" });
 });

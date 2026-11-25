@@ -17,10 +17,21 @@ import { CommitDetails } from "./details/CommitDetails";
 import { DiffView, type DiffSource } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
 import { isFiltered } from "./graph/FilterChip";
-import { showContextMenu } from "./menu";
+import { confirmAction } from "./dialogs/confirm";
+import { usePrompt } from "./dialogs/InputDialog";
+import { showContextMenu, type MenuEntry } from "./menu";
 import { OpPanel } from "./ops/OpPanel";
 import { useOps } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
+import {
+  checkoutLocal,
+  checkoutRemote,
+  localBranchMenu,
+  remoteBranchMenu,
+  stashMenu,
+  tagMenu,
+  type RefMenuCtx,
+} from "./sidebar/refMenus";
 import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
@@ -214,7 +225,10 @@ export default function App() {
     return file ? { ...src, file } : src;
   })();
 
-  const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);
+  const side = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`);
+  const { prompt, host: promptHost } = usePrompt();
+  const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
+  const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
@@ -236,7 +250,7 @@ export default function App() {
         onAdd={() => void onAdd()}
         onContextMenu={onTabMenu}
       />
-      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} />}
+      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} stashes={side.data?.stashes ?? []} prompt={prompt} />}
       {error && (
         <div className="banner" role="alert">
           <span>{error}</span>
@@ -251,12 +265,20 @@ export default function App() {
             <aside className="side-panel" aria-label="Side panel">
               <SidePanel
                 root={root}
-                data={sideData}
+                data={side.data}
+                error={side.error}
+                onRetry={side.retry}
                 filter={filter}
                 onJump={jump}
                 onShowCommit={selectCommit}
                 onSetFilter={(f) => void setGraphFilter(f)}
                 onOpenRepo={(p) => void run(() => openRepoTab(p))}
+                onLocalMenu={(b) => refMenu(localBranchMenu(b, refCtx))}
+                onRemoteMenu={(b) => refMenu(remoteBranchMenu(b, refCtx))}
+                onTagMenu={(t) => refMenu(tagMenu(t, refCtx))}
+                onStashMenu={(s) => refMenu(stashMenu(s, refCtx))}
+                onLocalOpen={(b) => void checkoutLocal(b, refCtx)}
+                onRemoteOpen={(b) => void checkoutRemote(b, refCtx)}
               />
             </aside>
             <div className="centre">
@@ -317,6 +339,7 @@ export default function App() {
           <p className="empty">Open a repository with +</p>
         )}
       </main>
+      {promptHost}
       {toastMsg && (
         <div className="toast" role="status">
           <span>{toastMsg.text}</span>

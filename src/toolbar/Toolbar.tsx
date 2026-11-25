@@ -1,8 +1,10 @@
 import { useCallback, useState } from "react";
 import { confirmAction } from "../dialogs/confirm";
+import type { Prompt } from "../dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "../menu";
 import type { OpOutcome, RunOp } from "../ops/useOps";
-import type { PullMode, WorkingStatus } from "../types";
+import { createBranchFlow, type RefMenuCtx } from "../sidebar/refMenus";
+import type { PullMode, StashEntry, WorkingStatus } from "../types";
 import { useAutoFetch } from "./useAutoFetch";
 
 export interface ToastAction {
@@ -64,10 +66,13 @@ interface Props {
   status: WorkingStatus | null;
   ops: { run: RunOp };
   toast: ToastFn;
+  /** Newest first; `Pop` takes the first. */
+  stashes: StashEntry[];
+  prompt: Prompt;
 }
 
-/** Fetch / Pull / Push, each with a ▾ menu, plus auto-fetch. */
-export function Toolbar({ root, status, ops, toast }: Props) {
+/** Fetch / Pull / Push, each with a ▾ menu, plus auto-fetch; Branch, Stash and Pop. */
+export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
   const [minutes, setMinutes] = useState(storedMinutes);
   const [pullMode, setPullMode] = useState(storedPullMode);
   const { run } = ops;
@@ -142,6 +147,24 @@ export function Toolbar({ root, status, ops, toast }: Props) {
   const pushMenu = () =>
     menu([{ label: "Force push (with lease)…", enabled: !detached, action: () => void forcePush() }]);
 
+  const refCtx: RefMenuCtx = { run, prompt, confirm: confirmAction, toast };
+
+  const branch = () => createBranchFlow(refCtx, null);
+
+  const stash = async () => {
+    const v = await prompt({
+      title: "Stash changes",
+      fields: [{ name: "message", label: "Message", optional: true }],
+      okLabel: "Stash",
+    });
+    if (v) done(await run({ kind: "StashSave", message: (v.message as string) || null }));
+  };
+
+  const newest = stashes[0];
+  const pop = async () => {
+    if (newest) done(await run({ kind: "StashPop", sha: newest.sha }));
+  };
+
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
 
@@ -176,6 +199,26 @@ export function Toolbar({ root, status, ops, toast }: Props) {
         </button>
         <button className="tool-more" aria-label="Push options" onClick={pushMenu}>
           ▾
+        </button>
+      </div>
+      <div className="tool">
+        <button className="tool-main" onClick={() => void branch()}>
+          Branch
+        </button>
+      </div>
+      <div className="tool">
+        <button className="tool-main" onClick={() => void stash()}>
+          Stash
+        </button>
+      </div>
+      <div className="tool">
+        <button
+          className="tool-main"
+          disabled={!newest}
+          title={newest ? `Pop ${newest.name}` : "No stashes"}
+          onClick={() => void pop()}
+        >
+          Pop
         </button>
       </div>
     </div>

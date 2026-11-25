@@ -208,3 +208,19 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .commit-amend { display: flex; align-items: center; gap: 6px; color: #9aa0ab; }
 .commit-button { padding: 6px 10px; border-radius: 4px; background: #2f6fed; color: #fff; font-weight: 600; }
 .commit-button:disabled { background: #2a2d35; color: #7d8390; }
+
+.modal-backdrop { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-start; justify-content: center; padding-top: 18vh; background: rgba(0, 0, 0, 0.45); }
+.modal { width: 380px; max-width: 90vw; padding: 14px 16px; border-radius: 8px; background: #23262e; border: 1px solid #3a3e48; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5); }
+.modal h2 { margin: 0 0 10px; font-size: 14px; }
+.modal-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.modal-field label { color: #9aa0ab; font-size: 12px; }
+.modal-field input, .modal-field textarea { padding: 5px 8px; background: #1a1c21; border: 1px solid #3a3e48; border-radius: 4px; color: inherit; font: inherit; resize: vertical; }
+.modal-check { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; color: #c5c9d1; }
+.modal-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-buttons button { padding: 4px 14px; border-radius: 4px; background: #2d313b; border: 1px solid #3a3e48; color: inherit; font: inherit; cursor: pointer; }
+.modal-buttons button.primary { background: #3d5a80; }
+.modal-buttons button:disabled { opacity: 0.45; cursor: default; }
+.tool-main:disabled { opacity: 0.45; cursor: default; }
+.sp-error { margin: 6px 8px; padding: 6px 8px; border-radius: 4px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
+.sp-error p { margin: 0 0 4px; }
+.sp-error button { font: inherit; padding: 1px 10px; border-radius: 3px; background: #2a2d35; color: inherit; border: 1px solid #3a3e48; cursor: pointer; }

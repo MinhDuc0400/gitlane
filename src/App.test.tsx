@@ -297,7 +297,7 @@ test("tab right-click menu opens in editor, reveals and closes", async () => {
 
 test("side panel: loads data, jumps, shows stash commits and opens worktrees", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [{} as never], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [{} as never], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.openRepoTab).mockResolvedValue(one("wt"));
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -316,7 +316,7 @@ test("side panel: loads data, jumps, shows stash commits and opens worktrees", a
 
 test("side panel filter changes reach the graph, and the graph's own changes reach the panel", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   const filter = { solo: ["refs/heads/main"], hidden: [] };
   const summary = { generation: 2, len: 3, width: 1, filter };
   vi.mocked(api.graphSetFilter).mockResolvedValue(summary);
@@ -335,7 +335,7 @@ test("side panel filter changes reach the graph, and the graph's own changes rea
 
 test("a failed filter change toasts the error", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.graphSetFilter).mockRejectedValue("filter boom");
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -345,7 +345,7 @@ test("a failed filter change toasts the error", async () => {
 
 test("repo-changed with ref changes refreshes the active tab and the side panel only", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockClear().mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockClear().mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.refreshTab).mockReset().mockResolvedValue(repoTab);
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -376,7 +376,7 @@ const named = (name: string): TabsView => ({
 
 async function repoTabWithListener() {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.refreshTab).mockReset();
   vi.mocked(api.setActiveTab).mockReset();
   render(<App />);
