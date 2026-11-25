@@ -40,9 +40,12 @@ pub fn check_tag_name(runner: &GitRunner, root: &Path, name: &str) -> Result<(),
     validate(runner, root, name, "tag", &["check-ref-format", &full])
 }
 
-fn check_remote_name(remote: &str) -> Result<(), GitError> {
-    if remote.is_empty() || remote.starts_with('-') {
-        return Err(plain_error(format!("Invalid remote name: {remote}")));
+/// The remote must be one `git remote` lists, so a URL or transport string never reaches git.
+fn check_remote_name(runner: &GitRunner, root: &Path, remote: &str) -> Result<(), GitError> {
+    let out = runner.run(root, &["remote"], Access::Read)?;
+    let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+    if remote.is_empty() || !listed.lines().any(|l| l == remote) {
+        return Err(plain_error(format!("No remote named {remote}.")));
     }
     Ok(())
 }
@@ -55,7 +58,7 @@ pub fn checkout(runner: &GitRunner, root: &Path, name: &str) -> Result<(), GitEr
 /// Switches to the local branch that tracks `name` (`origin/feature/x`), else to the local
 /// branch of the same short name, else creates it tracking `name`. Returns the toast text.
 pub fn checkout_remote(runner: &GitRunner, root: &Path, remote: &str, name: &str) -> Result<String, GitError> {
-    check_remote_name(remote)?;
+    check_remote_name(runner, root, remote)?;
     let branch = name
         .strip_prefix(remote)
         .and_then(|b| b.strip_prefix('/'))
@@ -133,7 +136,7 @@ pub fn delete_remote_branch(
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<(), GitError> {
-    check_remote_name(remote)?;
+    check_remote_name(runner, root, remote)?;
     check_branch_name(runner, root, branch)?;
     let opts = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
     runner
@@ -468,6 +471,34 @@ mod tests {
         run(&r, Op::CreateTag { name: "rel/Ức-1".into(), sha, message: Some("Ức".into()) }).unwrap();
         assert_eq!(r.git(&["tag"]), "rel/Ức-1\n");
         run(&r, Op::DeleteTag { name: "rel/Ức-1".into() }).unwrap();
+    }
+
+    #[test]
+    fn remote_must_be_a_configured_remote() {
+        let (o, c) = clone_with_remote_feature();
+        for remote in ["-x", "/tmp/x", "https://example.invalid/x", "ext::sh -c true", "nope", ""] {
+            let op = Op::DeleteRemoteBranch { remote: remote.into(), branch: "feature/x".into() };
+            assert_eq!(run(&c, op).unwrap_err().to_string(), format!("No remote named {remote}."));
+        }
+        let op = Op::CheckoutRemote { remote: "nope".into(), name: "nope/feature/x".into() };
+        assert_eq!(run(&c, op).unwrap_err().to_string(), "No remote named nope.");
+        assert!(o.git(&["branch"]).contains("feature/x"));
+        assert_eq!(cur(&c), "main");
+    }
+
+    #[test]
+    fn dashed_or_invalid_names_refused_before_git() {
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.branch("b");
+        for (old, new) in [("-x", "n"), ("b", "-n"), ("b", "a..b")] {
+            assert!(run(&r, Op::RenameBranch { old: old.into(), new: new.into() }).is_err());
+        }
+        for up in ["--x", "-", "a..b", ""] {
+            let op = Op::SetUpstream { branch: "b".into(), upstream: Some(up.into()) };
+            assert!(run(&r, op).unwrap_err().to_string().starts_with("Invalid branch name"));
+        }
+        assert_eq!(branches(&r), "b\nmain\n");
     }
 
     #[test]
