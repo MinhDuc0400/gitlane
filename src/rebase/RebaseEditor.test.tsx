@@ -137,3 +137,28 @@ test("Esc during an IME composition does not cancel", () => {
   fireEvent.keyDown(document.activeElement!, { key: "Escape", keyCode: 229 });
   expect(screen.getByRole("dialog")).toBeTruthy();
 });
+
+const box = (name: string) => screen.getByLabelText(name) as HTMLTextAreaElement;
+
+test("a combined message typed for one group is replaced when the group changes", () => {
+  open();
+  fireEvent.change(action("b"), { target: { value: "Squash" } });
+  fireEvent.change(box("Combined message"), { target: { value: "typed" } });
+  // c joins the group: the box shows the fresh combined message.
+  fireEvent.change(action("c"), { target: { value: "Squash" } });
+  expect(box("Combined message").value).toBe("A msg\n\nB msg\n\nC msg");
+  fireEvent.change(box("Combined message"), { target: { value: "typed again" } });
+  // Moving c below b (still both squashed into a) changes the order: fresh again.
+  fireEvent.keyDown(items()[0], { key: "ArrowDown", altKey: true });
+  expect(order()).toEqual(["b summary", "c summary", "a summary"]);
+  expect(box("Combined message").value).toBe("A msg\n\nC msg\n\nB msg");
+});
+
+test("a Reword's typed text does not carry into the combined box when a squash joins", () => {
+  open();
+  fireEvent.change(action("a"), { target: { value: "Reword" } });
+  fireEvent.change(box("Message"), { target: { value: "reworded" } });
+  fireEvent.change(action("b"), { target: { value: "Squash" } });
+  expect(screen.queryByLabelText("Message")).toBeNull();
+  expect(box("Combined message").value).toBe("A msg\n\nB msg");
+});

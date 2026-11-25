@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { RebasePlan } from "../types";
-import { initialRows, groupMessage, moveRow, problem, toTodo, type EditorRow } from "./todo";
+import { initialRows, groupMessage, moveRow, problem, reconcile, toTodo, type EditorRow } from "./todo";
 
 const commit = (sha: string, message: string) => ({ sha, summary: message.split("\n")[0], message, author: "a", time: 0 });
 const plan: RebasePlan = {
@@ -72,4 +72,38 @@ test("problem_only_comment_lines", () => {
   expect(problem([row("b", "Squash"), row("a", "Pick", "#1\n#2")])).toBe("A commit message can't be empty.");
   expect(problem([row("a", "Reword", "Real\n#123")])).toBeNull();
   expect(problem([row("a", "Reword", " #indented")])).toBeNull();
+});
+
+test("reconcile_resets_a_combined_message_when_the_group_changes", () => {
+  const rows = [row("c", "Pick"), row("b", "Squash"), row("a", "Pick", "typed")];
+  // Typing in the box keeps the text.
+  expect(reconcile(rows, rows)[2].edited).toBe("typed");
+  // A row joins the group (its action changes to Squash or Fixup): fresh combined message.
+  for (const a of ["Squash", "Fixup"] as const) {
+    const next = [row("c", a), row("b", "Squash"), row("a", "Pick", "typed")];
+    expect(reconcile(rows, next)[2].edited).toBeNull();
+  }
+  // A member leaves (dropped) or the order changes.
+  expect(reconcile(rows, [row("c", "Pick"), row("b", "Drop"), row("a", "Pick", "typed")])[2].edited).toBeNull();
+  const g = [row("c", "Squash"), row("b", "Squash"), row("a", "Pick", "typed")];
+  expect(reconcile(g, [row("b", "Squash"), row("c", "Squash"), row("a", "Pick", "typed")])[2].edited).toBeNull();
+  // A Pick head without a squash any more carries no message.
+  expect(reconcile(rows, [row("c", "Pick"), row("b", "Pick"), row("a", "Pick", "typed")])[2].edited).toBeNull();
+});
+
+test("reconcile_keeps_a_reword_message_until_a_squash_joins", () => {
+  const rows = [row("b", "Pick"), row("a", "Reword", "reworded")];
+  // An unrelated change keeps the reword text; a fixup joining does not change the message box.
+  expect(reconcile(rows, [row("b", "Drop"), row("a", "Reword", "reworded")])[1].edited).toBe("reworded");
+  expect(reconcile(rows, [row("b", "Fixup"), row("a", "Reword", "reworded")])[1].edited).toBe("reworded");
+  // A squash joining: the combined box starts from the group's messages, not the reword text.
+  const next = reconcile(rows, [row("b", "Squash"), row("a", "Reword", "reworded")]);
+  expect(next[1].edited).toBeNull();
+  expect(toTodo(next)[0].message).toBe("A msg\n\nB msg");
+});
+
+test("group_message_lists_squashed_messages_oldest_first", () => {
+  const rows = [row("c", "Squash"), row("b", "Squash"), row("a", "Pick")];
+  expect(groupMessage(rows, 2)).toBe("A msg\n\nB msg\n\nC msg");
+  expect(groupMessage([row("c", "Squash"), row("b", "Fixup"), row("a", "Pick")], 2)).toBe("A msg\n\nC msg");
 });

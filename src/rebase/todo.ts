@@ -45,8 +45,8 @@ function members(rows: EditorRow[], head: number): EditorRow[] {
 
 /** The default combined message: the head's, then each squashed message oldest first; fixups add nothing. */
 export function groupMessage(rows: EditorRow[], head: number): string {
+  // `members` walks up from the head: oldest first already.
   const squashed = members(rows, head)
-    .reverse()
     .filter((r) => r.action === "Squash")
     .map((r) => r.message);
   return [rows[head].message, ...squashed].join("\n\n");
@@ -72,6 +72,30 @@ export function problem(rows: EditorRow[]): string | null {
     if (m !== null && (m.trim() === "" || onlyComments(m))) return EMPTY_MSG;
   }
   return null;
+}
+
+/** What the group at head `i` combines: its Squash / Fixup members in order; null when `i` is no group head. */
+function groupKey(rows: EditorRow[], i: number): string | null {
+  return isHead(rows[i].action) ? members(rows, i).map((r) => `${r.sha}:${r.action}`).join(",") : null;
+}
+
+/**
+ * `next` after a change to `prev`, with typed messages kept only where they still apply: a Pick
+ * without a squash carries none, and a head whose group changed (a row moved in or out, or its
+ * action changed to or from Squash / Fixup / Drop) starts again from the fresh combined message,
+ * so neither a stale combined text nor a Reword's own text carries into the Combined box.
+ */
+export function reconcile(prev: EditorRow[], next: EditorRow[]): EditorRow[] {
+  return next.map((r, i) => {
+    if (r.edited === null) return r;
+    if (!isHead(r.action)) return { ...r, edited: null };
+    const squashNow = hasSquash(next, i);
+    if (r.action === "Pick" && !squashNow) return { ...r, edited: null };
+    const p = prev.findIndex((x) => x.sha === r.sha);
+    const squashBefore = p >= 0 && isHead(prev[p].action) && hasSquash(prev, p);
+    const changed = (p >= 0 ? groupKey(prev, p) : null) !== groupKey(next, i);
+    return changed && (squashNow || squashBefore) ? { ...r, edited: null } : r;
+  });
 }
 
 /** The core's todo: oldest first; only a group head carries a message. */

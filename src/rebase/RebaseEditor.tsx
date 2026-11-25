@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RebaseAction, RebasePlan, TodoItem } from "../types";
-import { groupMessage, hasSquash, initialRows, moveRow, problem, toTodo, type EditorRow } from "./todo";
+import { groupMessage, hasSquash, initialRows, moveRow, problem, reconcile, toTodo, type EditorRow } from "./todo";
 import "./rebase.css";
 
 export type OpenRebaseEditor = (plan: RebasePlan) => Promise<TodoItem[] | null>;
@@ -29,9 +29,8 @@ function RebaseEditor({ plan, onDone }: { plan: RebasePlan; onDone: (todo: TodoI
     refocus.current = null;
   }, [rows]);
 
-  /** A typed message only means something on a group head that needs one. */
-  const update = (next: EditorRow[]) =>
-    setRows(next.map((r, i) => (r.edited !== null && r.action === "Pick" && !hasSquash(next, i) ? { ...r, edited: null } : r)));
+  /** A typed message only means something on a group head that needs one, for the group it was typed for. */
+  const update = (next: EditorRow[]) => setRows(reconcile(rows, next));
   const setAction = (i: number, action: RebaseAction) =>
     update(rows.map((r, j) => (j === i ? { ...r, action, edited: null } : r)));
   const setEdited = (i: number, edited: string) => update(rows.map((r, j) => (j === i ? { ...r, edited } : r)));
