@@ -41,6 +41,19 @@ impl TestRepo {
 
     /// Write `files` (path, content), stage everything, commit; returns the sha.
     pub fn commit(&self, msg: &str, files: &[(&str, &str)]) -> String {
+        self.write_and_stage(files);
+        self.git(&["commit", "--allow-empty", "-m", msg]);
+        self.git(&["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    /// Like [`commit`](Self::commit), with author and committer date `@<unix_time> +0000`.
+    pub fn commit_at(&self, msg: &str, files: &[(&str, &str)], unix_time: i64) -> String {
+        self.write_and_stage(files);
+        self.git_at(&["commit", "--allow-empty", "-m", msg], unix_time);
+        self.git(&["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    fn write_and_stage(&self, files: &[(&str, &str)]) {
         for (name, content) in files {
             let p = self.root.join(name);
             if let Some(parent) = p.parent() {
@@ -49,8 +62,6 @@ impl TestRepo {
             std::fs::write(&p, content).expect("write file");
         }
         self.git(&["add", "-A"]);
-        self.git(&["commit", "--allow-empty", "-m", msg]);
-        self.git(&["rev-parse", "HEAD"]).trim().to_string()
     }
 
     pub fn branch(&self, name: &str) {
@@ -67,10 +78,31 @@ impl TestRepo {
         self.git(&["rev-parse", "HEAD"]).trim().to_string()
     }
 
+    /// Like [`merge`](Self::merge), with author and committer date `@<unix_time> +0000`.
+    pub fn merge_at(&self, name: &str, msg: &str, unix_time: i64) -> String {
+        self.git_at(&["merge", "--no-ff", "-m", msg, name], unix_time);
+        self.git(&["rev-parse", "HEAD"]).trim().to_string()
+    }
+
     /// Run git in the repo; returns stdout, panics on failure.
     pub fn git(&self, args: &[&str]) -> String {
+        self.git_env(args, &[])
+    }
+
+    /// Git only reads `<unix_time> +0000` as a raw timestamp for values above
+    /// 100,000,000; the `@` prefix makes small test times like 100 parse too.
+    fn git_at(&self, args: &[&str], unix_time: i64) -> String {
+        let date = format!("@{unix_time} +0000");
+        self.git_env(
+            args,
+            &[("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)],
+        )
+    }
+
+    fn git_env(&self, args: &[&str], envs: &[(&str, &str)]) -> String {
         let out = Command::new("git")
             .args(args)
+            .envs(envs.iter().copied())
             .current_dir(&self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

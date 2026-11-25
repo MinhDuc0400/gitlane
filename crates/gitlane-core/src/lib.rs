@@ -2,6 +2,7 @@
 
 pub mod env;
 pub mod git_bin;
+pub mod index;
 pub mod runner;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
