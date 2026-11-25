@@ -218,7 +218,7 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
             .collect();
         let r = s.rng.below(100);
 
-        if open.len() < MIN_OPEN || (!behind && r >= 15 && r < 25 && open.len() < MAX_OPEN) {
+        if open.len() < MIN_OPEN || (!behind && (15..25).contains(&r) && open.len() < MAX_OPEN) {
             // Start a new branch (its first commit counts).
             let target = match s.rng.below(100) {
                 0..=39 => 1 + s.rng.below(3),
