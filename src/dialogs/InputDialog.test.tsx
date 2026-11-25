@@ -92,3 +92,13 @@ test("a multiline field keeps inner newlines, trims the ends and Enter does not 
   fireEvent.click(ok());
   expect(await result).toEqual({ body: "one\n\n two" });
 });
+
+test("Enter during an IME composition does not submit", async () => {
+  const result = open();
+  fireEvent.change(input(), { target: { value: "viet" } });
+  fireEvent.keyDown(input(), { key: "Enter", isComposing: true });
+  fireEvent.keyDown(input(), { key: "Enter", keyCode: 229 });
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  fireEvent.keyDown(input(), { key: "Enter" });
+  expect((await result)?.name).toBe("viet");
+});

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { GraphFilter, LocalBranch, RemoteBranch, SidePanelData, StashEntry, TagRef } from "../types";
 
 interface Props {
@@ -11,7 +11,8 @@ interface Props {
   filter: GraphFilter;
   onJump: (sha: string) => void;
   onShowCommit: (sha: string) => void;
-  onSetFilter: (filter: GraphFilter) => void;
+  /** Resolves false when the filter could not be applied (the prop then stays as it was). */
+  onSetFilter: (filter: GraphFilter) => void | Promise<boolean>;
   onOpenRepo: (path: string) => void;
   onLocalMenu: (b: LocalBranch) => void;
   onRemoteMenu: (b: RemoteBranch) => void;
@@ -47,7 +48,7 @@ function RefActions({
     update(change);
   };
   return (
-    <span className="sp-actions">
+    <span className="sp-actions" onDoubleClick={(e) => e.stopPropagation()}>
       <button
         aria-label={`Solo ${name}`}
         aria-pressed={solo}
@@ -96,15 +97,23 @@ export function SidePanel({
   const [query, setQuery] = useState("");
   // Two clicks can land before the first one's new filter comes back as the prop, so each click
   // builds on the filter the previous click produced; a new prop replaces it.
-  const seen = useRef(filter);
+  const applied = useRef(filter);
   const latest = useRef(filter);
-  if (seen.current !== filter) {
-    seen.current = filter;
+  useEffect(() => {
+    applied.current = filter;
     latest.current = filter;
-  }
+  }, [filter]);
   const update = (change: (f: GraphFilter) => GraphFilter) => {
     latest.current = change(latest.current);
-    onSetFilter(latest.current);
+    // A filter that was not applied must not be built on by the next click.
+    void Promise.resolve(onSetFilter(latest.current)).then(
+      (ok) => {
+        if (ok === false) latest.current = applied.current;
+      },
+      () => {
+        latest.current = applied.current;
+      },
+    );
   };
   const [collapsed, setCollapsed] = useState<Partial<Record<Key, boolean>>>({});
   const q = query.trim().toLowerCase();

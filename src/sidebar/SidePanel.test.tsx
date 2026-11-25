@@ -184,3 +184,22 @@ test("sections that failed to load are reported next to the ones that did", () =
   expect(screen.getByRole("alert").textContent).toContain("Stashes: fatal: bad object");
   expect(section(/^Local \(3\)/)).toBeTruthy();
 });
+
+test("double-clicking Solo or Hide never opens the branch", () => {
+  const p = setup();
+  for (const name of ["Solo feature/x", "Hide feature/x", "Solo origin/other", "Hide origin/other"]) {
+    fireEvent.doubleClick(screen.getByRole("button", { name }));
+  }
+  expect(p.onLocalOpen).not.toHaveBeenCalled();
+  expect(p.onRemoteOpen).not.toHaveBeenCalled();
+});
+
+test("after a failed filter change the next click builds on the applied filter", async () => {
+  const p = setup();
+  p.onSetFilter.mockResolvedValueOnce(false);
+  fireEvent.click(screen.getByRole("button", { name: "Solo main" }));
+  await Promise.resolve();
+  await Promise.resolve();
+  fireEvent.click(screen.getByRole("button", { name: "Hide old" }));
+  expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: [], hidden: ["refs/heads/old"] });
+});

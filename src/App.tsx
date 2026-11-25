@@ -189,14 +189,16 @@ export default function App() {
     [],
   );
 
-  const setGraphFilter = async (next: GraphFilter) => {
-    if (!root) return;
+  const setGraphFilter = async (next: GraphFilter): Promise<boolean> => {
+    if (!root) return false;
     try {
       const summary = await graphSetFilter(root, next);
       setPushed({ root, summary });
       onGraphFilter(summary.filter);
+      return true;
     } catch (e) {
       toast(message(e));
+      return false;
     }
   };
 
@@ -271,7 +273,7 @@ export default function App() {
                 filter={filter}
                 onJump={jump}
                 onShowCommit={selectCommit}
-                onSetFilter={(f) => void setGraphFilter(f)}
+                onSetFilter={setGraphFilter}
                 onOpenRepo={(p) => void run(() => openRepoTab(p))}
                 onLocalMenu={(b) => refMenu(localBranchMenu(b, refCtx))}
                 onRemoteMenu={(b) => refMenu(remoteBranchMenu(b, refCtx))}

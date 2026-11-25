@@ -52,7 +52,7 @@ function InputDialog({ spec, onDone }: { spec: PromptSpec; onDone: (v: PromptVal
           if (e.key === "Escape") {
             e.preventDefault();
             onDone(null);
-          } else if (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.type === "text") {
+          } else if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 && e.target instanceof HTMLInputElement && e.target.type === "text") {
             e.preventDefault();
             submit();
           }
