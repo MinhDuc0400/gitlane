@@ -3,6 +3,7 @@ import type { CommitMenuCtx } from "../graph/commitMenu";
 import type { CommitDetails, GraphRow, Op, RewriteInfo, TodoItem, WorkingStatus } from "../types";
 import { noteText } from "../ops/useOps";
 import type { OpenRebaseEditor } from "./RebaseEditor";
+import { EMPTY_MSG, onlyComments } from "./todo";
 
 export type Confirm = (message: string, okLabel: string) => Promise<boolean>;
 
@@ -46,6 +47,11 @@ export async function editMessageFlow(row: GraphRow, ctx: RewriteCtx): Promise<v
   if (!v) return;
   const message = v.message as string;
   if (message === "" || message === details.message.trim()) return;
+  // git drops `#` lines; a message of nothing else would stop the rebase.
+  if (onlyComments(message)) {
+    ctx.toast(EMPTY_MSG);
+    return;
+  }
   const autostash = await askAutostash(ctx.status, ctx.confirm);
   if (autostash === null) return;
   await runRewrite(ctx, { kind: "EditCommit", sha: row.sha, edit: { type: "Reword", message }, autostash }, "Edit message");

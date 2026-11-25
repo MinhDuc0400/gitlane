@@ -65,3 +65,11 @@ test("problem_empty_message", () => {
   expect(problem([row("b", "Squash"), row("a", "Pick", "")])).toBe("A commit message can't be empty.");
   expect(problem([row("a", "Reword", "ok")])).toBeNull();
 });
+
+test("problem_only_comment_lines", () => {
+  expect(problem([row("a", "Reword", "#123 fix")])).toBe("A commit message can't be empty.");
+  expect(problem([row("a", "Reword", "# a\n\n# b\n")])).toBe("A commit message can't be empty.");
+  expect(problem([row("b", "Squash"), row("a", "Pick", "#1\n#2")])).toBe("A commit message can't be empty.");
+  expect(problem([row("a", "Reword", "Real\n#123")])).toBeNull();
+  expect(problem([row("a", "Reword", " #indented")])).toBeNull();
+});

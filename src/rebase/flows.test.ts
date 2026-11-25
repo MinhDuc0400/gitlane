@@ -175,3 +175,17 @@ test("rebase_onto_sends_the_expected_branch", async () => {
     { stream: true, label: "Rebase onto" },
   );
 });
+
+test("edit_message_of_only_comment_lines_is_refused", async () => {
+  for (const message of ["#123 fix", "# a\n\n# b\n"]) {
+    vi.mocked(ctx.prompt).mockResolvedValue({ message });
+    await editMessageFlow(row, ctx);
+  }
+  expect(ctx.run).not.toHaveBeenCalled();
+  expect(ctx.toast).toHaveBeenCalledTimes(2);
+  expect(ctx.toast).toHaveBeenCalledWith("A commit message can't be empty.");
+  // A comment line after real text is fine (git drops just that line).
+  vi.mocked(ctx.prompt).mockResolvedValue({ message: "Real\n#123" });
+  await editMessageFlow(row, ctx);
+  expect(ctx.run).toHaveBeenCalledTimes(1);
+});
