@@ -1,0 +1,414 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { graphFind, graphOpen, graphRowOf, graphRows, graphSetFilter, reportPerf } from "../api";
+import { useVirtualRows } from "../lib/useVirtualRows";
+import { showContextMenu } from "../menu";
+import type { GraphSummary } from "../types";
+import { FilterChip, isFiltered } from "./FilterChip";
+import { FindBar, isMatch } from "./FindBar";
+import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
+import { RefPills } from "./RefPill";
+import { RowCache } from "./rowCache";
+
+const OVERSCAN = 10;
+
+interface Props {
+  root: string;
+  selectedSha: string | null;
+  onSelect: (sha: string) => void;
+  /** Scroll to and select this commit whenever `nonce` changes. */
+  jumpTo: { sha: string; nonce: number } | null;
+  /** The jump target is not in the current view (e.g. hidden by the filter). */
+  onJumpMissing: (sha: string) => void;
+}
+
+const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** Local time as `YYYY-MM-DD HH:mm`. */
+export function formatTime(unix: number): string {
+  const d = new Date(unix * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }: Props) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const findInput = useRef<HTMLInputElement>(null);
+  const [cache] = useState(() => new RowCache());
+  const [summary, setSummary] = useState<GraphSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [, setPagesLanded] = useState(0);
+  const [selRow, setSelRow] = useState<number | null>(null);
+  /** A selected row whose page is not cached yet; `onSelect` fires once it lands. */
+  const [pendingRow, setPendingRow] = useState<number | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [matches, setMatches] = useState<number[] | null>(null);
+  const [matchIdx, setMatchIdx] = useState(0);
+
+  // Async replies check these instead of closed-over state.
+  const session = useRef(0);
+  const opened = useRef<Promise<unknown>>(Promise.resolve());
+  const summaryRef = useRef<GraphSummary | null>(null);
+  const inflight = useRef(new Set<number>());
+  const resyncing = useRef(false);
+  const findSeq = useRef(0);
+  const scrollReq = useRef<{ row: number; center: boolean } | null>(null);
+  const perf = useRef({ t0: 0, done: true });
+  const frame = useRef(0);
+  const perfFrame = useRef(0);
+  const latest = useRef({ root, onSelect, onJumpMissing, selectedSha });
+  latest.current = { root, onSelect, onJumpMissing, selectedSha };
+
+  const { first, last, totalHeight } = useVirtualRows({
+    count: summary?.len ?? 0,
+    rowHeight: ROW_HEIGHT,
+    overscan: OVERSCAN,
+    scrollRef,
+  });
+
+  const apply = useCallback(
+    (s: GraphSummary) => {
+      const prev = summaryRef.current;
+      summaryRef.current = s;
+      if (prev?.generation !== s.generation) {
+        cache.reset(s.generation);
+        // Row numbers change with the generation: find the selected commit again.
+        const sha = latest.current.selectedSha;
+        if (prev && sha) {
+          const id = session.current;
+          graphRowOf(root, sha).then(
+            (r) => id === session.current && setSelRow(r),
+            () => {},
+          );
+        }
+        setMatches(null);
+      }
+      setSummary(s);
+    },
+    [cache, root],
+  );
+
+  // Open (or re-open on a root change) and start the first-paint clock.
+  useEffect(() => {
+    const id = ++session.current;
+    cache.reset(-1);
+    summaryRef.current = null;
+    inflight.current = new Set();
+    setSummary(null);
+    setError(null);
+    setSelRow(null);
+    setPendingRow(null);
+    setMatches(null);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    perf.current = { t0: performance.now(), done: false };
+    opened.current = graphOpen(root).then(
+      (s) => id === session.current && apply(s),
+      (e) => id === session.current && setError(message(e)),
+    );
+    return () => {
+      session.current++;
+    };
+  }, [root, cache, apply]);
+
+  const resync = useCallback(() => {
+    if (resyncing.current) return;
+    resyncing.current = true;
+    const id = session.current;
+    graphOpen(root)
+      .then(
+        (s) => id === session.current && apply(s),
+        (e) => id === session.current && setError(message(e)),
+      )
+      .finally(() => (resyncing.current = false));
+  }, [root, apply]);
+
+  // Request the pages of the visible window (and of a pending selection), one request per page.
+  useEffect(() => {
+    if (!summary || summary.len === 0) return;
+    const id = session.current;
+    const set = inflight.current;
+    const wanted = cache.missingPages(first, last);
+    if (pendingRow !== null) wanted.push(...cache.missingPages(pendingRow, pendingRow));
+    for (const p of new Set(wanted)) {
+      if (set.has(p)) continue;
+      set.add(p);
+      graphRows(root, p * cache.pageSize, cache.pageSize).then(
+        (page) => {
+          set.delete(p);
+          if (id !== session.current) return;
+          const cur = summaryRef.current;
+          if (cur && page.generation > cur.generation) return resync();
+          cache.put(page); // dropped if stale; the re-render below requests it again
+          setPagesLanded((n) => n + 1);
+        },
+        (e) => {
+          set.delete(p);
+          if (id === session.current) setError(message(e));
+        },
+      );
+    }
+  });
+
+  // A pending selection resolves as soon as its row is cached.
+  useEffect(() => {
+    if (pendingRow === null) return;
+    const row = cache.get(pendingRow);
+    if (row) {
+      setPendingRow(null);
+      latest.current.onSelect(row.sha);
+    }
+  });
+
+  useEffect(() => {
+    if (selectedSha === null) setSelRow(null);
+  }, [selectedSha]);
+
+  const select = useCallback(
+    (r: number, center = false, knownSha?: string) => {
+      const s = summaryRef.current;
+      if (!s || r < 0 || r >= s.len) return;
+      setSelRow(r);
+      scrollReq.current = { row: r, center };
+      const sha = knownSha ?? cache.get(r)?.sha;
+      if (sha) {
+        setPendingRow(null);
+        latest.current.onSelect(sha);
+      } else {
+        setPendingRow(r);
+      }
+    },
+    [cache],
+  );
+
+  // Jump: select the commit if the view shows it, otherwise tell the parent. Keyed on the
+  // request only, so a root change does not replay an old jump in the new repo.
+  const jumpNonce = jumpTo?.nonce;
+  const jumpSha = jumpTo?.sha;
+  useEffect(() => {
+    if (jumpSha === undefined) return;
+    const id = session.current;
+    opened.current
+      .then(() => graphRowOf(latest.current.root, jumpSha))
+      .then(
+        (r) => {
+          if (id !== session.current) return;
+          if (r === null) latest.current.onJumpMissing(jumpSha);
+          else select(r, true, jumpSha);
+        },
+        (e) => id === session.current && setError(message(e)),
+      );
+  }, [jumpNonce, jumpSha, select]);
+
+  // Scroll a newly selected row into view once the spacer has its height.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const req = scrollReq.current;
+    if (!el || !req || !summary) return;
+    scrollReq.current = null;
+    const top = req.row * ROW_HEIGHT;
+    const h = el.clientHeight;
+    if (top >= el.scrollTop && top + ROW_HEIGHT <= el.scrollTop + h) return;
+    if (req.center) el.scrollTop = Math.max(0, top - (h - ROW_HEIGHT) / 2);
+    else el.scrollTop = top < el.scrollTop ? top : top + ROW_HEIGHT - h;
+  });
+
+  // Lanes: one canvas the size of the viewport's graph column, drawn in an animation frame.
+  const drawNow = useCallback(() => {
+    const el = scrollRef.current;
+    const canvas = canvasRef.current;
+    const s = summaryRef.current;
+    if (!el || !canvas || !s) return;
+    const drawn = paintViewport(canvas, {
+      width: graphColumnWidth(s.width),
+      height: el.clientHeight,
+      scrollTop: el.scrollTop,
+      len: s.len,
+      rowAt: (r) => cache.get(r),
+    });
+    if (drawn > 0 && !perf.current.done) {
+      // Rows and lanes are on screen after this frame; report in the next one.
+      perf.current.done = true;
+      const { t0 } = perf.current;
+      perfFrame.current = requestAnimationFrame(
+        () => void reportPerf("first_paint", performance.now() - t0).catch(() => {}),
+      );
+    }
+  }, [cache]);
+
+  const scheduleDraw = useCallback(() => {
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      drawNow();
+    });
+  }, [drawNow]);
+
+  useEffect(() => scheduleDraw());
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    el?.addEventListener("scroll", scheduleDraw, { passive: true });
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleDraw) : null;
+    if (el) ro?.observe(el);
+    return () => {
+      el?.removeEventListener("scroll", scheduleDraw);
+      ro?.disconnect();
+      cancelAnimationFrame(frame.current);
+      cancelAnimationFrame(perfFrame.current);
+      frame.current = 0;
+    };
+  }, [scheduleDraw]);
+
+  // Find: ⌘F opens the bar (or refocuses it).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setFindOpen(true);
+        findInput.current?.focus();
+        findInput.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const onSearch = (query: string) => {
+    const id = ++findSeq.current;
+    if (!query.trim()) return setMatches(null);
+    graphFind(root, query).then(
+      (res) => {
+        if (id !== findSeq.current || res.generation !== summaryRef.current?.generation) return;
+        setMatches(res.rows);
+        setMatchIdx(0);
+        if (res.rows.length > 0) select(res.rows[0], true);
+      },
+      (e) => id === findSeq.current && setError(message(e)),
+    );
+  };
+
+  const step = (delta: number) => {
+    if (!matches || matches.length === 0) return;
+    const i = (matchIdx + delta + matches.length) % matches.length;
+    setMatchIdx(i);
+    select(matches[i], true);
+  };
+
+  const closeFind = () => {
+    findSeq.current++;
+    setFindOpen(false);
+    setMatches(null);
+    scrollRef.current?.focus();
+  };
+
+  const clearFilter = () => {
+    const id = session.current;
+    graphSetFilter(root, { solo: [], hidden: [] }).then(
+      (s) => id === session.current && apply(s),
+      (e) => id === session.current && setError(message(e)),
+    );
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const len = summaryRef.current?.len ?? 0;
+    if (len === 0) return;
+    const next = selRow === null ? 0 : selRow + (e.key === "ArrowDown" ? 1 : -1);
+    select(Math.max(0, Math.min(len - 1, next)));
+  };
+
+  const onRowMenu = (e: React.MouseEvent, sha: string) => {
+    e.preventDefault();
+    showContextMenu([
+      { label: "Copy commit SHA", action: () => void writeText(sha).catch((err) => setError(message(err))) },
+    ]).catch((err) => setError(message(err)));
+  };
+
+  const status = matches === null ? "" : matches.length === 0 ? "No matches" : `${matchIdx + 1} of ${matches.length}`;
+  const graphWidth = graphColumnWidth(summary?.width ?? 0);
+  const filtered = summary !== null && isFiltered(summary.filter);
+
+  const items = [];
+  for (let r = first; r <= last; r++) {
+    const row = cache.get(r);
+    const selected = r === selRow;
+    if (!row) {
+      items.push(<div key={r} role="option" aria-selected={selected} className="graph-row loading" style={{ top: r * ROW_HEIGHT }} />);
+      continue;
+    }
+    const match = matches !== null && isMatch(matches, r);
+    items.push(
+      <div
+        key={r}
+        role="option"
+        aria-selected={selected}
+        className={`graph-row${selected ? " selected" : ""}${match ? " match" : ""}${row.is_head ? " head" : ""}`}
+        style={{ top: r * ROW_HEIGHT }}
+        onClick={() => select(r)}
+        onContextMenu={(e) => onRowMenu(e, row.sha)}
+      >
+        <span className="c-refs">
+          <RefPills refs={row.refs} />
+        </span>
+        <span className="c-graph" />
+        <span className="c-summary" title={row.summary}>
+          {row.summary}
+        </span>
+        <span className="c-author">{row.author}</span>
+        <span className="c-date">{formatTime(row.time)}</span>
+        <span className="c-sha">{row.sha.slice(0, 7)}</span>
+      </div>,
+    );
+  }
+
+  return (
+    <section className="graph-pane" aria-label="Commit graph">
+      {error && (
+        <div className="graph-error" role="alert">
+          {error}
+        </div>
+      )}
+      {findOpen && (
+        <FindBar
+          inputRef={findInput}
+          status={status}
+          onSearch={onSearch}
+          onNext={() => step(1)}
+          onPrev={() => step(-1)}
+          onClose={closeFind}
+        />
+      )}
+      {filtered && summary.len > 0 && <FilterChip filter={summary.filter} onClear={clearFilter} />}
+      <div className="graph-viewport">
+        <div
+          ref={scrollRef}
+          className="graph-scroll"
+          role="listbox"
+          aria-label="Commits"
+          tabIndex={0}
+          onKeyDown={onKeyDown}
+          style={{ "--graph-w": `${graphWidth}px` } as React.CSSProperties}
+        >
+          <div className="graph-spacer" style={{ height: totalHeight }}>
+            {items}
+          </div>
+        </div>
+        <canvas ref={canvasRef} className="graph-lanes" aria-hidden="true" />
+        {summary?.len === 0 && (
+          <div className="graph-empty">
+            {filtered ? (
+              <>
+                <p>No commits match the current filter</p>
+                <FilterChip filter={summary.filter} onClear={clearFilter} />
+              </>
+            ) : (
+              <p>No commits yet</p>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

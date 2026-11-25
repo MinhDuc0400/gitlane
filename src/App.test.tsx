@@ -20,6 +20,16 @@ vi.mock("./api", () => ({
   setActiveTab: vi.fn(),
 }));
 
+const graphPaneProps: { root: string; onJumpMissing: (sha: string) => void }[] = [];
+vi.mock("./graph/GraphPane", () => ({
+  GraphPane: (props: { root: string; onJumpMissing: (sha: string) => void }) => {
+    graphPaneProps.push(props);
+    return <div data-testid="graph-pane" />;
+  },
+}));
+
+const lastPane = () => graphPaneProps[graphPaneProps.length - 1];
+
 import App from "./App";
 import * as api from "./api";
 
@@ -86,4 +96,34 @@ test("close passes the tab path and tabs-changed reloads the tabs", async () => 
   await act(async () => listeners["tabs-changed"]());
   expect(api.getTabs).toHaveBeenCalledTimes(1);
   expect(await screen.findByRole("tab", { name: /fromsecond/ })).toBeInTheDocument();
+});
+
+test("repo tab shows the graph layout and a missing jump target raises a toast", async () => {
+  const repoTab: TabsView = {
+    tabs: [
+      {
+        path: "/r",
+        repo: { root: "/r", git_dir: "/r/.git", name: "r", head: { kind: "Branch", name: "main" } },
+        error: null,
+      },
+    ],
+    active: 0,
+  };
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  expect(lastPane().root).toBe("/r");
+  expect(screen.getByRole("complementary", { name: "Side panel" })).toBeInTheDocument();
+  expect(screen.getByRole("complementary", { name: "Details" })).toBeInTheDocument();
+
+  vi.useFakeTimers();
+  try {
+    act(() => lastPane().onJumpMissing("abc"));
+    expect(screen.getByRole("status")).toHaveTextContent("Commit is hidden by the current filter");
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("status")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });

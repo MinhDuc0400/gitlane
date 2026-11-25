@@ -25,6 +25,7 @@ tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 gitlane-core = { path = "../crates/gitlane-core" }
+tauri-plugin-clipboard-manager = "2"
 
 [dev-dependencies]
 gitlane-core = { path = "../crates/gitlane-core", features = ["testutil"] }

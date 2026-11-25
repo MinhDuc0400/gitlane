@@ -11,9 +11,54 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .tab-close:hover { color: #fff; }
 .tab-add { padding: 8px 14px; font-size: 16px; }
 .banner { display: flex; justify-content: space-between; gap: 12px; padding: 8px 14px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
-main { flex: 1; padding: 24px; overflow: auto; }
+main { flex: 1; min-height: 0; overflow: auto; }
+main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .repo-body h2 { margin: 0 0 4px; }
 .path { color: #7d8390; font-family: ui-monospace, Menlo, monospace; }
 .head { color: #7fd4a0; }
 .repo-body.error { color: #ffb3b8; }
 .empty { color: #7d8390; }
+.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px; background: #2d313b; color: #d7dae0; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); }
+
+/* Repo layout: side | graph | details */
+.repo-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr) 320px; height: 100%; }
+.side-panel, .details-panel { background: #181a1f; border-right: 1px solid #2a2d35; }
+.details-panel { border-right: 0; border-left: 1px solid #2a2d35; }
+
+/* Commit graph */
+.graph-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.graph-error { padding: 6px 12px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
+.find-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: #14161a; border-bottom: 1px solid #2a2d35; }
+.find-bar input { flex: 1; min-width: 0; padding: 3px 8px; font: inherit; color: inherit; background: #1b1d23; border: 1px solid #3a3e48; border-radius: 4px; }
+.find-bar input:focus { outline: none; border-color: #4c8dff; }
+.find-status { min-width: 72px; color: #7d8390; text-align: right; }
+.find-bar button { padding: 2px 6px; color: #7d8390; }
+.find-bar button:hover { color: #fff; }
+.filter-chip { display: flex; align-items: center; gap: 10px; align-self: flex-start; margin: 6px 10px; padding: 3px 4px 3px 10px; border-radius: 12px; background: #2a3550; color: #b9cdf7; }
+.filter-chip button { padding: 1px 8px; border-radius: 10px; background: #3a4870; }
+.filter-chip button:hover { background: #4c5d8e; }
+.graph-viewport { position: relative; flex: 1; min-height: 0; }
+.graph-scroll { position: absolute; inset: 0; overflow-x: hidden; overflow-y: auto; outline: none; }
+.graph-spacer { position: relative; }
+.graph-lanes { position: absolute; top: 0; left: 180px; pointer-events: none; }
+.graph-row { position: absolute; left: 0; right: 0; height: 24px; display: grid; grid-template-columns: 180px var(--graph-w) minmax(0, 1fr) 140px 130px 70px; align-items: center; line-height: 24px; white-space: nowrap; cursor: default; }
+.graph-row > span { overflow: hidden; text-overflow: ellipsis; }
+.graph-row:hover { background: #22252c; }
+.graph-row.match { background: #3a3420; }
+.graph-row.selected { background: #29406b; }
+.graph-scroll:focus .graph-row.selected { background: #2f4d85; }
+.graph-row.head .c-summary { font-weight: 600; }
+.c-refs { display: flex; gap: 4px; padding: 0 6px; }
+.c-summary { padding-right: 12px; }
+.c-author, .c-date, .c-sha { color: #9aa0ab; padding-right: 10px; }
+.c-sha { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.pill { flex: none; max-width: 120px; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; height: 18px; line-height: 18px; border-radius: 3px; font-size: 11px; }
+.pill.local { background: #24406e; color: #cfe0ff; }
+.pill.remote { background: #2c3340; color: #a9b4c6; border: 1px solid #3c4658; line-height: 16px; }
+.pill.tag { background: #4a3a1c; color: #f0d08a; }
+.pill.head { background: #5a2a4a; color: #f5c2e7; }
+.pill.current { font-weight: 700; box-shadow: inset 0 0 0 1px #7fb0ff; }
+.pill.more { background: #2a2d35; color: #9aa0ab; }
+.graph-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: #7d8390; pointer-events: none; }
+.graph-empty > * { pointer-events: auto; }
+.graph-empty .filter-chip { align-self: center; }

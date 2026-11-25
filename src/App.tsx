@@ -4,14 +4,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { closeTab, getTabs, openRepoTab, setActiveTab } from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
+import { GraphPane } from "./graph/GraphPane";
 import type { TabsView } from "./types";
 import "./App.css";
+
+const TOAST_MS = 4000;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
   const [error, setError] = useState<string | null>(null);
+  const [toastText, setToastText] = useState<string | null>(null);
+  const [selectedSha, setSelectedSha] = useState<string | null>(null);
+  // Set by the panels of later tasks (branch list, details) to reveal a commit in the graph.
+  const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
 
   const latest = useRef(0);
 
@@ -31,6 +38,15 @@ export default function App() {
   useEffect(() => {
     void run(getTabs);
   }, [run]);
+
+  // A short notice, distinct from the error banner; the newest one replaces the last.
+  const toastTimer = useRef<ReturnType<typeof setTimeout>>();
+  const toast = useCallback((text: string) => {
+    clearTimeout(toastTimer.current);
+    setToastText(text);
+    toastTimer.current = setTimeout(() => setToastText(null), TOAST_MS);
+  }, []);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
 
   // A second launch (single instance) changed the tabs from the Rust side.
   useEffect(() => {
@@ -56,6 +72,13 @@ export default function App() {
   };
 
   const current = view.active !== null ? view.tabs[view.active] : undefined;
+  const root = current?.repo?.root ?? null;
+
+  // Selection and pending jumps belong to one repo.
+  useEffect(() => {
+    setSelectedSha(null);
+    setJumpTo(null);
+  }, [root]);
 
   return (
     <div className="app">
@@ -74,7 +97,30 @@ export default function App() {
           </button>
         </div>
       )}
-      <main>{current ? <RepoPlaceholder tab={current} /> : <p className="empty">Open a repository with +</p>}</main>
+      <main>
+        {root ? (
+          <div className="repo-layout">
+            <aside className="side-panel" aria-label="Side panel" />
+            <GraphPane
+              root={root}
+              selectedSha={selectedSha}
+              onSelect={setSelectedSha}
+              jumpTo={jumpTo}
+              onJumpMissing={() => toast("Commit is hidden by the current filter")}
+            />
+            <aside className="details-panel" aria-label="Details" />
+          </div>
+        ) : current ? (
+          <RepoPlaceholder tab={current} />
+        ) : (
+          <p className="empty">Open a repository with +</p>
+        )}
+      </main>
+      {toastText && (
+        <div className="toast" role="status">
+          {toastText}
+        </div>
+      )}
     </div>
   );
 }
