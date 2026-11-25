@@ -18,7 +18,8 @@ interface Opts {
 
 /**
  * Follows the backend's `repo-changed` events for `root`: when refs changed, load the new
- * summary and keep the top visible commit at the same pixel offset (scroll anchor).
+ * summary and keep the top visible commit at the same pixel offset (scroll anchor). A view at
+ * the very top stays there, so new commits show up.
  */
 export function useLiveRefresh(opts: Opts) {
   const latest = useRef(opts);
@@ -33,9 +34,10 @@ export function useLiveRefresh(opts: Opts) {
       const id = session.current;
       const mine = ++seq.current;
       // The anchor is taken now, before anything moves: the top row's commit and the offset into it.
+      // At the very top there is none: stay at 0, so new commits appear in view.
       const top = scrollRef.current?.scrollTop ?? 0;
       const row = Math.floor(top / ROW_HEIGHT);
-      const sha = cache.get(row)?.sha ?? null;
+      const sha = top === 0 ? null : (cache.get(row)?.sha ?? null);
       const offset = top - row * ROW_HEIGHT;
       graphOpen(root)
         .then(async (s) => ({ s, row: sha === null ? null : await graphRowOf(root, sha) }))

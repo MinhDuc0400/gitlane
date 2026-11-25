@@ -435,6 +435,24 @@ test("repo_changed_keeps_the_scroll_anchor_and_the_selection", async () => {
   expect(onSelect).not.toHaveBeenCalledWith(null);
 });
 
+test("repo_changed_at_the_very_top_stays_at_the_top_so_new_commits_show", async () => {
+  serve(1000);
+  render(<Harness onSelect={() => {}} />);
+  await screen.findByText("commit 0");
+  const el = screen.getByRole("listbox");
+  expect(el.scrollTop).toBe(0);
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(1001, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => shiftedPage(2, start, count, 1001, 1));
+  vi.mocked(api.graphRowOf).mockImplementation(async (_r, sha) => (sha === fakeRow(0).sha ? 1 : null));
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+  await waitFor(() => expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${1001 * 24}px` }));
+  // The new commit is row 0, on screen; the old top commit simply moved down.
+  expect(await screen.findByText("commit 90000")).toBeInTheDocument();
+  await act(async () => new Promise((r) => setTimeout(r, 10)));
+  expect(el.scrollTop).toBe(0);
+  expect(screen.getByText("commit 0").closest("[role=option]")).toHaveStyle({ top: "24px" });
+});
+
 test("repo_changed_without_the_anchor_commit_keeps_scroll_top_clamped", async () => {
   serve(1000);
   render(<Harness onSelect={() => {}} />);

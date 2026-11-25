@@ -146,7 +146,11 @@ fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, c: Changes) {
 /// Rebuilds until no more changes are queued. A failed rebuild (e.g. the repo was deleted)
 /// keeps the old state and emits nothing.
 fn refresh(session: Arc<RepoSession>, on_event: EventFn) {
-    while let Some(c) = session.refresh.lock().unwrap().next() {
+    loop {
+        // Own statement: the guard is dropped before the rebuild and the emit, so the watcher
+        // can queue more changes meanwhile (and `close` never waits on a rebuild here).
+        let next = session.refresh.lock().unwrap().next();
+        let Some(c) = next else { break };
         if session.closed.load(Ordering::SeqCst) {
             continue;
         }
@@ -505,6 +509,33 @@ mod tests {
         assert_eq!(ev.generation, g.generation);
         assert_eq!(g.view.rows(&g.index, 0, 1)[0].sha, sha);
         assert_eq!(s.builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn refresh_lock_is_free_while_the_event_is_emitted() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let me: Arc<std::sync::OnceLock<Weak<RepoSession>>> = Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let seen = me.clone();
+        // The emit runs on the refresh thread: the watcher must be able to queue a change now.
+        let s = Sessions::new(dir.path().join("view-state.json"), Arc::new(move |e: RepoChangedEvent| {
+            if !e.refs {
+                return;
+            }
+            let free = seen.get().and_then(Weak::upgrade).map(|s| s.refresh.try_lock().is_ok());
+            let _ = tx.lock().unwrap().send(free);
+        }))
+        .watching(test_runner);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let sess = s.get_or_open(&root).unwrap();
+        me.set(Arc::downgrade(&sess)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        repo.branch("new");
+        let free = rx.recv_timeout(Duration::from_secs(3)).expect("no refs event");
+        assert_eq!(free, Some(true), "refresh lock held during rebuild/emit");
     }
 
     #[test]
