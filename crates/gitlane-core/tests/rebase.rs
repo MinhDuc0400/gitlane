@@ -633,3 +633,75 @@ fn merge_conflict_leaves_merge_in_progress() {
     assert_eq!(operation(&dir), None);
     assert_eq!(r.head(), head);
 }
+
+/// An agent's messy branch, tidied through `run_op` alone and force-pushed.
+#[test]
+fn agent_tidy_up_workflow() {
+    let origin = TestRepo::bare();
+    let c = TestRepo::clone_of(&origin);
+    c.commit("base", &[("base", "1\n")]);
+    c.git(&["push", "-q", "origin", "main"]);
+    c.git(&["checkout", "-q", "-b", "feature"]);
+    let s = commits(&c, &["wip", "add parser", "fixup! add parser", "experiment"]);
+    c.git(&["revert", "--no-edit", &s[3]]);
+    commits(&c, &["fix tpyo"]);
+    c.git(&["push", "-q", "-u", "origin", "feature"]);
+    assert_eq!(subjects(&c).len(), 7);
+
+    // Main advances on origin from another clone.
+    let other = TestRepo::clone_of(&origin);
+    let m = other.commit("M", &[("m", "m\n")]);
+    other.git(&["push", "-q", "origin", "main"]);
+
+    let points = std::cell::RefCell::new(Vec::<RestorePoint>::new());
+    let step = |op: Op, label: &str| {
+        let res = run(&c, op).unwrap_or_else(|e| panic!("{label}: {e}"));
+        if let Some(p) = res.restore.clone() {
+            points.borrow_mut().push(p);
+        }
+        res
+    };
+
+    // Fetch: no rewrite, so no restore point.
+    assert!(step(Op::Fetch { background: false }, "fetch").restore.is_none());
+    assert_eq!(c.git(&["rev-parse", "origin/main"]).trim(), m);
+
+    step(onto("origin/main"), "rebase onto");
+    assert_eq!(c.git(&["merge-base", "origin/main", "HEAD"]).trim(), m);
+
+    // Interactive rebase of the 6 commits after origin/main.
+    let p = plan(&c, Some(&m));
+    let t: Vec<String> = p.commits.iter().map(|x| x.sha.clone()).collect();
+    assert_eq!(t.len(), 6);
+    let todo = vec![
+        item(&t[5], Reword, Some("Fix typo")),
+        item(&t[0], Pick, Some("Add parser")),
+        item(&t[1], Squash, None),
+        item(&t[2], Fixup, None),
+        item(&t[3], Drop, None),
+        item(&t[4], Drop, None),
+    ];
+    step(rebase(&p, todo, false), "interactive rebase");
+    assert_eq!(subjects(&c)[..3], ["Add parser", "Fix typo", "M"]);
+
+    // The typo fix is the older of the two; move it up past the parser.
+    let typo = c.git(&["rev-parse", "HEAD~1"]).trim().to_string();
+    step(edit(&typo, CommitEdit::MoveUp), "move up");
+    assert_eq!(subjects(&c)[..3], ["Fix typo", "Add parser", "M"]);
+    assert_eq!(files(&c, "HEAD"), "add parser\nbase\nfix tpyo\nfixup! add parser\nm\nwip\n");
+
+    // Every rewrite gave a restore point; the experiment and its revert left nothing behind.
+    assert_eq!(points.borrow().len(), 3);
+    step(Op::Push { force: true }, "push");
+    let local = c.head();
+    assert_eq!(origin.git(&["rev-parse", "refs/heads/feature"]).trim(), local);
+    assert_eq!(c.git(&["rev-list", "--merges", "origin/main..HEAD"]), "");
+    assert_eq!(c.git(&["rev-list", "--count", "origin/main..HEAD"]).trim(), "2");
+    assert_eq!(c.git(&["merge-base", "origin/main", &local]).trim(), m);
+
+    // Restoring the last restore point undoes the move.
+    let last = points.borrow_mut().pop().unwrap();
+    run(&c, Op::Restore { point: last.clone() }).unwrap();
+    assert_eq!(c.head(), last.before);
+    assert_eq!(subjects(&c)[..3], ["Add parser", "Fix typo", "M"]);
+}
