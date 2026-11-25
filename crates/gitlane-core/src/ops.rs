@@ -235,21 +235,21 @@ fn dispatch(
         Op::StashDrop { sha } => branch::stash_drop(runner, root, sha)?,
         Op::CreateTag { name, sha, message } => branch::create_tag(runner, root, name, sha, message.as_deref())?,
         Op::DeleteTag { name } => branch::delete_tag(runner, root, name)?,
-        Op::CheckoutDetached { sha } => history::checkout_detached(runner, root, sha)?,
+        Op::CheckoutDetached { sha } => history::checkout_detached(runner, root, sha, cancel)?,
         Op::CreateWorktree { path, sha, branch: b } => {
-            history::create_worktree(runner, root, path, sha, b.as_deref())?;
+            history::create_worktree(runner, root, path, sha, b.as_deref(), cancel)?;
             return Ok(OpResult { open_path: Some(path.clone()), ..OpResult::default() });
         }
         Op::CherryPick { sha } => {
             let label = format!("cherry-pick of {}", history::short(sha));
             return with_restore(runner, root, label, ResetMode::Keep, || {
-                history::cherry_pick(runner, root, sha, on_line)
+                history::cherry_pick(runner, root, sha, cancel, on_line)
             });
         }
         Op::Revert { sha } => {
             let label = format!("revert of {}", history::short(sha));
             return with_restore(runner, root, label, ResetMode::Keep, || {
-                history::revert(runner, root, sha, on_line)
+                history::revert(runner, root, sha, cancel, on_line)
             });
         }
         Op::Reset { sha, mode } => {

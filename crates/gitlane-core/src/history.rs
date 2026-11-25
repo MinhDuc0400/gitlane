@@ -23,6 +23,22 @@ fn write(runner: &GitRunner, root: &Path, args: &[&str]) -> Result<(), GitError>
     runner.run(root, args, Access::Write).map(|_| ())
 }
 
+/// A write that can run hooks (`post-checkout`), so it is cancellable.
+fn write_cancellable(runner: &GitRunner, root: &Path, args: &[&str], cancel: &CancelToken) -> Result<(), GitError> {
+    let ro = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
+    runner.run_with(root, args, Access::Write, &ro, None).map(|_| ())
+}
+
+/// The git command (and the operation's name in messages) for an operation in progress.
+fn command(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Merge => "merge",
+        OperationKind::Rebase => "rebase",
+        OperationKind::CherryPick => "cherry-pick",
+        OperationKind::Revert => "revert",
+    }
+}
+
 /// A write whose output is streamed. Some failures (unresolved conflicts, an empty commit)
 /// go to stdout only; then that is the error text.
 fn write_streamed(
@@ -49,9 +65,9 @@ fn write_streamed(
     }
 }
 
-pub fn checkout_detached(runner: &GitRunner, root: &Path, sha: &str) -> Result<(), GitError> {
+pub fn checkout_detached(runner: &GitRunner, root: &Path, sha: &str, cancel: &CancelToken) -> Result<(), GitError> {
     sha_ok(sha)?;
-    write(runner, root, &["switch", "--detach", sha])
+    write_cancellable(runner, root, &["switch", "--detach", sha], cancel)
 }
 
 /// `path` must be absolute, free of `..`, and missing or an empty directory.
@@ -85,15 +101,16 @@ pub fn create_worktree(
     path: &str,
     sha: &str,
     branch: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<(), GitError> {
     check_worktree_path(path)?;
     sha_ok(sha)?;
     match branch {
         Some(b) => {
             check_branch_name(runner, root, b)?;
-            write(runner, root, &["worktree", "add", "-b", b, path, sha])
+            write_cancellable(runner, root, &["worktree", "add", "-b", b, path, sha], cancel)
         }
-        None => write(runner, root, &["worktree", "add", "--detach", path, sha]),
+        None => write_cancellable(runner, root, &["worktree", "add", "--detach", path, sha], cancel),
     }
 }
 
@@ -110,6 +127,7 @@ fn apply_commit(
     root: &Path,
     cmd: &[&str],
     sha: &str,
+    cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<(), GitError> {
     sha_ok(sha)?;
@@ -118,17 +136,19 @@ fn apply_commit(
         args.extend(["-m", "1"]);
     }
     args.push(sha);
-    write_streamed(runner, root, &args, None, on_line)
+    write_streamed(runner, root, &args, Some(cancel), on_line)
 }
 
-/// Stops with git's error (and the cherry-pick in progress) on a conflict.
+/// Stops with git's error (and the cherry-pick in progress) on a conflict. Cancellable: it
+/// runs commit hooks.
 pub fn cherry_pick(
     runner: &GitRunner,
     root: &Path,
     sha: &str,
+    cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<(), GitError> {
-    apply_commit(runner, root, &["cherry-pick"], sha, on_line)
+    apply_commit(runner, root, &["cherry-pick"], sha, cancel, on_line)
 }
 
 /// Never opens an editor: the default `Revert "…"` message is used.
@@ -136,9 +156,10 @@ pub fn revert(
     runner: &GitRunner,
     root: &Path,
     sha: &str,
+    cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<(), GitError> {
-    apply_commit(runner, root, &["revert", "--no-edit"], sha, on_line)
+    apply_commit(runner, root, &["revert", "--no-edit"], sha, cancel, on_line)
 }
 
 /// `git reset --soft|--mixed|--hard <sha>`. `Keep` is only for restoring.
@@ -172,12 +193,7 @@ pub fn step_operation(
     let kind = operation(&git_dir(runner, root)?)
         .map(|o| o.kind)
         .ok_or_else(|| plain_error("No merge, rebase, cherry-pick or revert is in progress."))?;
-    let cmd = match kind {
-        OperationKind::Merge => "merge",
-        OperationKind::Rebase => "rebase",
-        OperationKind::CherryPick => "cherry-pick",
-        OperationKind::Revert => "revert",
-    };
+    let cmd = command(kind);
     let (flag, cancel) = match step {
         Step::Continue => ("--continue", Some(cancel)),
         Step::Skip if kind == OperationKind::Merge => return Err(plain_error("A merge can't be skipped.")),
@@ -187,8 +203,9 @@ pub fn step_operation(
     write_streamed(runner, root, &[cmd, flag], cancel, on_line)
 }
 
-/// Undoes the op that made `point`, if HEAD is still exactly where that op left it (same branch,
-/// same commit): `git reset --<mode> <before>`. Returns the toast text.
+/// Undoes the op that made `point`, if no operation is in progress and HEAD is still exactly
+/// where that op left it (same branch, same commit): `git reset --<mode> <before>`. Returns the
+/// toast text.
 pub fn restore(runner: &GitRunner, root: &Path, point: &RestorePoint) -> Result<String, GitError> {
     sha_ok(&point.before)?;
     sha_ok(&point.after)?;
@@ -200,6 +217,11 @@ pub fn restore(runner: &GitRunner, root: &Path, point: &RestorePoint) -> Result<
         // must never throw uncommitted work away.
         ResetMode::Hard => return Err(plain_error("A previous HEAD is never restored with a hard reset.")),
     };
+    // A reset would silently end the operation, dropping its conflict stages or pending commit.
+    if let Some(op) = operation(&git_dir(runner, root)?) {
+        let name = command(op.kind);
+        return Err(plain_error(format!("Finish or abort the {name} in progress first; nothing was restored.")));
+    }
     if head_ref(runner, root)? != point.branch || head_sha(runner, root)? != point.after {
         return Err(plain_error(format!("HEAD has moved since the {}; nothing was restored.", point.label)));
     }
@@ -674,6 +696,54 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
         assert!(!std::path::Path::new(&fresh).exists());
         assert_eq!(r.git(&["for-each-ref", "--format=%(refname)", "refs/heads"]), "refs/heads/main\n");
+    }
+
+    #[test]
+    fn cherry_pick_hook_is_cancellable() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.git(&["checkout", "-q", "-b", "dev"]);
+        let pick = r.commit("add h", &[("h", "h\n")]);
+        r.git(&["checkout", "-q", "main"]);
+        let hook = r.path().join(".git/hooks/post-commit");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancelToken::new();
+        let c = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.cancel();
+        });
+        let start = std::time::Instant::now();
+        let res = run_op(&rn(), r.path(), &Op::CherryPick { sha: pick }, &cancel, &mut |_| {});
+        canceller.join().unwrap();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn restore_refused_during_an_operation() {
+        let (r, main, dev) = diverged();
+        // A restore point for the latest commit on main, then a conflicting cherry-pick.
+        let rp = run(&r, reset(&main, ResetMode::Soft)).unwrap().restore.unwrap();
+        run(&r, Op::CherryPick { sha: dev }).unwrap_err();
+        let git_dir = r.path().join(".git");
+        let pick_head = std::fs::read_to_string(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+        let stages = r.git(&["ls-files", "-s"]);
+        assert!(stages.contains(" 3\tf"), "{stages}");
+        let worktree = read(&r, "f");
+        for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Keep] {
+            let point = RestorePoint { mode, ..rp.clone() };
+            let e = run(&r, Op::Restore { point }).unwrap_err().to_string();
+            assert_eq!(e, "Finish or abort the cherry-pick in progress first; nothing was restored.");
+            assert_eq!(r.head(), main);
+            assert_eq!(r.git(&["ls-files", "-s"]), stages);
+            assert_eq!(std::fs::read_to_string(git_dir.join("CHERRY_PICK_HEAD")).unwrap(), pick_head);
+            assert_eq!(read(&r, "f"), worktree);
+            assert_eq!(op_kind(&r), Some(OperationKind::CherryPick));
+        }
     }
 
     #[test]
