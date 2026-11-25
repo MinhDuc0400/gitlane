@@ -253,6 +253,12 @@ mod tests {
     }
 
     #[test]
+    fn cli_path_ignores_helper_argv() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_path(&a(&["gitlane", "--gitlane-editor", "message", "/x", "/y"])), None);
+    }
+
+    #[test]
     fn missing_repo_tab_is_kept_with_error() {
         let repo = TestRepo::new();
         repo.commit("one", &[("a.txt", "a")]);

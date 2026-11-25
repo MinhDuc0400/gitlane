@@ -5,7 +5,7 @@ use crate::git_bin::GitBinary;
 use serde::ser::SerializeStruct;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -133,6 +133,7 @@ pub struct RunOptions<'a> {
 pub struct GitRunner {
     git: GitBinary,
     env: Env,
+    editor_helper: Option<PathBuf>,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -141,7 +142,17 @@ fn lossy(b: &[u8]) -> String {
 
 impl GitRunner {
     pub fn new(git: GitBinary, env: Env) -> Self {
-        GitRunner { git, env }
+        GitRunner { git, env, editor_helper: None }
+    }
+
+    /// The executable run in editor-helper mode for `GIT_SEQUENCE_EDITOR` / `GIT_EDITOR`.
+    pub fn with_editor_helper(mut self, path: Option<PathBuf>) -> Self {
+        self.editor_helper = path;
+        self
+    }
+
+    pub fn editor_helper(&self) -> Option<&Path> {
+        self.editor_helper.as_deref()
     }
 
     /// The captured login-shell environment every `git` call (and spawned editor) uses.

@@ -6,6 +6,7 @@ use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
 use gitlane_core::history;
 use gitlane_core::ops::{self, Op, OpClass, OpResult};
+use gitlane_core::rebase::{self, RebasePlan, RewriteInfo};
 use gitlane_core::refs::{self, SidePanelData};
 use gitlane_core::runner::{CancelToken, GitError, GitRunner, StreamLine};
 use gitlane_core::status::{self, WorkingStatus};
@@ -23,7 +24,7 @@ use tauri::{AppHandle, Emitter, State};
 pub static RUNNER: LazyLock<Result<GitRunner, String>> = LazyLock::new(|| {
     let env = launch_env();
     let git = find_git(&env).map_err(|e| e.to_string())?;
-    Ok(GitRunner::new(git, env))
+    Ok(GitRunner::new(git, env).with_editor_helper(std::env::current_exe().ok()))
 });
 
 pub struct AppState {
@@ -394,6 +395,19 @@ pub async fn commit_files(root: String, sha: String, parent: Option<u32>) -> Res
     .await
 }
 
+/// What rewrites the commit supports, with the reason when one is blocked.
+#[tauri::command]
+pub async fn rewrite_info(root: String, sha: String) -> Result<RewriteInfo, String> {
+    blocking(move || rebase::rewrite_info(runner()?, Path::new(&root), &sha).map_err(|e| e.to_string())).await
+}
+
+/// The commits an interactive rebase onto `base` (None = from the root) would list, oldest first.
+#[tauri::command]
+pub async fn rebase_plan(root: String, base: Option<String>) -> Result<RebasePlan, String> {
+    blocking(move || rebase::rebase_plan(runner()?, Path::new(&root), base.as_deref()).map_err(|e| e.to_string()))
+        .await
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn file_diff(
@@ -551,6 +565,29 @@ mod tests {
             background: Mutex::new(HashMap::new()),
             no_autofetch,
         })
+    }
+
+    #[test]
+    fn commands_serialize_rewrite_types() {
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        let sha = r.commit("second", &[("f", "2\n")]);
+        let root = std::fs::canonicalize(r.path()).unwrap().to_string_lossy().into_owned();
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let info = tauri::async_runtime::block_on(rewrite_info(root.clone(), sha.clone())).unwrap();
+        let info = serde_json::to_value(info).unwrap();
+        assert_eq!(
+            keys(&info),
+            ["branch", "children", "children_blocked", "edit_blocked", "is_head", "move_down_blocked", "onto_blocked"]
+        );
+        let plan = tauri::async_runtime::block_on(rebase_plan(root, None)).unwrap();
+        let plan = serde_json::to_value(plan).unwrap();
+        assert_eq!(keys(&plan), ["base", "branch", "commits", "head"]);
+        assert_eq!(keys(&plan["commits"][0]), ["author", "message", "sha", "summary", "time"]);
     }
 
     #[test]

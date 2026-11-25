@@ -3,6 +3,7 @@
 pub mod branch;
 pub mod diff;
 pub mod diff_parse;
+pub mod editor;
 pub mod env;
 pub mod external;
 pub mod git_bin;
@@ -11,6 +12,7 @@ pub mod index;
 pub mod layout;
 pub mod ops;
 pub mod patch;
+pub mod rebase;
 pub mod refs;
 pub mod remote;
 pub mod repo;

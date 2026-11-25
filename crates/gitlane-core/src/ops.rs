@@ -2,6 +2,7 @@
 
 use crate::branch;
 use crate::history::{self, Step};
+use crate::rebase::{self, CommitEdit, RebaseRequest, TodoItem};
 use crate::remote::{self, PullMode};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::wip::{self, PatchAction};
@@ -69,6 +70,16 @@ pub enum Op {
     Skip,
     Abort,
     Restore { point: RestorePoint },
+    /// Interactive rebase of the first-parent commits after `base` (None: from the root).
+    Rebase { base: Option<String>, head: String, todo: Vec<TodoItem>, autostash: bool },
+    /// Edit message / drop / move one commit on the first-parent path.
+    EditCommit { sha: String, edit: CommitEdit, autostash: bool },
+    /// Rebase the checked-out branch onto `onto`: a sha or a local / remote-tracking branch name.
+    /// `branch`: the branch it was offered for (full ref); refused when HEAD is elsewhere.
+    RebaseOnto { onto: String, autostash: bool, branch: Option<String> },
+    /// `git merge --no-edit <name>`: a local or remote-tracking branch name. `branch`: the
+    /// branch it was offered for (full ref); refused when HEAD is elsewhere.
+    Merge { name: String, branch: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +120,11 @@ impl Op {
             | Op::Continue
             | Op::Skip
             | Op::Abort
-            | Op::Restore { .. } => OpClass::Local,
+            | Op::Restore { .. }
+            | Op::Rebase { .. }
+            | Op::EditCommit { .. }
+            | Op::RebaseOnto { .. }
+            | Op::Merge { .. } => OpClass::Local,
             Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
@@ -140,8 +155,8 @@ pub(crate) fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitErr
 }
 
 /// Runs `f` and returns a restore point that undoes it with `git reset --<mode> <before>`.
-/// None when HEAD was unborn (there is nothing to go back to).
-fn with_restore(
+/// None when HEAD was unborn (there is nothing to go back to) or did not move (nothing to undo).
+pub(crate) fn with_restore(
     runner: &GitRunner,
     root: &Path,
     label: String,
@@ -152,7 +167,7 @@ fn with_restore(
     let branch = head_ref(runner, root)?;
     f()?;
     let after = head_sha(runner, root)?;
-    let restore = (!before.is_empty()).then_some(RestorePoint { label, before, after, branch, mode });
+    let restore = (!before.is_empty() && before != after).then_some(RestorePoint { label, before, after, branch, mode });
     Ok(OpResult { restore, ..OpResult::default() })
 }
 
@@ -258,13 +273,24 @@ fn dispatch(
             let label = format!("reset to {}", history::short(sha));
             return with_restore(runner, root, label, undo, || history::reset(runner, root, sha, *mode));
         }
-        Op::Continue => history::step_operation(runner, root, Step::Continue, cancel, on_line)?,
-        Op::Skip => history::step_operation(runner, root, Step::Skip, cancel, on_line)?,
-        Op::Abort => history::step_operation(runner, root, Step::Abort, cancel, on_line)?,
+        Op::Continue => return history::step_operation(runner, root, Step::Continue, cancel, on_line),
+        Op::Skip => return history::step_operation(runner, root, Step::Skip, cancel, on_line),
+        Op::Abort => return history::step_operation(runner, root, Step::Abort, cancel, on_line),
         Op::Restore { point } => {
             let message = history::restore(runner, root, point)?;
             return Ok(OpResult { message: Some(message), ..OpResult::default() });
         }
+        Op::Rebase { base, head, todo, autostash } => {
+            let req = RebaseRequest { base: base.clone(), head: head.clone(), todo: todo.clone(), autostash: *autostash };
+            return rebase::run_rebase(runner, root, &req, cancel, on_line);
+        }
+        Op::EditCommit { sha, edit, autostash } => {
+            return rebase::edit_commit(runner, root, sha, edit, *autostash, cancel, on_line);
+        }
+        Op::RebaseOnto { onto, autostash, branch } => {
+            return rebase::rebase_onto(runner, root, onto, *autostash, branch.as_deref(), cancel, on_line);
+        }
+        Op::Merge { name, branch } => return rebase::merge(runner, root, name, branch.as_deref(), cancel, on_line),
     }
     Ok(OpResult::default())
 }
@@ -333,6 +359,38 @@ mod tests {
         let op: Op = serde_json::from_str(r#"{"kind":"Push","force":true}"#).unwrap();
         assert_eq!(op, Op::Push { force: true });
         assert_eq!(op.class(), OpClass::Remote);
+        let json = r#"{"kind":"Rebase","base":null,"head":"abcd","todo":[{"sha":"ef01","action":"Squash","message":null}],"autostash":false}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        let todo = vec![TodoItem { sha: "ef01".into(), action: rebase::RebaseAction::Squash, message: None }];
+        assert_eq!(op, Op::Rebase { base: None, head: "abcd".into(), todo, autostash: false });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"EditCommit","sha":"abcd","edit":{"type":"Reword","message":"m"},"autostash":true}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        let edit = CommitEdit::Reword { message: "m".into() };
+        assert_eq!(op, Op::EditCommit { sha: "abcd".into(), edit, autostash: true });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"RebaseOnto","onto":"origin/main","autostash":true,"branch":"refs/heads/main"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        let branch = Some("refs/heads/main".to_string());
+        assert_eq!(op, Op::RebaseOnto { onto: "origin/main".into(), autostash: true, branch: branch.clone() });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"Merge","name":"origin/side","branch":"refs/heads/main"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::Merge { name: "origin/side".into(), branch });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        // Unknown branch: null.
+        let json = r#"{"kind":"Merge","name":"side","branch":null}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::Merge { name: "side".into(), branch: None });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        let json = r#"{"kind":"RebaseOnto","onto":"main","autostash":false,"branch":null}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::RebaseOnto { onto: "main".into(), autostash: false, branch: None });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
     }
 
     #[test]
@@ -423,5 +481,15 @@ mod tests {
         r.git(&["add", "a"]);
         let e = run(&r, &Op::Commit { message: "x".into(), amend: true }).unwrap_err();
         assert!(e.to_string().contains("nothing to amend"), "{e}");
+    }
+
+    #[test]
+    fn no_restore_point_when_head_did_not_move() {
+        let r = TestRepo::new();
+        let base = r.commit("base", &[("f", "1\n")]);
+        // A reset to HEAD itself changes nothing to restore.
+        let res = run(&r, &Op::Reset { sha: base.clone(), mode: ResetMode::Mixed }).unwrap();
+        assert_eq!(res.restore, None);
+        assert_eq!(r.head(), base);
     }
 }

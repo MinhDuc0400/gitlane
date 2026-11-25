@@ -1,8 +1,10 @@
 import type { Prompt } from "../dialogs/InputDialog";
 import type { MenuEntry } from "../menu";
-import type { OpOutcome, RunOp, RunOpts } from "../ops/useOps";
+import { noteText, type OpOutcome, type RunOp, type RunOpts } from "../ops/useOps";
+import { dropFlow, editMessageFlow, interactiveFlow, moveFlow, rebaseOntoFlow, type RewriteCtx } from "../rebase/flows";
+import type { OpenRebaseEditor } from "../rebase/RebaseEditor";
 import { createBranchFlow } from "../sidebar/refMenus";
-import type { GraphRow, Op, ResetMode, RestorePoint, WorkingStatus } from "../types";
+import type { CommitDetails, GraphRow, Op, ResetMode, RestorePoint, RewriteInfo, WorkingStatus } from "../types";
 
 export interface CommitMenuCtx {
   root: string;
@@ -16,6 +18,17 @@ export interface CommitMenuCtx {
   copy: (text: string) => void;
 }
 
+/** What the history-rewriting items need; `info` is null when the query for it failed. */
+export interface CommitMenuRewrite {
+  info: RewriteInfo | null;
+  openEditor: OpenRebaseEditor;
+  details: (sha: string) => Promise<CommitDetails>;
+}
+
+const NEWEST = "This is the newest commit.";
+const INFO_FAILED = "Could not check whether this commit's history can be rewritten.";
+const errorText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+
 /** `<sha7>-<summary slug, max 40>.patch` */
 export function patchFileName(sha: string, summary: string): string {
   const slug = summary
@@ -27,19 +40,22 @@ export function patchFileName(sha: string, summary: string): string {
   return `${sha.slice(0, 7)}${slug ? `-${slug}` : ""}.patch`;
 }
 
+const warning = (reason: string): MenuEntry => ({ label: `⚠ ${reason}`, enabled: false });
+
 const trimSlash = (p: string) => p.replace(/\/+$/, "");
 const baseName = (p: string) => trimSlash(p).split("/").pop() ?? "";
 const parentDir = (p: string) => trimSlash(p).split("/").slice(0, -1).join("/") || "/";
 
 /** The menu for one graph row (right-click). */
-export function commitMenu(row: GraphRow, ctx: CommitMenuCtx): MenuEntry[] {
+export function commitMenu(row: GraphRow, ctx: CommitMenuCtx & CommitMenuRewrite): MenuEntry[] {
   const sha7 = row.sha.slice(0, 7);
   const busy = ctx.status?.operation != null;
   const target = ctx.status?.branch ?? "HEAD";
 
   const runNote = async (op: Op, opts?: RunOpts): Promise<OpOutcome> => {
     const out = await ctx.run(op, opts);
-    if (out.ok && out.result.message) ctx.toast(out.result.message);
+    const text = noteText(out);
+    if (text) ctx.toast(text);
     return out;
   };
   const reset = (mode: ResetMode): (() => void) => () => void runNote({ kind: "Reset", sha: row.sha, mode });
@@ -48,6 +64,52 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx): MenuEntry[] {
     enabled: !busy,
     action: () => void fn(),
   });
+
+  // Rewrites: each item is blocked by the core's reason (shown as given), by a failed query, or by `busy`.
+  const info = ctx.info;
+  const rewrite = (label: string, blocked: string | null, fn: (c: RewriteCtx) => Promise<void>): MenuEntry => ({
+    label,
+    enabled: !busy && info !== null && blocked === null,
+    action: () =>
+      void (async () => {
+        try {
+          if (info) await fn({ ...ctx, info });
+        } catch (e) {
+          ctx.toast(errorText(e));
+        }
+      })(),
+  });
+  const rewriteEntries = (): MenuEntry[] => {
+    if (!info) {
+      const blocked = INFO_FAILED;
+      return [
+        rewrite(`Rebase ${ctx.status?.branch ?? "HEAD"} onto this commit`, blocked, async () => {}),
+        rewrite("Interactive rebase of the children…", blocked, async () => {}),
+        { label: "", separator: true },
+        rewrite("Edit commit message…", blocked, async () => {}),
+        rewrite("Drop commit…", blocked, async () => {}),
+        rewrite("Move commit up", blocked, async () => {}),
+        rewrite("Move commit down", blocked, async () => {}),
+        warning(INFO_FAILED),
+      ];
+    }
+    const branch = info.branch ?? "HEAD";
+    const n = info.children;
+    const upBlocked = info.edit_blocked ?? (info.is_head ? NEWEST : null);
+    const items = [
+      rewrite(`Rebase ${branch} onto this commit`, info.onto_blocked, (c) => rebaseOntoFlow(row.sha, c)),
+      rewrite(`Interactive rebase of the ${n === 1 ? "child" : n === 0 ? "children" : `${n} children`}…`, info.children_blocked, (c) => interactiveFlow(row, c)),
+    ];
+    const group = [
+      rewrite("Edit commit message…", info.edit_blocked, (c) => editMessageFlow(row, c)),
+      rewrite("Drop commit…", info.edit_blocked, (c) => dropFlow(row, c)),
+      rewrite("Move commit up", upBlocked, (c) => moveFlow(row, "MoveUp", c)),
+      rewrite("Move commit down", info.move_down_blocked, (c) => moveFlow(row, "MoveDown", c)),
+    ];
+    const reasons = [info.onto_blocked, info.children_blocked, info.edit_blocked, upBlocked, info.move_down_blocked];
+    const lines = [...new Set(reasons.filter((r): r is string => r !== null))].map(warning);
+    return [...items, { label: "", separator: true }, ...group, ...lines];
+  };
 
   const entries: MenuEntry[] = [];
   const restore = ctx.restore;
@@ -78,6 +140,7 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx): MenuEntry[] {
       runNote({ kind: "CherryPick", sha: row.sha }, { stream: true, label: "Cherry-pick" }),
     ),
     act("Revert commit", () => runNote({ kind: "Revert", sha: row.sha }, { stream: true, label: "Revert" })),
+    ...rewriteEntries(),
     {
       label: `Reset ${target} to this commit`,
       enabled: !busy,

@@ -8,6 +8,8 @@ import type {
   GraphSummary,
   Op,
   OpResult,
+  RebasePlan,
+  RewriteInfo,
   RowsPage,
   SidePanelData,
   TabsView,
@@ -37,6 +39,9 @@ export const perfDiffTarget = () => invoke<[string, string] | null>("perf_diff_t
 
 export const commitDetails = (root: string, sha: string) =>
   invoke<CommitDetails>("commit_details", { root, sha });
+export const rewriteInfo = (root: string, sha: string) => invoke<RewriteInfo>("rewrite_info", { root, sha });
+export const rebasePlan = (root: string, base: string | null) =>
+  invoke<RebasePlan>("rebase_plan", { root, base });
 /** `parent` is 1-based; null means the first parent. */
 export const commitFiles = (root: string, sha: string, parent: number | null) =>
   invoke<FileChange[]>("commit_files", { root, sha, parent });

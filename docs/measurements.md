@@ -247,3 +247,25 @@ Commit menu and restore
 Phase 1 checks still pending (from the carry-forward file)
 - [ ] On team-repo and the 100k repo: lanes at merges, smooth end-to-end scroll, Cmd+F, native menus, clipboard copy, console free of CSP errors, details and diffs (unified/split, ignore whitespace, merge parent, Load anyway), Esc keeps the scroll position, solo/hide, a live refresh keeps your place.
 - [ ] Like-for-like GitKraken memory: only team-repo open in GitKraken, settled 60 s, then `node scripts/measure-memory.mjs gitkraken`. Gitlane's worst measured idle is 203.7 MiB, so GitKraken must be at least about 611 MiB for the one-third target.
+
+## Phase 3 owner checklist
+
+Run on a **throwaway clone** of team-repo with a local bare remote, set up as in the Phase 2 section (never `~/code/team-repo`), in the built app with a fresh `GITLANE_DATA_DIR`. Create a `feature` branch with a few messy commits (`wip`, `fixup! ...`, a typo, an experiment and its revert), push it with `-u`, and add a commit to `main` from a second clone. Check each result against `git log --graph` in a terminal.
+
+Memory was not re-measured in Phase 3 (builder call 10); the intermittent idle-memory issue stays on the backlog.
+
+Tidy-up through the UI
+- [ ] Fetch, then with `feature` checked out drag `feature` onto `origin/main` in the side panel and choose *Rebase feature onto origin/main* (or use *Rebase feature onto this commit* in the commit menu on `origin/main`'s tip): the graph shows `feature` on top of `origin/main`, and the toast says "Rebased feature onto origin/main." and offers Restore.
+- [ ] Commit menu, "Interactive rebase of the N children": the editor opens with the newest commit at the top. Drag rows to reorder; Squash and Fixup combine a row into the one below it; a group with a Squash shows one combined-message box.
+- [ ] Reword a row in the editor and fill in a Squash combined message: after Start the new messages match `git log`.
+- [ ] Drop the experiment and its revert in the editor, then run the rebase: both are gone and the files match `git diff` against the old tip minus those two commits.
+- [ ] Commit menu: Edit message, Move up / Move down, and Drop commit. Drop asks for confirmation first (Cancel leaves the history alone). Disabled items are followed by a one-line reason (`⚠ ...`), once per reason.
+- [ ] On a merge commit in the range, and on a detached HEAD, the rewrite items are disabled with the reason; nothing is silently flattened.
+- [ ] With a tracked file modified, start a rebase: the app asks to stash during the rebase and re-apply afterwards. Yes re-applies the change; No cancels and changes nothing.
+- [ ] Make a rebase stop on a conflict: the banner shows the step counts. Resolve in an editor and press Continue from the banner: the rebase finishes and reworded messages are kept. Start another and Abort.
+- [ ] Force push with lease: the toast reports success and `git ls-remote` shows the rewritten `feature`. Restore ("Restore previous state") after a rewrite puts the branch back.
+
+Drag and drop (real webview; `dragDropEnabled` is `false` in `tauri.conf.json`, so the webview's own HTML5 drag must work)
+- [ ] In the rebase editor, drag a row up and down with the mouse: the row moves and the drop position is clear.
+- [ ] In the side panel, drag a branch onto the checked-out branch: the menu offers "Merge `<source>` into `<current>`", and Merge makes a merge commit. Try a local and a remote row.
+- [ ] Drag the checked-out branch onto another branch: the menu offers "Rebase `<current>` onto `<target>`". Between two other branches, one disabled line asks to check one of them out.

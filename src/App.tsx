@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeTab,
+  commitDetails,
   commitFiles,
   createPatch,
   getTabs,
@@ -11,6 +12,7 @@ import {
   openInEditor,
   openRepoTab,
   perfDiffTarget,
+  rewriteInfo,
   refreshTab,
   reportPerf,
   revealInFinder,
@@ -27,8 +29,10 @@ import { isFiltered } from "./graph/FilterChip";
 import { confirmAction } from "./dialogs/confirm";
 import { usePrompt } from "./dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "./menu";
+import { useRebaseEditor } from "./rebase/RebaseEditor";
 import { OpPanel } from "./ops/OpPanel";
-import { useOps, type RunOp } from "./ops/useOps";
+import { noteText, useOps, type RunOp } from "./ops/useOps";
+import { dropMenu } from "./sidebar/dropMenu";
 import { SidePanel } from "./sidebar/SidePanel";
 import {
   checkoutLocal,
@@ -43,7 +47,7 @@ import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { FileChange, GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
+import type { FileChange, GraphFilter, GraphRow, GraphSummary, Op, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -164,7 +168,8 @@ export default function App() {
       const { restore, open_path } = out.result;
       if (restore && root !== null && op.kind !== "Restore") {
         setRestorePoints((m) => ({ ...m, [root]: restore }));
-        toast(`${restore.label} done.`, {
+        // The one toast for this result: callers skip their own when there is a restore point.
+        toast(out.result.message ?? `${restore.label} done.`, {
           label: "Restore previous state",
           run: () => void rawRun({ kind: "Restore", point: restore }, { stream: false }),
         });
@@ -175,6 +180,12 @@ export default function App() {
     [rawRun, root, toast, run],
   );
   const ops = { ...rawOps, run: trackedRun };
+  // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
+  // restore point, which trackedRun shows) or any other message git's step returned.
+  const step = async (op: Op, label: string) => {
+    const text = noteText(await ops.run(op, { stream: true, label }));
+    if (text) toast(text);
+  };
 
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
   // side panel. The graph follows the same event itself; other tabs are current on activation.
@@ -321,6 +332,7 @@ export default function App() {
 
   const side = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`);
   const { prompt, host: promptHost } = usePrompt();
+  const { openEditor, host: rebaseHost } = useRebaseEditor();
   const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
   const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
 
@@ -338,8 +350,13 @@ export default function App() {
       toast(message(e));
     }
   };
-  const rowMenu = (row: GraphRow) =>
-    commitMenu(row, {
+  const rowMenu = async (row: GraphRow): Promise<MenuEntry[]> => {
+    // What can be rewritten depends on the repo right now, so ask the core each time.
+    const info = root !== null ? await rewriteInfo(root, row.sha).catch(() => null) : null;
+    return commitMenu(row, {
+      info,
+      openEditor,
+      details: (sha) => commitDetails(root ?? "", sha),
       root: root ?? "",
       status: wipStatus,
       restore: root !== null ? (restorePoints[root] ?? null) : null,
@@ -350,6 +367,7 @@ export default function App() {
       savePatch,
       copy: (text) => void writeText(text).catch((e) => toast(message(e))),
     });
+  };
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
@@ -377,8 +395,8 @@ export default function App() {
           op={wipStatus.operation}
           conflicted={wipStatus.conflicted.length}
           busy={ops.busy}
-          onContinue={() => void ops.run({ kind: "Continue" }, { stream: true, label: "Continue" })}
-          onSkip={() => void ops.run({ kind: "Skip" }, { stream: true, label: "Skip" })}
+          onContinue={() => void step({ kind: "Continue" }, "Continue")}
+          onSkip={() => void step({ kind: "Skip" }, "Skip")}
           onAbort={() => void ops.run({ kind: "Abort" }, { stream: false })}
         />
       )}
@@ -410,6 +428,7 @@ export default function App() {
                 onStashMenu={(s) => refMenu(stashMenu(s, refCtx))}
                 onLocalOpen={(b) => void checkoutLocal(b, refCtx)}
                 onRemoteOpen={(b) => void checkoutRemote(b, refCtx)}
+                onBranchDrop={(src, dst) => refMenu(dropMenu(src, dst, wipStatus?.branch ?? null, { ...refCtx, status: wipStatus }))}
               />
             </aside>
             <div className="centre">
@@ -476,6 +495,7 @@ export default function App() {
         )}
       </main>
       {promptHost}
+      {rebaseHost}
       {toastMsg && (
         <div className="toast" role="status">
           <span>{toastMsg.text}</span>

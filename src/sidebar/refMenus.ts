@@ -1,6 +1,6 @@
 import type { Prompt } from "../dialogs/InputDialog";
 import type { MenuEntry } from "../menu";
-import type { OpOutcome, RunOp } from "../ops/useOps";
+import { noteText, type OpOutcome, type RunOp } from "../ops/useOps";
 import type { LocalBranch, Op, RemoteBranch, StashEntry, TagRef } from "../types";
 
 export interface RefMenuCtx {
@@ -13,7 +13,8 @@ export interface RefMenuCtx {
 /** Runs `op`; git's success message, if any, becomes a toast. Failures reach the error banner. */
 async function runAndNote(ctx: RefMenuCtx, op: Op): Promise<OpOutcome> {
   const out = await ctx.run(op);
-  if (out.ok && out.result.message) ctx.toast(out.result.message);
+  const text = noteText(out);
+  if (text) ctx.toast(text);
   return out;
 }
 

@@ -118,7 +118,7 @@ type Jump = { sha: string; nonce: number } | null;
 
 /** Holds the selection like App does, so ↑/↓ see the updated `selectedSha`. */
 function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {}, rowMenu }: {
-  rowMenu?: (row: GraphRow) => MenuEntry[];
+  rowMenu?: (row: GraphRow) => MenuEntry[] | Promise<MenuEntry[]>;
   onSelect: (sha: string | null) => void;
   jumpTo?: Jump;
   onJumpMissing?: (sha: string) => void;
@@ -326,7 +326,7 @@ test("right_click_offers_copy_commit_sha", async () => {
   render(<Harness onSelect={() => {}} />);
   await screen.findByText("commit 1");
   fireEvent.contextMenu(option(1));
-  expect(showContextMenu).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(showContextMenu).toHaveBeenCalledTimes(1));
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Copy commit SHA"]);
   items[0].action!();
@@ -340,7 +340,18 @@ test("rowMenu_is_used_on_right_click", async () => {
   await screen.findByText("commit 1");
   fireEvent.contextMenu(option(1));
   expect(rowMenu).toHaveBeenCalledWith(expect.objectContaining({ sha: fakeRow(1).sha }));
+  await waitFor(() => expect(showContextMenu).toHaveBeenCalled());
   expect(vi.mocked(showContextMenu).mock.calls[0][0].map((i) => i.label)).toEqual(["menu for commit 1"]);
+});
+
+test("rowMenu_may_return_a_promise", async () => {
+  serve(10);
+  const rowMenu = vi.fn(async (row: GraphRow): Promise<MenuEntry[]> => [{ label: `late ${row.summary}`, action: () => {} }]);
+  render(<Harness onSelect={() => {}} rowMenu={rowMenu} />);
+  await screen.findByText("commit 1");
+  fireEvent.contextMenu(option(1));
+  await waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  expect(vi.mocked(showContextMenu).mock.calls[0][0].map((i) => i.label)).toEqual(["late commit 1"]);
 });
 
 test("jump_to_scrolls_and_selects", async () => {

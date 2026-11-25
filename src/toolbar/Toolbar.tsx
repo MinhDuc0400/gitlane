@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import { confirmAction } from "../dialogs/confirm";
 import type { Prompt } from "../dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "../menu";
-import type { OpOutcome, RunOp } from "../ops/useOps";
+import { noteText, type OpOutcome, type RunOp } from "../ops/useOps";
 import { createBranchFlow, type RefMenuCtx } from "../sidebar/refMenus";
 import type { PullMode, StashEntry, WorkingStatus } from "../types";
 import { useAutoFetch } from "./useAutoFetch";
@@ -84,7 +84,8 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
   const { lastError } = useAutoFetch(root, minutes, backgroundFetch);
 
   const done = (out: OpOutcome) => {
-    if (out.ok && out.result.message) toast(out.result.message);
+    const text = noteText(out);
+    if (text) toast(text);
   };
 
   const fetch = async () => done(await run({ kind: "Fetch", background: false }, { stream: true, label: "Fetch" }));

@@ -275,7 +275,54 @@ export type Op =
   | { kind: "Continue" }
   | { kind: "Skip" }
   | { kind: "Abort" }
+  | { kind: "Rebase"; base: string | null; head: string; todo: TodoItem[]; autostash: boolean }
+  | { kind: "EditCommit"; sha: string; edit: CommitEdit; autostash: boolean }
+  /** `onto`: a sha or a local / remote-tracking branch name. */
+  /** `branch`: the full ref it was offered for (`refs/heads/main`); the core refuses when HEAD is elsewhere. */
+  | { kind: "RebaseOnto"; onto: string; autostash: boolean; branch: string | null }
+  | { kind: "Merge"; name: string; branch: string | null }
   | { kind: "Restore"; point: RestorePoint };
+
+export type RebaseAction = "Pick" | "Reword" | "Squash" | "Fixup" | "Drop";
+
+export interface TodoItem {
+  sha: string;
+  action: RebaseAction;
+  message: string | null;
+}
+
+export interface PlanCommit {
+  sha: string;
+  summary: string;
+  message: string;
+  author: string;
+  time: number;
+}
+
+/** Oldest first. `base`: the commit the list starts after; null = from the root commit. */
+export interface RebasePlan {
+  base: string | null;
+  head: string;
+  branch: string;
+  commits: PlanCommit[];
+}
+
+/** Each `*_blocked` is the reason (shown as given) or null when allowed. */
+export interface RewriteInfo {
+  branch: string | null;
+  is_head: boolean;
+  children: number;
+  edit_blocked: string | null;
+  move_down_blocked: string | null;
+  children_blocked: string | null;
+  onto_blocked: string | null;
+}
+
+export type CommitEdit =
+  | { type: "Reword"; message: string }
+  | { type: "Drop" }
+  | { type: "MoveUp" }
+  | { type: "MoveDown" };
 
 export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
 

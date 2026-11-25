@@ -31,7 +31,7 @@ interface Props {
   /** False while something covers the graph (a diff): ⌘F must not open the hidden find bar. Default true. */
   shortcuts?: boolean;
   /** The right-click menu of a commit row. Default: `Copy commit SHA`. */
-  rowMenu?: (row: GraphRow) => MenuEntry[];
+  rowMenu?: (row: GraphRow) => MenuEntry[] | Promise<MenuEntry[]>;
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -385,11 +385,14 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
 
   const onRowMenu = (e: React.MouseEvent, row: GraphRow) => {
     e.preventDefault();
-    showContextMenu(
+    // The menu may need a query first (rewrite availability), so it can arrive late.
+    Promise.resolve(
       rowMenu
         ? rowMenu(row)
         : [{ label: "Copy commit SHA", action: () => void writeText(row.sha).catch((err) => setError(message(err))) }],
-    ).catch((err) => setError(message(err)));
+    )
+      .then(showContextMenu)
+      .catch((err) => setError(message(err)));
   };
 
   const status = matches === null ? "" : matches.length === 0 ? "No matches" : `${matchIdx + 1} of ${matches.length}`;

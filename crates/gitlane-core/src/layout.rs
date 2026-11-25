@@ -279,7 +279,7 @@ mod tests {
                 if r + 1 < n {
                     for _ in 0..k {
                         // Mostly near parents, sometimes far ones.
-                        let span = if rng.next() % 4 == 0 {
+                        let span = if rng.next().is_multiple_of(4) {
                             (n - r - 1).min(far)
                         } else {
                             (n - r - 1).min(8)
