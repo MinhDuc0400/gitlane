@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 pub struct GraphState {
     pub index: Arc<CommitIndex>,
@@ -63,7 +63,7 @@ impl RepoSession {
     pub fn rebuild(&self) -> Result<Arc<GraphState>, String> {
         let _u = self.update.lock().unwrap();
         let cur = self.graph.read().unwrap().clone();
-        let index = Arc::new(CommitIndex::load(&self.root).map_err(|e| e.to_string())?);
+        let index = Arc::new(CommitIndex::load_with(&self.root, false).map_err(|e| e.to_string())?);
         let view = GraphView::build(&index, &cur.filter);
         let next = Arc::new(GraphState {
             index,
@@ -244,22 +244,52 @@ impl Sessions {
     }
 
     /// Builds the session once per root, even under concurrent calls. The global map lock is
-    /// not held during the build, so other roots are never blocked; a failed build is not cached.
-    pub fn get_or_open(&self, root: &Path) -> Result<Arc<RepoSession>, String> {
-        let slot = self
-            .slots
-            .lock()
-            .unwrap()
-            .entry(root.to_path_buf())
-            .or_default()
-            .clone();
-        let mut guard = slot.lock().unwrap();
-        if let Some(s) = &*guard {
-            return Ok(s.clone());
+    /// not held during the build, so other roots are never blocked; a failed build is not cached
+    /// (its slot is removed). Only roots for which `is_open` holds get a session: a graph call
+    /// that arrives after the tab was closed must not bring the session (and its watcher) back.
+    /// `is_open` runs under the map lock, so it must not take a lock that is held while calling
+    /// into `Sessions`.
+    pub fn get_or_open(
+        &self,
+        root: &Path,
+        is_open: &dyn Fn(&Path) -> bool,
+    ) -> Result<Arc<RepoSession>, String> {
+        loop {
+            let slot = {
+                let mut slots = self.slots.lock().unwrap();
+                if !is_open(root) {
+                    return Err(format!("repository is not open: {}", root.display()));
+                }
+                slots.entry(root.to_path_buf()).or_default().clone()
+            };
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = &*guard {
+                return Ok(s.clone());
+            }
+            // A failed open or a close removed this slot while we waited for it: start over
+            // rather than build into a slot nobody will close.
+            let current = self.slots.lock().unwrap().get(root).is_some_and(|c| Arc::ptr_eq(c, &slot));
+            if !current {
+                continue;
+            }
+            return match self.build(root) {
+                Ok(session) => {
+                    *guard = Some(session.clone());
+                    Ok(session)
+                }
+                Err(e) => {
+                    self.slots.lock().unwrap().remove(root);
+                    Err(e)
+                }
+            };
         }
+    }
+
+    fn build(&self, root: &Path) -> Result<Arc<RepoSession>, String> {
         #[cfg(test)]
         self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let index = Arc::new(CommitIndex::load(root).map_err(|e| e.to_string())?);
+        // First open of this session: warm the pack files (rebuilds don't).
+        let index = Arc::new(CommitIndex::load_with(root, true).map_err(|e| e.to_string())?);
         let filter = {
             let _l = self.filters_lock.lock().unwrap();
             load_filters(&self.filters_file).remove(&key(root)).unwrap_or_default()
@@ -279,23 +309,29 @@ impl Sessions {
                 Err(e) => log::warn!("not watching {} for changes: {e}", root.display()),
             }
         }
-        *guard = Some(session.clone());
         Ok(session)
     }
 
     /// Forgets the session and stops its watcher. Waits for a build in progress, so that build
-    /// cannot complete into a slot nobody will close.
+    /// cannot complete into a slot nobody will close. Survives a slot poisoned by a panic during
+    /// a build.
     pub fn close(&self, root: &Path) {
         let slot = self.slots.lock().unwrap().remove(root);
-        let session = slot.and_then(|slot| slot.lock().unwrap().clone());
+        let session =
+            slot.and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone());
         if let Some(session) = session {
             session.close();
         }
     }
 
     /// Rebuilds the view for `filter` (generation + 1) and persists it.
-    pub fn set_filter(&self, root: &Path, filter: GraphFilter) -> Result<Arc<GraphState>, String> {
-        let session = self.get_or_open(root)?;
+    pub fn set_filter(
+        &self,
+        root: &Path,
+        filter: GraphFilter,
+        is_open: &dyn Fn(&Path) -> bool,
+    ) -> Result<Arc<GraphState>, String> {
+        let session = self.get_or_open(root, is_open)?;
         let _u = session.update.lock().unwrap();
         let cur = session.graph.read().unwrap().clone();
         let view = GraphView::build(&cur.index, &filter);
@@ -362,6 +398,8 @@ mod tests {
     use gitlane_core::testutil::TestRepo;
     use std::time::{Duration, Instant};
 
+    const ANY: &dyn Fn(&Path) -> bool = &|_| true;
+
     fn sessions(file: &Path) -> Sessions {
         Sessions::new(file.to_path_buf(), Arc::new(|_| {}))
     }
@@ -375,8 +413,8 @@ mod tests {
         let (a, b) = {
             let (s1, s2) = (s.clone(), s.clone());
             let (p1, p2) = (repo.path().to_path_buf(), repo.path().to_path_buf());
-            let t1 = std::thread::spawn(move || s1.get_or_open(&p1).unwrap());
-            let t2 = std::thread::spawn(move || s2.get_or_open(&p2).unwrap());
+            let t1 = std::thread::spawn(move || s1.get_or_open(&p1, ANY).unwrap());
+            let t2 = std::thread::spawn(move || s2.get_or_open(&p2, ANY).unwrap());
             (t1.join().unwrap(), t2.join().unwrap())
         };
         assert!(Arc::ptr_eq(&a, &b));
@@ -390,14 +428,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("view-state.json");
         let s = sessions(&file);
-        let sess = s.get_or_open(repo.path()).unwrap();
+        let sess = s.get_or_open(repo.path(), ANY).unwrap();
         assert_eq!(sess.graph.read().unwrap().generation, 0);
         let filter = GraphFilter { solo: vec![], hidden: vec!["refs/heads/nope".into()] };
-        let g = s.set_filter(repo.path(), filter.clone()).unwrap();
+        let g = s.set_filter(repo.path(), filter.clone(), ANY).unwrap();
         assert_eq!(g.generation, 1);
 
         let s2 = sessions(&file);
-        let sess2 = s2.get_or_open(repo.path()).unwrap();
+        let sess2 = s2.get_or_open(repo.path(), ANY).unwrap();
         assert_eq!(sess2.graph.read().unwrap().filter, filter);
     }
 
@@ -409,30 +447,67 @@ mod tests {
         let file = dir.path().join("view-state.json");
         std::fs::write(&file, "{oops").unwrap();
         let s = sessions(&file);
-        let sess = s.get_or_open(repo.path()).unwrap();
+        let sess = s.get_or_open(repo.path(), ANY).unwrap();
         assert_eq!(sess.graph.read().unwrap().filter, GraphFilter::default());
     }
 
     #[test]
-    fn close_drops_session() {
+    fn closed_root_is_not_reopened() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let open = std::sync::atomic::AtomicBool::new(true);
+        let is_open = |_: &Path| open.load(Ordering::SeqCst);
+        let weak = Arc::downgrade(&s.get_or_open(&root, &is_open).unwrap());
+        // The command layer removes the tab first, then closes the session.
+        open.store(false, Ordering::SeqCst);
+        s.close(&root);
+        assert!(weak.upgrade().is_none());
+        // A late graph call (in-flight page fetch, row lookup) fails and starts nothing.
+        let err = s.get_or_open(&root, &is_open).err().unwrap();
+        assert_eq!(err, format!("repository is not open: {}", root.display()));
+        assert!(s.set_filter(&root, GraphFilter::default(), &is_open).is_err());
+        assert_eq!(s.builds.load(Ordering::SeqCst), 1);
+        assert!(s.slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn close_survives_a_poisoned_slot() {
         let repo = TestRepo::new();
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let s = sessions(&dir.path().join("view-state.json"));
-        s.get_or_open(repo.path()).unwrap();
+        let slot: Arc<Slot> = Arc::default();
+        let p = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p.lock().unwrap();
+            panic!("load panicked");
+        })
+        .join();
+        assert!(slot.is_poisoned());
+        s.slots.lock().unwrap().insert(repo.path().to_path_buf(), slot);
         s.close(repo.path());
-        s.get_or_open(repo.path()).unwrap();
-        assert_eq!(s.builds.load(Ordering::SeqCst), 2);
+        assert!(s.slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_open_leaves_no_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sessions(&dir.path().join("view-state.json"));
+        assert!(s.get_or_open(dir.path(), ANY).is_err());
+        assert!(s.slots.lock().unwrap().is_empty());
     }
 
     #[test]
     fn open_of_non_repo_fails_with_message() {
         let dir = tempfile::tempdir().unwrap();
         let s = sessions(&dir.path().join("view-state.json"));
-        let err = s.get_or_open(dir.path()).err().unwrap();
+        let err = s.get_or_open(dir.path(), ANY).err().unwrap();
         assert!(!err.is_empty());
         // a failure is not cached: the next call tries again
-        assert!(s.get_or_open(dir.path()).is_err());
+        assert!(s.get_or_open(dir.path(), ANY).is_err());
         assert_eq!(s.builds.load(Ordering::SeqCst), 2);
     }
 
@@ -442,7 +517,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let s = sessions(&dir.path().join("view-state.json"));
-        let sess = s.get_or_open(repo.path()).unwrap();
+        let sess = s.get_or_open(repo.path(), ANY).unwrap();
         let g0 = sess.graph.read().unwrap().clone();
         let sha = repo.commit("two", &[("a", "2")]);
         let g1 = sess.rebuild().unwrap();
@@ -499,7 +574,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
         let root = std::fs::canonicalize(repo.path()).unwrap();
-        let sess = s.get_or_open(&root).unwrap();
+        let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         let sha = repo.commit("two", &[("a", "2")]);
         let ev = next_event(&rx, Duration::from_secs(3), |e| e.refs).expect("no refs event");
@@ -530,7 +605,7 @@ mod tests {
         }))
         .watching(test_runner);
         let root = std::fs::canonicalize(repo.path()).unwrap();
-        let sess = s.get_or_open(&root).unwrap();
+        let sess = s.get_or_open(&root, ANY).unwrap();
         me.set(Arc::downgrade(&sess)).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         repo.branch("new");
@@ -545,7 +620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
         let root = std::fs::canonicalize(repo.path()).unwrap();
-        let sess = s.get_or_open(&root).unwrap();
+        let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         std::fs::write(root.join("a"), "edited").unwrap();
         let ev = next_event(&rx, Duration::from_secs(3), |_| true).expect("no event");
@@ -561,7 +636,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
         let root = std::fs::canonicalize(repo.path()).unwrap();
-        let weak = Arc::downgrade(&s.get_or_open(&root).unwrap());
+        let weak = Arc::downgrade(&s.get_or_open(&root, ANY).unwrap());
         warm_up(&rx);
         s.close(&root);
         // Closing frees the session (and with it the watcher).
@@ -594,7 +669,7 @@ mod tests {
         let second = repo.commit("two", &[("a", "2")]);
         let dir = tempfile::tempdir().unwrap();
         let s = sessions(&dir.path().join("view-state.json"));
-        let sess = s.get_or_open(repo.path()).unwrap();
+        let sess = s.get_or_open(repo.path(), ANY).unwrap();
         let g = sess.graph.read().unwrap().clone();
         assert_eq!(g.row_of(&second), Some(0));
         assert_eq!(g.row_of(&first), Some(1));

@@ -73,6 +73,12 @@ impl AppState {
         Ok(())
     }
 
+    /// Whether `root` is a saved (open) tab. Takes `saved`; `Sessions` calls it under its map
+    /// lock, so the lock order is slots, then saved (nothing takes them the other way round).
+    fn is_open(&self, root: &Path) -> bool {
+        self.saved.lock().unwrap().paths.iter().any(|p| p == root)
+    }
+
     /// Mutate the current state and persist, in one critical section; returns a snapshot.
     fn mutate(&self, f: impl FnOnce(&mut SavedTabs)) -> SavedTabs {
         let mut s = self.saved.lock().unwrap();
@@ -116,12 +122,14 @@ pub async fn close_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<
     let st = state.inner().clone();
     blocking(move || {
         st.init();
-        st.sessions.close(Path::new(&path));
+        // Forget the tab first: from then on no graph call can start a session for it, so
+        // closing the session cannot race a re-creation.
         let saved = st.mutate(|s| {
             if let Some(i) = s.index_of(Path::new(&path)) {
                 s.close(i);
             }
         });
+        st.sessions.close(Path::new(&path));
         Ok(st.view(&saved))
     })
     .await
@@ -160,7 +168,7 @@ pub async fn refresh_tab(state: State<'_, Arc<AppState>>, path: String) -> Resul
 pub async fn graph_open(state: State<'_, Arc<AppState>>, root: String) -> Result<GraphSummary, String> {
     let st = state.inner().clone();
     blocking(move || {
-        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let session = st.sessions.get_or_open(&PathBuf::from(root), &|p| st.is_open(p))?;
         let g = session.graph.read().unwrap().clone();
         Ok(GraphSummary::of(&g))
     })
@@ -176,7 +184,7 @@ pub async fn graph_rows(
 ) -> Result<RowsPage, String> {
     let st = state.inner().clone();
     blocking(move || {
-        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let session = st.sessions.get_or_open(&PathBuf::from(root), &|p| st.is_open(p))?;
         let g = session.graph.read().unwrap().clone();
         let rows = g.view.rows(&g.index, start as usize, count as usize);
         Ok(RowsPage { generation: g.generation, start, rows })
@@ -192,7 +200,7 @@ pub async fn graph_find(
 ) -> Result<FindResult, String> {
     let st = state.inner().clone();
     blocking(move || {
-        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let session = st.sessions.get_or_open(&PathBuf::from(root), &|p| st.is_open(p))?;
         let g = session.graph.read().unwrap().clone();
         Ok(FindResult { generation: g.generation, rows: g.view.find(&g.index, &query) })
     })
@@ -207,7 +215,7 @@ pub async fn graph_set_filter(
 ) -> Result<GraphSummary, String> {
     let st = state.inner().clone();
     blocking(move || {
-        let g = st.sessions.set_filter(&PathBuf::from(root), filter)?;
+        let g = st.sessions.set_filter(&PathBuf::from(root), filter, &|p| st.is_open(p))?;
         Ok(GraphSummary::of(&g))
     })
     .await
@@ -221,7 +229,7 @@ pub async fn graph_row_of(
 ) -> Result<Option<u32>, String> {
     let st = state.inner().clone();
     blocking(move || {
-        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let session = st.sessions.get_or_open(&PathBuf::from(root), &|p| st.is_open(p))?;
         let g = session.graph.read().unwrap().clone();
         Ok(g.row_of(&sha))
     })
