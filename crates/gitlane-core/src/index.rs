@@ -58,6 +58,7 @@ impl CommitIndex {
     /// Read refs and all commits reachable from them. Never spawns `git`.
     pub fn load(repo_path: &Path) -> Result<CommitIndex, IndexError> {
         let repo = open(repo_path)?;
+        prefetch_packs(&repo);
         let tips = collect_tips(&repo)?;
         let walk = walk(&repo, &tips.refs)?;
         Ok(build(walk, tips))
@@ -541,6 +542,32 @@ fn label_group(l: &RefLabel) -> u8 {
     }
 }
 
+/// Reads the repository's pack files front to back so the walk below finds them in the OS
+/// page cache. Cold, the walk faults them in page by page in object order, which on a 100k
+/// history costs ~700 ms more than one sequential read (~66 MiB here). Best effort: errors are
+/// ignored, and packs beyond `PREFETCH_LIMIT` are left to the walk.
+fn prefetch_packs(repo: &gix::Repository) {
+    use std::io::Read;
+    const PREFETCH_LIMIT: u64 = 512 * 1024 * 1024;
+    let Ok(dir) = std::fs::read_dir(repo.common_dir().join("objects/pack")) else { return };
+    let mut files: Vec<_> = dir
+        .flatten()
+        .filter(|e| matches!(e.path().extension().and_then(|x| x.to_str()), Some("idx" | "pack")))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?.len())))
+        .collect();
+    files.sort();
+    let mut budget = PREFETCH_LIMIT;
+    let mut buf = vec![0u8; 1 << 20];
+    for (path, len) in files {
+        if len > budget {
+            continue;
+        }
+        budget -= len;
+        let Ok(mut f) = std::fs::File::open(path) else { continue };
+        while matches!(f.read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +913,9 @@ mod tests {
             eprintln!("fixture missing at {}; skipping", path.display());
             return;
         }
+        // One untimed warm-up load: this test guards the warm in-process cost. Cold first paint
+        // (disk cache, system load) is guarded by the app measurement in docs/measurements.md.
+        drop(CommitIndex::load(&path).expect("warm-up load"));
         let start = std::time::Instant::now();
         let idx = CommitIndex::load(&path).expect("load fixture");
         let ms = start.elapsed().as_secs_f64() * 1000.0;

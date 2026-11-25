@@ -139,16 +139,19 @@ async function runGitlane(opts) {
       exited = true;
       reject(new Fail(`could not launch ${binary}: ${e.message}`));
     });
-    for (const sig of ["SIGINT", "SIGTERM"]) {
-      process.once(sig, () => {
-        reject(new Fail(`interrupted by ${sig}`));
-        // A second signal means "now": kill the app and leave without waiting.
-        process.once(sig, () => {
-          child.kill("SIGKILL");
-          process.exit(130);
-        });
-      });
-    }
+    // First signal (either kind) rejects so the finally cleans up; a second one, whichever
+    // signal it is, kills the app and leaves at once.
+    let signals = 0;
+    const onSignal = (sig) => {
+      if (++signals === 1) return reject(new Fail(`interrupted by ${sig}`));
+      child.kill("SIGKILL");
+      try {
+        rmSync(dataDir, { recursive: true, force: true });
+      } catch {}
+      process.exit(130);
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
   });
   interrupt.catch(() => {});
 
