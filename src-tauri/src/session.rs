@@ -251,12 +251,13 @@ type Slot = Mutex<Option<Arc<RepoSession>>>;
 /// 2. `remote` → `local` (op locks; only ever `try_lock`ed, so no op waits on another) →
 ///    `fingerprint` (a refresh) → `update` (set_filter / rebuild) → `graph` (briefly) →
 ///    `AppState.cache` (the event callback, called under `fingerprint`).
-/// 3. `refresh` (the watcher's queue), `watcher`, `filters_lock` and `AppState.ops` are leaves.
+/// 3. `refresh` (the watcher's queue), `watcher`, `filters_lock`, `AppState.ops` and
+///    `AppState.background` (auto-fetch cancel tokens) are leaves.
 ///
 /// Git runs under `slot` (the first build), under the op locks (the op itself) and under
 /// `fingerprint` (fingerprint + index load). Of these, only `fingerprint` is ever waited for,
-/// and only by another refresh of the same repo; `slots`, `saved`, `refresh`, `cache` and
-/// `ops` are never held across a git call that a lock waiter needs.
+/// and only by another refresh of the same repo; `slots`, `saved`, `refresh`, `cache`, `ops`
+/// and `background` are never held across a git call that a lock waiter needs.
 pub struct Sessions {
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
     filters_file: PathBuf,

@@ -79,11 +79,12 @@ impl TabCache {
 pub fn rekey(saved: &mut SavedTabs, view: &TabsView) -> bool {
     let mut changed = false;
     for tab in &view.tabs {
-        if let Some(repo) = &tab.repo {
-            if repo.root != tab.path && saved.index_of(&tab.path).is_some() {
-                saved.replace_path(&tab.path, repo.root.clone());
-                changed = true;
-            }
+        if let Some(repo) = &tab.repo
+            && repo.root != tab.path
+            && saved.index_of(&tab.path).is_some()
+        {
+            saved.replace_path(&tab.path, repo.root.clone());
+            changed = true;
         }
     }
     changed
