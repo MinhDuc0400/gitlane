@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, State};
 pub static RUNNER: LazyLock<Result<GitRunner, String>> = LazyLock::new(|| {
     let env = launch_env();
     let git = find_git(&env).map_err(|e| e.to_string())?;
-    Ok(GitRunner::new(git, env))
+    Ok(GitRunner::new(git, env).with_editor_helper(std::env::current_exe().ok()))
 });
 
 pub struct AppState {
