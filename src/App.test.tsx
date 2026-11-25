@@ -4,6 +4,15 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { TabsView } from "./types";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+const listeners: Record<string, () => void> = {};
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, cb: () => void) => {
+    listeners[name] = cb;
+    return () => {
+      delete listeners[name];
+    };
+  }),
+}));
 vi.mock("./api", () => ({
   getTabs: vi.fn(),
   openRepoTab: vi.fn(),
@@ -56,4 +65,25 @@ test("error banner clears after a successful action", async () => {
   fireEvent.click(tab);
   await act(async () => {});
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("close passes the tab path and tabs-changed reloads the tabs", async () => {
+  const two: TabsView = {
+    tabs: [
+      { path: "/a", repo: null, error: "err a" },
+      { path: "/b", repo: null, error: "err b" },
+    ],
+    active: 0,
+  };
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(two);
+  vi.mocked(api.closeTab).mockResolvedValueOnce(one("a"));
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Close b" }));
+  expect(api.closeTab).toHaveBeenCalledWith("/b");
+
+  vi.mocked(api.getTabs).mockClear().mockResolvedValueOnce(one("fromsecond"));
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  expect(api.getTabs).toHaveBeenCalledTimes(1);
+  expect(await screen.findByRole("tab", { name: /fromsecond/ })).toBeInTheDocument();
 });

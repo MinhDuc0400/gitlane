@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { closeTab, getTabs, openRepoTab, setActiveTab } from "./api";
@@ -31,6 +32,20 @@ export default function App() {
     void run(getTabs);
   }, [run]);
 
+  // A second launch (single instance) changed the tabs from the Rust side.
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let disposed = false;
+    void listen("tabs-changed", () => void run(getTabs)).then((un) => {
+      if (disposed) un();
+      else off = un;
+    });
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [run]);
+
   const onAdd = async () => {
     try {
       const picked = await open({ directory: true, multiple: false });
@@ -47,8 +62,8 @@ export default function App() {
       <TabStrip
         tabs={view.tabs}
         active={view.active}
-        onSelect={(i) => void run(() => setActiveTab(i))}
-        onClose={(i) => void run(() => closeTab(i))}
+        onSelect={(p) => void run(() => setActiveTab(p))}
+        onClose={(p) => void run(() => closeTab(p))}
         onAdd={() => void onAdd()}
       />
       {error && (

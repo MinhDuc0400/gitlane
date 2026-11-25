@@ -3,39 +3,66 @@ mod state;
 
 use commands::{AppState, RUNNER};
 use gitlane_core::tabs::load_tabs;
-use std::path::PathBuf;
+use state::{cli_path, TabCache};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    // Must be registered first, as the plugin's docs require.
+    .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+      // A second launch hands its argv here instead of opening another window.
+      let app = app.clone();
+      let path = cli_path(&argv);
+      tauri::async_runtime::spawn_blocking(move || {
+        if let (Some(path), Some(st)) = (path, app.try_state::<Arc<AppState>>()) {
+          st.init();
+          if let Err(e) = st.open_path(Path::new(&path)) {
+            log::warn!("ignoring path {path} from second launch: {e}");
+          }
+        }
+        if let Some(w) = app.get_webview_window("main") {
+          let _ = w.unminimize();
+          let _ = w.show();
+          let _ = w.set_focus();
+        }
+        let _ = app.emit("tabs-changed", ());
+      });
+    }))
+    .plugin(
+      // Debug builds: Info to stdout. Release builds: Warn to the app log directory.
+      tauri_plugin_log::Builder::default()
+        .level(if cfg!(debug_assertions) { log::LevelFilter::Info } else { log::LevelFilter::Warn })
+        .clear_targets()
+        .target(if cfg!(debug_assertions) {
+          tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout)
+        } else {
+          tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir { file_name: None })
+        })
+        .build(),
+    )
     .plugin(tauri_plugin_dialog::init())
     .invoke_handler(tauri::generate_handler![
       commands::get_tabs,
       commands::open_repo_tab,
       commands::close_tab,
-      commands::set_active_tab
+      commands::set_active_tab,
+      commands::refresh_tab
     ])
     .setup(|app| {
-      if cfg!(debug_assertions) {
-        app.handle().plugin(
-          tauri_plugin_log::Builder::default()
-            .level(log::LevelFilter::Info)
-            .build(),
-        )?;
-      }
       let data_dir = match std::env::var_os("GITLANE_DATA_DIR") {
         Some(d) => PathBuf::from(d),
         None => app.path().app_data_dir()?,
       };
       let file = data_dir.join("tabs.json");
-      // Ignore flags (macOS may pass -psn_...); only a bare path is a repo to open.
-      let cli = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
+      let cli = cli_path(&std::env::args().collect::<Vec<_>>());
       app.manage(Arc::new(AppState {
         saved: Mutex::new(load_tabs(&file)),
         file,
         cli: Mutex::new(cli),
+        cache: Mutex::new(TabCache::default()),
       }));
       // Resolve the login-shell env off the main thread so the window never waits on it.
       std::thread::spawn(|| {

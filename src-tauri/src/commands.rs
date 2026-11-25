@@ -1,4 +1,4 @@
-use crate::state::{apply_cli_once, apply_open, open_info, restore, restore_failed, TabsView};
+use crate::state::{apply_cli_once, apply_open, open_info, restore_failed, TabCache, TabsView};
 use gitlane_core::env::launch_env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::runner::GitRunner;
@@ -20,6 +20,8 @@ pub struct AppState {
     pub file: PathBuf,
     /// Positional CLI path; consumed exactly once by `init`.
     pub cli: Mutex<Option<String>>,
+    /// Opened-repo info per tab; avoids running git for every tab on every command.
+    pub cache: Mutex<TabCache>,
 }
 
 impl AppState {
@@ -31,7 +33,7 @@ impl AppState {
 
     /// Every command calls this first (on a blocking thread): waits for RUNNER, then applies
     /// the CLI path once. Later calls are no-ops.
-    fn init(&self) {
+    pub fn init(&self) {
         match &*RUNNER {
             Ok(runner) => {
                 apply_cli_once(&self.cli, runner, &self.saved, &|s| self.persist(s));
@@ -42,19 +44,34 @@ impl AppState {
         }
     }
 
+    /// Tabs for a snapshot of the saved state, opening only tabs that are not cached yet.
+    /// Git-not-found errors are not cached: they apply to every tab and have no repo to refresh.
+    fn view(&self, saved: &SavedTabs) -> TabsView {
+        match &*RUNNER {
+            Ok(r) => self
+                .cache
+                .lock()
+                .unwrap()
+                .view(saved, &|p| open_info(r, p)),
+            Err(msg) => restore_failed(saved, msg),
+        }
+    }
+
+    /// Open (or activate) `path` in the saved tabs; used by commands and second launches.
+    pub fn open_path(&self, path: &Path) -> Result<(), String> {
+        let runner = RUNNER.as_ref().map_err(|e| e.clone())?;
+        let info = open_info(runner, path)?; // slow, outside the lock
+        self.cache.lock().unwrap().insert(info.root.clone(), info.clone());
+        self.mutate(|s| apply_open(s, info));
+        Ok(())
+    }
+
     /// Mutate the current state and persist, in one critical section; returns a snapshot.
     fn mutate(&self, f: impl FnOnce(&mut SavedTabs)) -> SavedTabs {
         let mut s = self.saved.lock().unwrap();
         f(&mut s);
         self.persist(&s);
         s.clone()
-    }
-}
-
-fn view(saved: &SavedTabs) -> TabsView {
-    match &*RUNNER {
-        Ok(r) => restore(r, saved),
-        Err(msg) => restore_failed(saved, msg),
     }
 }
 
@@ -70,7 +87,7 @@ pub async fn get_tabs(state: State<'_, Arc<AppState>>) -> Result<TabsView, Strin
     blocking(move || {
         st.init();
         let saved = st.saved.lock().unwrap().clone();
-        Ok(view(&saved))
+        Ok(st.view(&saved))
     })
     .await
 }
@@ -80,32 +97,53 @@ pub async fn open_repo_tab(state: State<'_, Arc<AppState>>, path: String) -> Res
     let st = state.inner().clone();
     blocking(move || {
         st.init();
-        let runner = RUNNER.as_ref().map_err(|e| e.clone())?;
-        let info = open_info(runner, Path::new(&path))?; // slow, outside the lock
-        let saved = st.mutate(|s| apply_open(s, info));
-        Ok(view(&saved))
+        st.open_path(Path::new(&path))?;
+        let saved = st.saved.lock().unwrap().clone();
+        Ok(st.view(&saved))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn close_tab(state: State<'_, Arc<AppState>>, index: usize) -> Result<TabsView, String> {
+pub async fn close_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<TabsView, String> {
     let st = state.inner().clone();
     blocking(move || {
         st.init();
-        let saved = st.mutate(|s| s.close(index));
-        Ok(view(&saved))
+        let saved = st.mutate(|s| {
+            if let Some(i) = s.index_of(Path::new(&path)) {
+                s.close(i);
+            }
+        });
+        Ok(st.view(&saved))
     })
     .await
 }
 
+/// Unknown path: no change.
 #[tauri::command]
-pub async fn set_active_tab(state: State<'_, Arc<AppState>>, index: usize) -> Result<TabsView, String> {
+pub async fn set_active_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<TabsView, String> {
     let st = state.inner().clone();
     blocking(move || {
         st.init();
-        let saved = st.mutate(|s| s.set_active(index));
-        Ok(view(&saved))
+        let saved = st.mutate(|s| {
+            if let Some(i) = s.index_of(Path::new(&path)) {
+                s.set_active(i);
+            }
+        });
+        Ok(st.view(&saved))
+    })
+    .await
+}
+
+/// Forget the cached info for this tab and open it again (e.g. after the folder came back).
+#[tauri::command]
+pub async fn refresh_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<TabsView, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.init();
+        st.cache.lock().unwrap().invalidate(Path::new(&path));
+        let saved = st.saved.lock().unwrap().clone();
+        Ok(st.view(&saved))
     })
     .await
 }

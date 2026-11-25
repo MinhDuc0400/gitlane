@@ -32,11 +32,11 @@ test("renders tabs, marks active, wires close and add", () => {
   expect(screen.getByRole("tab", { name: /gone/ })).toHaveAttribute("aria-selected", "false");
 
   fireEvent.click(screen.getByRole("button", { name: "Close gone" }));
-  expect(onClose).toHaveBeenCalledWith(1);
+  expect(onClose).toHaveBeenCalledWith("/code/gone");
   expect(onSelect).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("tab", { name: /gone/ }));
-  expect(onSelect).toHaveBeenCalledWith(1);
+  expect(onSelect).toHaveBeenCalledWith("/code/gone");
 
   fireEvent.click(screen.getByRole("button", { name: "Open repository" }));
   expect(onAdd).toHaveBeenCalled();

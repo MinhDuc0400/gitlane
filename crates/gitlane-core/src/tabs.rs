@@ -44,6 +44,10 @@ impl SavedTabs {
         idx
     }
 
+    pub fn index_of(&self, root: &Path) -> Option<usize> {
+        self.paths.iter().position(|p| p == root)
+    }
+
     pub fn close(&mut self, index: usize) {
         if index >= self.paths.len() {
             return;
@@ -82,6 +86,13 @@ mod tests {
         assert_eq!(i, 0);
         assert_eq!(t.paths.len(), 2);
         assert_eq!(t.active, Some(0));
+    }
+
+    #[test]
+    fn index_of_finds_root() {
+        let t = SavedTabs { paths: vec![p("/a"), p("/b")], active: Some(0) };
+        assert_eq!(t.index_of(Path::new("/b")), Some(1));
+        assert_eq!(t.index_of(Path::new("/c")), None);
     }
 
     #[test]

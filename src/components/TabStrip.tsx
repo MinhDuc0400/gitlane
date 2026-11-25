@@ -3,8 +3,8 @@ import type { TabView } from "../types";
 interface Props {
   tabs: TabView[];
   active: number | null;
-  onSelect: (index: number) => void;
-  onClose: (index: number) => void;
+  onSelect: (path: string) => void;
+  onClose: (path: string) => void;
   onAdd: () => void;
 }
 
@@ -24,7 +24,7 @@ export function TabStrip({ tabs, active, onSelect, onClose, onAdd }: Props) {
             className="tab-label"
             aria-selected={i === active}
             title={tab.path}
-            onClick={() => onSelect(i)}
+            onClick={() => onSelect(tab.path)}
           >
             {tab.error && <span aria-hidden="true">⚠ </span>}
             {tabLabel(tab)}
@@ -32,7 +32,7 @@ export function TabStrip({ tabs, active, onSelect, onClose, onAdd }: Props) {
           <button
             className="tab-close"
             aria-label={`Close ${tabLabel(tab)}`}
-            onClick={() => onClose(i)}
+            onClick={() => onClose(tab.path)}
           >
             ×
           </button>

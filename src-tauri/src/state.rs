@@ -4,6 +4,7 @@ use gitlane_core::repo::{open_repo, RepoInfo};
 use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::SavedTabs;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,6 +21,7 @@ pub struct TabsView {
     pub active: Option<usize>,
 }
 
+#[cfg(test)]
 /// Re-open every saved path. Failures are kept as tabs carrying the error text.
 pub fn restore(runner: &GitRunner, saved: &SavedTabs) -> TabsView {
     let tabs = saved
@@ -31,6 +33,51 @@ pub fn restore(runner: &GitRunner, saved: &SavedTabs) -> TabsView {
         })
         .collect();
     TabsView { tabs, active: saved.active }
+}
+
+/// Opened-repo info per saved path, so commands don't re-run git for every tab every time.
+/// Errors are cached too (a vanished folder stays an error tab until refreshed).
+#[derive(Default)]
+pub struct TabCache {
+    infos: HashMap<PathBuf, Result<RepoInfo, String>>,
+}
+
+impl TabCache {
+    /// Build the view, calling `open` only for saved paths that are not cached. Entries for
+    /// paths no longer saved are dropped.
+    pub fn view(
+        &mut self,
+        saved: &SavedTabs,
+        open: &dyn Fn(&Path) -> Result<RepoInfo, String>,
+    ) -> TabsView {
+        self.infos.retain(|p, _| saved.paths.contains(p));
+        let tabs = saved
+            .paths
+            .iter()
+            .map(|path| {
+                let entry = self.infos.entry(path.clone()).or_insert_with(|| open(path));
+                match entry {
+                    Ok(info) => TabView { path: path.clone(), repo: Some(info.clone()), error: None },
+                    Err(e) => TabView { path: path.clone(), repo: None, error: Some(e.clone()) },
+                }
+            })
+            .collect();
+        TabsView { tabs, active: saved.active }
+    }
+
+    pub fn insert(&mut self, root: PathBuf, info: RepoInfo) {
+        self.infos.insert(root, Ok(info));
+    }
+
+    pub fn invalidate(&mut self, root: &Path) {
+        self.infos.remove(root);
+    }
+}
+
+/// The positional repo path from process arguments (program name first). Flags are ignored
+/// (macOS may pass -psn_...); only a bare path is a repo to open.
+pub fn cli_path(args: &[String]) -> Option<String> {
+    args.get(1).filter(|a| !a.starts_with('-')).cloned()
 }
 
 /// Every saved tab shown with the same error (git could not be found).
@@ -93,6 +140,69 @@ mod tests {
     fn real_runner() -> GitRunner {
         let env: Env = std::env::vars().collect();
         GitRunner::new(find_git(&env).expect("git"), env)
+    }
+
+    fn info(root: &str) -> RepoInfo {
+        RepoInfo {
+            root: root.into(),
+            git_dir: format!("{root}/.git").into(),
+            name: "r".into(),
+            head: gitlane_core::repo::HeadState::Branch { name: "main".into() },
+        }
+    }
+
+    #[test]
+    fn view_uses_cached_info() {
+        let saved = SavedTabs { paths: vec!["/a".into(), "/b".into()], active: Some(0) };
+        let calls = std::cell::Cell::new(0);
+        let open = |p: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(info(p.to_str().unwrap()))
+        };
+        let mut cache = TabCache::default();
+        let v = cache.view(&saved, &open);
+        assert_eq!(v.tabs.len(), 2);
+        assert_eq!(calls.get(), 2);
+        cache.view(&saved, &open);
+        assert_eq!(calls.get(), 2);
+        cache.invalidate(Path::new("/a"));
+        cache.view(&saved, &open);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn cached_error_is_kept_until_invalidated() {
+        let saved = SavedTabs { paths: vec!["/a".into()], active: Some(0) };
+        let calls = std::cell::Cell::new(0);
+        let open = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Err("gone".to_string())
+        };
+        let mut cache = TabCache::default();
+        let v = cache.view(&saved, &open);
+        assert_eq!(v.tabs[0].error.as_deref(), Some("gone"));
+        cache.view(&saved, &open);
+        assert_eq!(calls.get(), 1);
+        cache.invalidate(Path::new("/a"));
+        cache.view(&saved, &open);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn insert_prefills_cache() {
+        let saved = SavedTabs { paths: vec!["/a".into()], active: Some(0) };
+        let mut cache = TabCache::default();
+        cache.insert("/a".into(), info("/a"));
+        let v = cache.view(&saved, &|_| panic!("must not open"));
+        assert!(v.tabs[0].repo.is_some());
+    }
+
+    #[test]
+    fn cli_path_ignores_flags_and_program_name() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_path(&a(&["gitlane", "/repo"])), Some("/repo".into()));
+        assert_eq!(cli_path(&a(&["gitlane", "-psn_0_1"])), None);
+        assert_eq!(cli_path(&a(&["gitlane"])), None);
     }
 
     #[test]
