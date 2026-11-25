@@ -59,6 +59,14 @@ test("too_large shows Load anyway, which re-requests with force", async () => {
   expect(api.fileDiff).toHaveBeenLastCalledWith("/r", "a".repeat(40), null, "src/a.ts", null, false, true);
 });
 
+test("a huge one-line file reports its size, not its line count", async () => {
+  vi.mocked(api.fileDiff).mockResolvedValue(
+    diff({ too_large: { lines: 2, bytes: 2 * 1024 * 1024 }, hunks: [] }),
+  );
+  view();
+  expect(await screen.findByText("Large diff (2.0 MB) not shown")).toBeInTheDocument();
+});
+
 test("binary files are not shown", async () => {
   vi.mocked(api.fileDiff).mockResolvedValue(diff({ binary: true, hunks: [] }));
   view();
@@ -101,6 +109,17 @@ test("Esc and the close button call onClose, but Esc in an input does not", asyn
   expect(onClose).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
   expect(onClose).toHaveBeenCalledTimes(2);
+});
+
+test("Esc closes the diff even while the Ignore whitespace checkbox has focus", async () => {
+  vi.mocked(api.fileDiff).mockResolvedValue(diff());
+  const onClose = vi.fn();
+  view(onClose);
+  await screen.findByText("new line");
+  const box = screen.getByRole("checkbox");
+  box.focus();
+  fireEvent.keyDown(box, { key: "Escape" });
+  expect(onClose).toHaveBeenCalledTimes(1);
 });
 
 test("errors are shown verbatim", async () => {

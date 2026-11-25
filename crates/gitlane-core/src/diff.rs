@@ -3,6 +3,7 @@
 //! Details come from `gix`; file lists and patches come from `git diff-tree`
 //! so renames, whitespace handling and binary detection match terminal `git`.
 
+use crate::index::error_text;
 use crate::diff_parse::{parse_patch, Hunk};
 use crate::runner::{Access, GitError, GitRunner};
 use serde::Serialize;
@@ -115,11 +116,11 @@ fn resolve(repo: &gix::Repository, sha: &str) -> Result<gix::ObjectId, String> {
 
 pub fn commit_details(root: &Path, sha: &str) -> Result<CommitDetails, String> {
     check_sha(sha)?;
-    let repo = gix::open(root).map_err(|e| e.to_string())?;
+    let repo = gix::open(root).map_err(|e| error_text(&e))?;
     let id = resolve(&repo, sha)?;
-    let commit = repo.find_commit(id).map_err(|e| e.to_string())?;
-    let author = commit.author().map_err(|e| e.to_string())?;
-    let committer = commit.committer().map_err(|e| e.to_string())?;
+    let commit = repo.find_commit(id).map_err(|e| error_text(&e))?;
+    let author = commit.author().map_err(|e| error_text(&e))?;
+    let committer = commit.committer().map_err(|e| error_text(&e))?;
     Ok(CommitDetails {
         sha: commit.id.to_string(),
         parents: commit.parent_ids().map(|p| p.to_string()).collect(),

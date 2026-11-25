@@ -16,6 +16,7 @@ import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
 import { DiffView } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
+import { isFiltered } from "./graph/FilterChip";
 import { showContextMenu } from "./menu";
 import { SidePanel } from "./sidebar/SidePanel";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
@@ -205,7 +206,9 @@ export default function App() {
                   selectedSha={selectedSha}
                   onSelect={setSelectedSha}
                   jumpTo={jumpTo}
-                  onJumpMissing={() => toast("Commit is hidden by the current filter")}
+                  onJumpMissing={() =>
+                    toast(isFiltered(filter) ? "Commit is hidden by the current filter" : "Commit is not in the graph")
+                  }
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
                 />

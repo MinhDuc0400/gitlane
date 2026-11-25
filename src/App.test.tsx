@@ -153,13 +153,22 @@ test("repo tab shows the graph layout and a missing jump target raises a toast",
   vi.useFakeTimers();
   try {
     act(() => lastPane().onJumpMissing("abc"));
-    expect(screen.getByRole("status")).toHaveTextContent("Commit is hidden by the current filter");
+    expect(screen.getByRole("status")).toHaveTextContent("Commit is not in the graph");
     expect(screen.queryByRole("alert")).toBeNull();
     act(() => vi.advanceTimersByTime(4000));
     expect(screen.queryByRole("status")).toBeNull();
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("a missing jump target with a filter active blames the filter", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onFilterChange({ solo: [], hidden: ["refs/heads/x"] }));
+  act(() => lastPane().onJumpMissing("abc"));
+  expect(await screen.findByRole("status")).toHaveTextContent("Commit is hidden by the current filter");
 });
 
 const repoTab: TabsView = {

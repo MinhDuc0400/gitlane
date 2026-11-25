@@ -57,8 +57,16 @@ pub struct CommitIndex {
 impl CommitIndex {
     /// Read refs and all commits reachable from them. Never spawns `git`.
     pub fn load(repo_path: &Path) -> Result<CommitIndex, IndexError> {
+        Self::load_with(repo_path, true)
+    }
+
+    /// Like `load`; `prefetch_packs` is the cold-start read-ahead of pack files, worth it only
+    /// on a session's first open (a rebuild finds them in the OS cache).
+    pub fn load_with(repo_path: &Path, prefetch_packs: bool) -> Result<CommitIndex, IndexError> {
         let repo = open(repo_path)?;
-        prefetch_packs(&repo);
+        if prefetch_packs {
+            self::prefetch_packs(&repo);
+        }
         let tips = collect_tips(&repo)?;
         let walk = walk(&repo, &tips.refs)?;
         Ok(build(walk, tips))
@@ -189,7 +197,7 @@ fn open(repo_path: &Path) -> Result<gix::Repository, IndexError> {
 }
 
 /// `e` with its causes, outermost first, joined by ": ".
-fn error_text(e: &gix::Error) -> String {
+pub(crate) fn error_text(e: &gix::Error) -> String {
     let mut out = String::new();
     for cause in e.iter_errors() {
         let text = cause.to_string();

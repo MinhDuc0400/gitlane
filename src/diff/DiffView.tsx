@@ -91,7 +91,9 @@ export function DiffView({ root, sha, parent, file, onClose }: Props) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      const textField =
+        t && ((t.tagName === "INPUT" && (t as HTMLInputElement).type !== "checkbox") || t.tagName === "TEXTAREA" || t.isContentEditable);
+      if (textField) return;
       onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
@@ -163,7 +165,7 @@ export function DiffView({ root, sha, parent, file, onClose }: Props) {
   } else if (diff.too_large) {
     body = (
       <div className="diff-notice">
-        <div>{`Large diff (${diff.too_large.lines} lines) not shown`}</div>
+        <div>{`Large diff (${tooLargeSize(diff.too_large)}) not shown`}</div>
         <button className="link" onClick={() => setForce(true)}>
           Load anyway
         </button>
@@ -212,4 +214,12 @@ export function DiffView({ root, sha, parent, file, onClose }: Props) {
       </div>
     </section>
   );
+}
+
+/** Size of a collapsed diff: its bytes when the byte cap is why it collapsed, else its lines. */
+function tooLargeSize({ lines, bytes }: { lines: number; bytes: number }): string {
+  if (bytes <= 0) return `${lines} lines`;
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
