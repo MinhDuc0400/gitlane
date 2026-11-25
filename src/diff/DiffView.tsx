@@ -27,6 +27,10 @@ interface Props {
   run?: RunOp;
   /** Reload the diff (keeping the scroll position) whenever this changes. */
   reloadKey?: number;
+  /** Start with "Load anyway" already chosen (the perf hook opens a huge diff this way). */
+  initialForce?: boolean;
+  /** Called each time a diff has loaded. */
+  onLoaded?: () => void;
 }
 
 const NO_HASH = "Hunk staging isn't available for this file";
@@ -85,7 +89,7 @@ function longestLine(diff: FileDiff | null): number {
   return max;
 }
 
-export function DiffView({ root, source, onClose, run, reloadKey = 0 }: Props) {
+export function DiffView({ root, source, onClose, run, reloadKey = 0, initialForce = false, onLoaded }: Props) {
   const { file } = source;
   const wip = source.kind === "wip";
   const staged = source.kind === "wip" && source.staged;
@@ -94,7 +98,7 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0 }: Props) {
   const parent = source.kind === "commit" ? source.parent : null;
   const [mode, setMode] = useState<Mode>(() => (read(MODE_KEY) === "split" ? "split" : "unified"));
   const [ignoreWs, setIgnoreWs] = useState(() => read(WS_KEY) === "1");
-  const [force, setForce] = useState(false);
+  const [force, setForce] = useState(initialForce);
   const [diff, setDiff] = useState<(FileDiff & { hash?: string | null }) | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState<LineSelection | null>(null);
@@ -102,6 +106,9 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0 }: Props) {
   // Bumped after every hunk or line action, so the diff shows what is left.
   const [reloads, setReloads] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
 
   // Another file, side or option clears the view; a reload for the same one keeps it (and its scroll).
   const identity = JSON.stringify([root, sha, parent, wip, staged, untracked, file.path, file.old_path, ignoreWs, force]);
@@ -125,6 +132,7 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0 }: Props) {
         if (shown.current.hash !== d.hash) setSelection(null);
         shown.current.hash = d.hash;
         setDiff(d);
+        onLoadedRef.current?.();
       },
       (e) => live && setError(message(e)),
     );

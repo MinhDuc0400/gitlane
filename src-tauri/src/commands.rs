@@ -512,6 +512,18 @@ pub fn report_perf(name: String, ms: f64) {
     println!("GITLANE_PERF {name}={ms:.1}");
 }
 
+/// Parses `GITLANE_PERF_DIFF=<sha>:<path>` (split at the first `:`; both parts non-empty).
+pub fn parse_perf_diff(value: Option<&str>) -> Option<(String, String)> {
+    let (sha, path) = value?.split_once(':')?;
+    (!sha.is_empty() && !path.is_empty()).then(|| (sha.to_string(), path.to_string()))
+}
+
+/// The commit and file the perf scripts want opened (`GITLANE_PERF_DIFF`), if any.
+#[tauri::command]
+pub fn perf_diff_target() -> Option<(String, String)> {
+    parse_perf_diff(std::env::var("GITLANE_PERF_DIFF").ok().as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +629,19 @@ mod tests {
         assert!(autofetch_disabled(Some("1")));
         for v in [None, Some("0"), Some(""), Some("true"), Some("yes")] {
             assert!(!autofetch_disabled(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn perf_diff_target_parses_sha_and_path() {
+        assert_eq!(
+            parse_perf_diff(Some("abc123:package-lock.json")),
+            Some(("abc123".to_string(), "package-lock.json".to_string()))
+        );
+        // Split at the first colon only.
+        assert_eq!(parse_perf_diff(Some("abc:a:b")), Some(("abc".to_string(), "a:b".to_string())));
+        for v in [None, Some(""), Some("abc"), Some(":path"), Some("abc:")] {
+            assert_eq!(parse_perf_diff(v), None, "{v:?}");
         }
     }
 

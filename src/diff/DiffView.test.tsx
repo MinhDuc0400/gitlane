@@ -329,3 +329,21 @@ test("split mode sizes its columns by the longest line so long lines scroll inst
   // Cells must not clip: the row is as wide as its content, the pane scrolls.
   expect(container.querySelector(".diff-row.split")).not.toBeNull();
 });
+
+test("initialForce requests the diff with force and reports each load", async () => {
+  vi.mocked(api.fileDiff).mockResolvedValue(diff());
+  const onLoaded = vi.fn();
+  render(
+    <DiffView
+      root="/r"
+      source={{ kind: "commit", sha: "a".repeat(40), parent: null, file }}
+      onClose={vi.fn()}
+      initialForce
+      onLoaded={onLoaded}
+    />,
+  );
+  expect(await screen.findByText("new line")).toBeInTheDocument();
+  expect(api.fileDiff).toHaveBeenCalledTimes(1);
+  expect(api.fileDiff).toHaveBeenLastCalledWith("/r", "a".repeat(40), null, "src/a.ts", null, false, true);
+  expect(onLoaded).toHaveBeenCalledTimes(1);
+});

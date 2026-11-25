@@ -2,11 +2,14 @@
 // Memory measurement: sums macOS physical footprint over all of an app's processes
 // (including WebKit helper processes). Usage:
 //   node scripts/measure-memory.mjs gitlane --binary <path> --repo <path> [--settle 60]
+//       [--peak-diff <sha>:<path>]   open that commit's file diff in the app (forced, past the
+//       size cap), measure 20 s after it loaded (sample A) and 60 s after it closed (sample B)
 //   node scripts/measure-memory.mjs gitkraken
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseArgs } from "./lib/args.mjs";
 import { sumMB, sumPeakMB, totalsFromFootprintJson } from "./lib/footprint.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -18,17 +21,12 @@ function fail(msg) {
   throw new Fail(msg);
 }
 
-function parseArgs(argv) {
-  const [mode, ...rest] = argv;
-  const opts = { mode, settle: 60 };
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i];
-    if (a === "--binary") opts.binary = rest[++i];
-    else if (a === "--repo") opts.repo = rest[++i];
-    else if (a === "--settle") opts.settle = Number(rest[++i]);
-    else fail(`unknown argument: ${a}`);
+function parseCli(argv) {
+  try {
+    return parseArgs(argv);
+  } catch (e) {
+    return fail(e.message);
   }
-  return opts;
 }
 
 // All processes: { pid, ppid, start (ms), command }
@@ -116,7 +114,13 @@ async function runGitlane(opts) {
   const dataDir = mkdtempSync(join(tmpdir(), "gitlane-data-"));
   const launchedAt = Date.now();
   const child = spawn(binary, [repo], {
-    env: { ...process.env, GITLANE_DATA_DIR: dataDir },
+    // GITLANE_NO_AUTOFETCH=1: no background fetch may ever write into the measured repo.
+    env: {
+      ...process.env,
+      GITLANE_DATA_DIR: dataDir,
+      GITLANE_NO_AUTOFETCH: "1",
+      ...(opts.peakDiff ? { GITLANE_PERF_DIFF: `${opts.peakDiff.sha}:${opts.peakDiff.path}` } : {}),
+    },
     stdio: ["ignore", "pipe", "inherit"],
   });
   // The app prints `GITLANE_PERF <name>=<ms>` lines to stdout; keep them for the report.
@@ -156,6 +160,8 @@ async function runGitlane(opts) {
   interrupt.catch(() => {});
 
   try {
+    // A peak run is timed by the app's own diff_open / diff_closed lines instead of a settle.
+    if (opts.peakDiff) opts.settle = 0;
     console.log(`launched pid ${child.pid}; settling ${opts.settle}s ...`);
     console.error(
       "warning: other apps starting WebKit views during the settle window could be miscounted.",
@@ -169,16 +175,47 @@ async function runGitlane(opts) {
     }
     if (exited) fail("app exited before measurement");
 
-    const procs = listProcesses();
-    const tree = descendants(procs, child.pid);
-    const targets = procs.filter(
-      (p) =>
-        tree.has(p.pid) ||
-        (isWebKitHelper(p) && !before.has(p.pid) && p.start >= launchedAt - 2000),
-    );
-    const pids = targets.map((p) => p.pid);
-    if (pids.length === 0) fail("no target processes found");
-    report(`Gitlane on ${repo}`, measure(pids), pids);
+    const sample = (label) => {
+      const procs = listProcesses();
+      const tree = descendants(procs, child.pid);
+      const targets = procs.filter(
+        (p) =>
+          tree.has(p.pid) ||
+          (isWebKitHelper(p) && !before.has(p.pid) && p.start >= launchedAt - 2000),
+      );
+      const pids = targets.map((p) => p.pid);
+      if (pids.length === 0) fail("no target processes found");
+      report(label, measure(pids), pids);
+    };
+    // Waits for a `GITLANE_PERF <name>=` line; fails if the app exits or `timeoutMs` passes.
+    const waitForPerf = async (name, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!perfLines.some((l) => l.startsWith(`GITLANE_PERF ${name}=`))) {
+        if (exited) fail(`app exited before ${name}`);
+        if (Date.now() > deadline) fail(`no GITLANE_PERF ${name} line within ${timeoutMs / 1000}s`);
+        await Promise.race([sleep(200), interrupt]);
+      }
+    };
+    const pause = async (seconds) => {
+      let timer;
+      try {
+        await Promise.race([new Promise((r) => (timer = setTimeout(r, seconds * 1000))), interrupt]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (exited) fail("app exited before measurement");
+    };
+
+    if (opts.peakDiff) {
+      await waitForPerf("diff_open", 120_000);
+      await pause(20);
+      sample(`Gitlane on ${repo}: sample A (20 s after diff_open)`);
+      await waitForPerf("diff_closed", 60_000);
+      await pause(60);
+      sample(`Gitlane on ${repo}: sample B (60 s after diff_closed)`);
+    } else {
+      sample(`Gitlane on ${repo}`);
+    }
     console.log(perfLines.length ? perfLines.join("\n") : "no GITLANE_PERF lines seen");
   } finally {
     if (!exited) {
@@ -200,7 +237,7 @@ function runGitkraken() {
 }
 
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+  const opts = parseCli(process.argv.slice(2));
   if (opts.mode === "gitlane") await runGitlane(opts);
   else if (opts.mode === "gitkraken") runGitkraken();
   else fail("usage: measure-memory.mjs gitlane|gitkraken [...]");

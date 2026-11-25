@@ -70,7 +70,8 @@ pub fn run() {
       commands::op_cancel,
       commands::working_status,
       commands::working_diff,
-      commands::report_perf
+      commands::report_perf,
+      commands::perf_diff_target
     ])
     .setup(|app| {
       let data_dir = match std::env::var_os("GITLANE_DATA_DIR") {

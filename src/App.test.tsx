@@ -33,6 +33,9 @@ vi.mock("./api", () => ({
   runOp: vi.fn(),
   opCancel: vi.fn(),
   workingStatus: vi.fn(),
+  perfDiffTarget: vi.fn(),
+  reportPerf: vi.fn(),
+  commitFiles: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
@@ -49,9 +52,9 @@ vi.mock("./wip/WipPanel", () => ({
     return <div data-testid="wip-panel">{props.root}</div>;
   },
 }));
-const diffProps: { source: unknown; run?: unknown; reloadKey?: number }[] = [];
+const diffProps: { source: unknown; run?: unknown; reloadKey?: number; initialForce?: boolean; onLoaded?: () => void }[] = [];
 vi.mock("./diff/DiffView", () => ({
-  DiffView: (props: { onClose: () => void; source: unknown; run?: unknown; reloadKey?: number }) => {
+  DiffView: (props: { onClose: () => void; source: unknown; run?: unknown; reloadKey?: number; initialForce?: boolean; onLoaded?: () => void }) => {
     diffProps.push(props);
     return <button data-testid="diff" onClick={props.onClose} />;
   },
@@ -541,4 +544,58 @@ test("a CreateWorktree result with open_path opens it as a tab", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Create" }));
   await flushAll();
   expect(api.openRepoTab).toHaveBeenCalledWith("/wt");
+});
+
+test("perf_diff_target_opens_and_closes", async () => {
+  vi.useFakeTimers();
+  try {
+    const sha = "c".repeat(40);
+    const file = { path: "package-lock.json", old_path: null, status: "Modified", additions: 9, deletions: 1, binary: false };
+    vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+    vi.mocked(api.perfDiffTarget).mockResolvedValue([sha, "package-lock.json"]);
+    vi.mocked(api.commitFiles).mockResolvedValue([{ ...file, path: "other" }, file] as never);
+    vi.mocked(api.reportPerf).mockReset().mockResolvedValue(undefined);
+    render(<App />);
+    // The repo shows (and the timer starts) once the tabs have loaded.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4900);
+    });
+    expect(screen.queryByTestId("diff")).toBeNull();
+    expect(api.commitFiles).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(api.commitFiles).toHaveBeenCalledWith("/r", sha, null);
+    expect(screen.getByTestId("diff")).toBeInTheDocument();
+    const shown = diffProps[diffProps.length - 1];
+    expect(shown.initialForce).toBe(true);
+    expect(shown.source).toEqual({ kind: "commit", sha, parent: null, file });
+    expect(api.reportPerf).not.toHaveBeenCalled();
+
+    await act(async () => {
+      shown.onLoaded!();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(api.reportPerf).toHaveBeenCalledWith("diff_open", expect.any(Number));
+    // A reload of the same diff does not report or re-arm anything.
+    await act(async () => shown.onLoaded!());
+    expect(api.reportPerf).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29900);
+    });
+    expect(screen.getByTestId("diff")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(screen.queryByTestId("diff")).toBeNull();
+    expect(api.reportPerf).toHaveBeenLastCalledWith("diff_closed", 0);
+    expect(api.reportPerf).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

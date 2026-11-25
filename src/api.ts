@@ -32,6 +32,8 @@ export const graphRowOf = (root: string, sha: string) =>
   invoke<number | null>("graph_row_of", { root, sha });
 export const sidePanel = (root: string) => invoke<SidePanelData>("side_panel", { root });
 export const reportPerf = (name: string, ms: number) => invoke<void>("report_perf", { name, ms });
+/** `[sha, path]` from `GITLANE_PERF_DIFF` (set by the memory script), else null. */
+export const perfDiffTarget = () => invoke<[string, string] | null>("perf_diff_target");
 
 export const commitDetails = (root: string, sha: string) =>
   invoke<CommitDetails>("commit_details", { root, sha });

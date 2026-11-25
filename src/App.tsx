@@ -4,12 +4,15 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeTab,
+  commitFiles,
   createPatch,
   getTabs,
   graphSetFilter,
   openInEditor,
   openRepoTab,
+  perfDiffTarget,
   refreshTab,
+  reportPerf,
   revealInFinder,
   setActiveTab,
 } from "./api";
@@ -40,10 +43,13 @@ import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
+import type { FileChange, GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
+/** Perf hook (`GITLANE_PERF_DIFF`): wait this long after the repo shows, then open the diff; close it this long after it loaded. */
+const PERF_OPEN_MS = 5000;
+const PERF_CLOSE_MS = 30000;
 /** A toast with an action button stays longer, so there is time to use it. */
 const ACTION_TOAST_MS = 8000;
 
@@ -65,7 +71,7 @@ export default function App() {
   const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
 
   // The file whose diff replaces the graph in the centre area.
-  const [diff, setDiff] = useState<{ source: DiffSource } | null>(null);
+  const [diff, setDiff] = useState<{ source: DiffSource; initialForce?: boolean } | null>(null);
 
   // The graph's filter, mirrored here for the side panel; `pushed` hands a new summary back to the graph.
   const [filter, setFilter] = useState<GraphFilter>(NO_FILTER);
@@ -204,6 +210,65 @@ export default function App() {
 
   // A diff belongs to the selected commit.
   useEffect(() => setDiff(null), [root, selectedSha]);
+
+  // Perf hook: with `GITLANE_PERF_DIFF=<sha>:<path>` the first repo shown opens that commit's file
+  // diff (forced past the size cap), reports how long it took to load, and closes it again.
+  // The timer starts when the repo appears; the graph's first paint follows within about 0.5 s.
+  const [perfTarget, setPerfTarget] = useState<{ sha: string; path: string } | null>(null);
+  const [perfFile, setPerfFile] = useState<FileChange | null>(null);
+  const perf = useRef<{ started: boolean; openedAt: number | null; timers: ReturnType<typeof setTimeout>[] }>({
+    started: false,
+    openedAt: null,
+    timers: [],
+  });
+  useEffect(() => {
+    void (async () => {
+      try {
+        const t = await perfDiffTarget();
+        if (t) setPerfTarget({ sha: t[0], path: t[1] });
+      } catch {
+        // no hook
+      }
+    })();
+    const timers = perf.current.timers;
+    return () => timers.forEach(clearTimeout);
+  }, []);
+  useEffect(() => {
+    if (!perfTarget || !root || perf.current.started) return;
+    perf.current.started = true;
+    perf.current.timers.push(
+      setTimeout(async () => {
+        try {
+          const files = await commitFiles(root, perfTarget.sha, null);
+          const file = files.find((f) => f.path === perfTarget.path);
+          if (!file) return;
+          perf.current.openedAt = performance.now();
+          setSelectedSha(perfTarget.sha);
+          setPerfFile(file);
+        } catch {
+          // measurement hook only
+        }
+      }, PERF_OPEN_MS),
+    );
+  }, [perfTarget, root]);
+  // After the selection change cleared any old diff (the effect above), show the file.
+  useEffect(() => {
+    if (!perfTarget || !perfFile || selectedSha !== perfTarget.sha) return;
+    setDiff({ source: { kind: "commit", sha: perfTarget.sha, parent: null, file: perfFile }, initialForce: true });
+    setPerfFile(null);
+  }, [perfTarget, perfFile, selectedSha]);
+  const onPerfDiffLoaded = useCallback(() => {
+    const { openedAt } = perf.current;
+    if (openedAt === null) return;
+    perf.current.openedAt = null;
+    void reportPerf("diff_open", performance.now() - openedAt).catch(() => {});
+    perf.current.timers.push(
+      setTimeout(() => {
+        setDiff(null);
+        void reportPerf("diff_closed", 0).catch(() => {});
+      }, PERF_CLOSE_MS),
+    );
+  }, []);
 
   // The graph only follows `jumpTo`, so moving the selection from outside goes through it.
   const jump = useCallback(
@@ -373,6 +438,8 @@ export default function App() {
                   onClose={() => setDiff(null)}
                   run={diffSource.kind === "wip" ? ops.run : undefined}
                   reloadKey={wipVersion}
+                  initialForce={diff.initialForce}
+                  onLoaded={onPerfDiffLoaded}
                 />
               )}
               {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
