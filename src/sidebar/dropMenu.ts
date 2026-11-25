@@ -25,7 +25,7 @@ export function dropMenu(
         enabled: !busy,
         action: () =>
           void (async () => {
-            const op = { kind: "Merge", name: source.name } as const;
+            const op = { kind: "Merge", name: source.name, branch: `refs/heads/${current}` } as const;
             const text = noteText(await ctx.run(op, { stream: true, label: "Merge" }));
             if (text) ctx.toast(text);
           })(),

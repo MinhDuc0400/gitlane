@@ -267,13 +267,6 @@ test("edit message runs its flow; a failing query is toasted", async () => {
   expect(ctx.details).toHaveBeenCalledWith(row.sha);
 });
 
-test("rebase onto this commit runs RebaseOnto with the sha", async () => {
-  find(commitMenu(row, ctx), "Rebase main onto this commit").action!();
-  await vi.waitFor(() =>
-    expect(ctx.run).toHaveBeenCalledWith({ kind: "RebaseOnto", onto: row.sha, autostash: false }, { stream: true, label: "Rebase onto" }),
-  );
-});
-
 test("a result's message is toasted unless it carries a restore point (the tracked run toasts that)", async () => {
   vi.mocked(ctx.run).mockResolvedValueOnce({ ok: true, result: { message: "Reset.", restore: point, open_path: null, skipped: false } });
   find(commitMenu(row, ctx), "Reset main to this commit").items![0].action!();
@@ -285,4 +278,14 @@ test("a result's message is toasted unless it carries a restore point (the track
   vi.mocked(ctx.run).mockResolvedValueOnce({ ok: true, result: { message: "Restored.", restore: null, open_path: null, skipped: false } });
   find(commitMenu(row, ctx), "Restore previous state (Reset main)").action!();
   await vi.waitFor(() => expect(ctx.toast).toHaveBeenCalledWith("Restored."));
+});
+
+test("rebase onto this commit runs RebaseOnto with the sha and the checked-out branch", async () => {
+  find(commitMenu(row, ctx), "Rebase main onto this commit").action!();
+  await vi.waitFor(() =>
+    expect(ctx.run).toHaveBeenCalledWith(
+      { kind: "RebaseOnto", onto: row.sha, autostash: false, branch: "refs/heads/main" },
+      { stream: true, label: "Rebase onto" },
+    ),
+  );
 });

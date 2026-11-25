@@ -160,3 +160,18 @@ test("a result with a restore point leaves its toast to the tracked run", async 
   expect(ctx.run).toHaveBeenCalled();
   expect(ctx.toast).not.toHaveBeenCalled();
 });
+
+test("rebase_onto_sends_the_expected_branch", async () => {
+  await rebaseOntoFlow("origin/main", ctx);
+  expect(ctx.run).toHaveBeenCalledWith(
+    { kind: "RebaseOnto", onto: "origin/main", autostash: false, branch: "refs/heads/main" },
+    { stream: true, label: "Rebase onto" },
+  );
+  vi.mocked(ctx.run).mockClear();
+  ctx.status = null;
+  await rebaseOntoFlow("origin/main", ctx);
+  expect(ctx.run).toHaveBeenCalledWith(
+    { kind: "RebaseOnto", onto: "origin/main", autostash: false, branch: null },
+    { stream: true, label: "Rebase onto" },
+  );
+});

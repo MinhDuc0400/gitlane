@@ -33,6 +33,9 @@ async function runRewrite(ctx: Ctx, op: Op, label: string) {
   if (text) ctx.toast(text);
 }
 
+/** The full ref of the checked-out branch, for the core to check HEAD is still there; null when unknown. */
+export const expectedBranch = (status: WorkingStatus | null) => (status?.branch ? `refs/heads/${status.branch}` : null);
+
 export async function editMessageFlow(row: GraphRow, ctx: RewriteCtx): Promise<void> {
   const details = await ctx.details(row.sha);
   const v = await ctx.prompt({
@@ -69,7 +72,7 @@ export async function moveFlow(row: GraphRow, dir: "MoveUp" | "MoveDown", ctx: R
 export async function rebaseOntoFlow(onto: string, ctx: Ctx): Promise<void> {
   const autostash = await askAutostash(ctx.status, ctx.confirm);
   if (autostash === null) return;
-  await runRewrite(ctx, { kind: "RebaseOnto", onto, autostash }, "Rebase onto");
+  await runRewrite(ctx, { kind: "RebaseOnto", onto, autostash, branch: expectedBranch(ctx.status) }, "Rebase onto");
 }
 
 /** Rebases the first-parent commits after `row` (the base) through the editor. */

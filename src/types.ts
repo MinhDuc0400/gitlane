@@ -278,8 +278,9 @@ export type Op =
   | { kind: "Rebase"; base: string | null; head: string; todo: TodoItem[]; autostash: boolean }
   | { kind: "EditCommit"; sha: string; edit: CommitEdit; autostash: boolean }
   /** `onto`: a sha or a local / remote-tracking branch name. */
-  | { kind: "RebaseOnto"; onto: string; autostash: boolean }
-  | { kind: "Merge"; name: string }
+  /** `branch`: the full ref it was offered for (`refs/heads/main`); the core refuses when HEAD is elsewhere. */
+  | { kind: "RebaseOnto"; onto: string; autostash: boolean; branch: string | null }
+  | { kind: "Merge"; name: string; branch: string | null }
   | { kind: "Restore"; point: RestorePoint };
 
 export type RebaseAction = "Pick" | "Reword" | "Squash" | "Fixup" | "Drop";

@@ -27,7 +27,7 @@ test("dropping onto the checked-out branch offers a merge", async () => {
   expect(items[0].enabled ?? true).toBe(true);
   items[0].action!();
   await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Merged."));
-  expect(run).toHaveBeenCalledWith({ kind: "Merge", name: "feature" }, { stream: true, label: "Merge" });
+  expect(run).toHaveBeenCalledWith({ kind: "Merge", name: "feature", branch: "refs/heads/main" }, { stream: true, label: "Merge" });
 });
 
 test("a remote source merges by its remote-tracking name", () => {
@@ -35,7 +35,7 @@ test("a remote source merges by its remote-tracking name", () => {
   const items = dropMenu(remote, main, "main", c);
   expect(items[0].label).toBe("Merge origin/dev into main");
   items[0].action!();
-  expect(run).toHaveBeenCalledWith({ kind: "Merge", name: "origin/dev" }, { stream: true, label: "Merge" });
+  expect(run).toHaveBeenCalledWith({ kind: "Merge", name: "origin/dev", branch: "refs/heads/main" }, { stream: true, label: "Merge" });
 });
 
 test("dragging the checked-out branch offers a rebase onto the target", async () => {
@@ -45,7 +45,10 @@ test("dragging the checked-out branch offers a rebase onto the target", async ()
   expect(items[0].label).toBe("Rebase main onto origin/dev");
   items[0].action!();
   await vi.waitFor(() =>
-    expect(run).toHaveBeenCalledWith({ kind: "RebaseOnto", onto: "origin/dev", autostash: false }, { stream: true, label: "Rebase onto" }),
+    expect(run).toHaveBeenCalledWith(
+      { kind: "RebaseOnto", onto: "origin/dev", autostash: false, branch: "refs/heads/main" },
+      { stream: true, label: "Rebase onto" },
+    ),
   );
 });
 
