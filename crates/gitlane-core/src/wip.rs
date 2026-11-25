@@ -220,7 +220,17 @@ pub fn discard_files(runner: &GitRunner, root: &Path, paths: &[String]) -> Resul
 }
 
 pub fn discard_all(runner: &GitRunner, root: &Path) -> Result<(), GitError> {
-    write_paths(runner, root, &["restore", "--worktree"], &[".".to_string()])?;
+    match write_paths(runner, root, &["restore", "--worktree"], &[".".to_string()]) {
+        Ok(()) => {}
+        // With nothing tracked (an unborn branch with only untracked files) `.` matches no
+        // file git knows and restore fails: there is nothing to restore, so go on to clean.
+        Err(e @ GitError::Failed { .. }) => {
+            if !runner.run(root, &["ls-files", "-z"], Access::Read)?.stdout.is_empty() {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    }
     write(runner, root, &["clean", "-f", "-d", "-q"])
 }
 
@@ -282,9 +292,16 @@ pub fn commit(
     };
     match runner.run_with(root, &args, Access::Write, &ro, Some(&mut tee)) {
         Ok(_) => Ok(()),
-        // "nothing to commit" / "no changes added to commit" go to stdout only.
-        Err(GitError::Failed { code, stderr, args }) if stderr.trim().is_empty() => {
-            Err(GitError::Failed { code, stderr: stdout_lines.join("\n"), args })
+        // "nothing to commit" / "no changes added to commit" go to stdout, so git's stdout is
+        // part of the error too (after stderr, which holds hook output).
+        Err(GitError::Failed { code, stderr, args }) => {
+            let stdout = stdout_lines.join("\n");
+            let text = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+                (_, true) => stderr,
+                (true, false) => stdout,
+                (false, false) => format!("{}\n{stdout}", stderr.trim_end()),
+            };
+            Err(GitError::Failed { code, stderr: text, args })
         }
         Err(e) => Err(e),
     }
@@ -897,6 +914,63 @@ mod staging_tests {
         assert_eq!(wt(&r, "x.log"), b"log\n");
         assert_eq!(cached(&r), s(&["f"]));
         assert!(unstaged(&r).is_empty());
+    }
+
+    #[test]
+    fn discard_all_on_unborn_branch_with_only_untracked_files() {
+        let r = TestRepo::new();
+        r.write(&[("u.txt", "u\n"), ("dir/v.txt", "v\n")]);
+        discard_all(&rn(), r.path()).unwrap();
+        assert!(!r.path().join("u.txt").exists());
+        assert!(!r.path().join("dir").exists());
+    }
+
+    #[test]
+    fn commit_failure_includes_hook_stdout() {
+        // git sends a pre-commit hook's stdout to its stderr, so the hook's reason is kept.
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        let hooks = r.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
+        let hook = hooks.join("pre-commit");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\necho 'pre-commit failed' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r.write(&[("f", "2\n")]);
+        r.git(&["add", "f"]);
+        let head = r.head();
+        let (res, _) = commit_msg(&r, "two", false);
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("pre-commit failed"), "{msg:?}");
+        assert!(msg.contains("lint: 3 problems"), "{msg:?}");
+        assert_eq!(r.head(), head);
+    }
+
+    #[test]
+    fn commit_failure_keeps_git_stdout_when_stderr_is_not_empty() {
+        // The hook passes and prints (git routes that to stderr); git then refuses on stdout
+        // ("no changes added to commit"). Both must reach the user.
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        let hooks = r.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
+        let hook = hooks.join("pre-commit");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&hook, "#!/bin/sh\necho 'lint ok'\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r.write(&[("f", "2\n")]);
+        let head = r.head();
+        let (res, _) = commit_msg(&r, "nothing staged", false);
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("lint ok"), "{msg:?}");
+        assert!(msg.contains("no changes added to commit"), "{msg:?}");
+        assert_eq!(r.head(), head);
     }
 
     fn commit_msg(r: &TestRepo, msg: &str, amend: bool) -> (Result<(), GitError>, Vec<StreamLine>) {
