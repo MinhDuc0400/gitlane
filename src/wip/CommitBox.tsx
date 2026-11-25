@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { commitDetails } from "../api";
 
 interface Props {
@@ -30,12 +30,15 @@ function split(text: string): { summary: string; body: string } {
 /** Summary, description and the commit button. The caller re-mounts it (`key`) per repo. */
 export function CommitBox({ root, head, stagedCount, busy, onCommit }: Props) {
   const [draft, setDraft] = useState<Draft>(() => drafts.get(root) ?? EMPTY);
-  const update = (patch: Partial<Draft>) =>
-    setDraft((d) => {
-      const next = { ...d, ...patch };
-      drafts.set(root, next);
-      return next;
-    });
+  // The newest draft, outside React's updaters: a commit finishing after this box unmounted
+  // must still reach the Map, or the committed message would come back.
+  const current = useRef(draft);
+  const write = (next: Draft) => {
+    current.current = next;
+    drafts.set(root, next);
+    setDraft(next);
+  };
+  const update = (patch: Partial<Draft>) => write({ ...current.current, ...patch });
 
   const { summary, description, amend } = draft;
   const canCommit = summary.trim() !== "" && !busy && (stagedCount > 0 || amend);
@@ -53,12 +56,8 @@ export function CommitBox({ root, head, stagedCount, busy, onCommit }: Props) {
       (d) => {
         const { summary: s, body } = split(d.message);
         // Only fill an untouched box: the user may have typed while this loaded.
-        setDraft((cur) => {
-          if (cur.summary.trim() !== "" || !cur.amend) return cur;
-          const next = { ...cur, summary: s, description: body };
-          drafts.set(root, next);
-          return next;
-        });
+        const cur = current.current;
+        if (cur.summary.trim() === "" && cur.amend) write({ ...cur, summary: s, description: body });
       },
       () => {}, // the message is a convenience; amending still works without it
     );

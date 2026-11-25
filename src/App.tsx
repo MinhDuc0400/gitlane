@@ -191,7 +191,7 @@ export default function App() {
   const { status: wipStatus } = useWorkingStatus(root, toast);
   const wipCount = wipStatus ? wipStatus.staged.length + wipStatus.unstaged.length + wipStatus.conflicted.length : 0;
   const wip = wipStatus
-    ? { label: wipCount > 0 ? `${wipCount} changes` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
+    ? { label: wipCount > 0 ? `${wipCount} ${wipCount === 1 ? "change" : "changes"}` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
     : null;
 
   const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);

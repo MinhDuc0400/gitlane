@@ -99,3 +99,16 @@ test("the draft survives a remount for the same root", () => {
   render(box({ root }));
   expect(summary().value).toBe("Draft");
 });
+
+test("a commit that finishes after the box unmounted still clears the draft", async () => {
+  const root = fresh();
+  let finish!: (ok: boolean) => void;
+  const onCommit = vi.fn(() => new Promise<boolean>((r) => (finish = r)));
+  const first = render(box({ root, onCommit }));
+  fireEvent.change(summary(), { target: { value: "Sum" } });
+  fireEvent.click(button());
+  first.unmount();
+  await act(async () => finish(true));
+  render(box({ root }));
+  expect(summary().value).toBe("");
+});

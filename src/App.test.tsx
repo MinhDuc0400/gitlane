@@ -410,3 +410,11 @@ test("a clean working copy says so", async () => {
   await screen.findByTestId("graph-pane");
   await vi.waitFor(() => expect(lastPane().wip?.label).toBe("Working copy clean"));
 });
+
+test("the wip label is singular for one change", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ staged: [{ path: "a", old_path: null, status: "Added" }] }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("1 change"));
+});
