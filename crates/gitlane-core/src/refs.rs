@@ -3,8 +3,9 @@
 //! All from the `git` CLI (read-only), so upstream tracking and worktree state match
 //! what terminal `git` reports.
 
-use crate::runner::{Access, GitError, GitRunner};
+use crate::runner::{Access, GitError, GitRunner, RunOptions};
 use serde::Serialize;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::Path;
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -210,6 +211,29 @@ pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitE
     Ok(data)
 }
 
+/// A hash of every ref and of HEAD (what it names and the commit it resolves to): equal
+/// fingerprints mean the commit graph needs no rebuild. Staging, the working copy and the
+/// object store do not change it.
+pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError> {
+    let refs = runner.run(root, &["for-each-ref", "--format=%(refname)%00%(objectname)"], Access::Read)?;
+    // Exit 1 (with `-q`): HEAD does not resolve yet (unborn branch).
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let sha = runner.run_with(root, &["rev-parse", "-q", "--verify", "HEAD"], Access::Read, &ro, None)?;
+    // `rev-parse --symbolic-full-name HEAD` fails on an unborn branch; `symbolic-ref` names
+    // the branch to be born there.
+    let name = if sha.stdout.is_empty() {
+        runner.run_with(root, &["symbolic-ref", "-q", "HEAD"], Access::Read, &ro, None)?
+    } else {
+        runner.run(root, &["rev-parse", "--symbolic-full-name", "HEAD"], Access::Read)?
+    };
+    let mut h = DefaultHasher::new();
+    for part in [&refs.stdout, &name.stdout, &sha.stdout] {
+        h.write_usize(part.len());
+        h.write(part);
+    }
+    Ok(h.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +386,32 @@ mod tests {
         let p = panel(&r);
         let b = p.local.iter().find(|b| b.name == "feature/Ức-1").unwrap();
         assert_eq!(b.full, "refs/heads/feature/Ức-1");
+    }
+
+    #[test]
+    fn fingerprint_changes_with_refs_and_head() {
+        let r = TestRepo::new();
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        // An unborn branch has a fingerprint too (the first commit must change it).
+        let unborn = fp();
+        assert_eq!(fp(), unborn);
+        r.commit("base", &[("a", "1")]);
+        let base = fp();
+        assert_ne!(base, unborn);
+        assert_eq!(fp(), base, "equal on repeat");
+        r.branch("x");
+        let with_x = fp();
+        assert_ne!(with_x, base, "new branch");
+        r.checkout("x");
+        let on_x = fp();
+        assert_ne!(on_x, with_x, "HEAD moved to another branch at the same commit");
+        r.git(&["checkout", "--detach"]);
+        assert_ne!(fp(), on_x, "detached at the same commit");
+        r.checkout("x");
+        assert_eq!(fp(), on_x);
+        r.write(&[("a", "2")]);
+        r.git(&["add", "a"]);
+        assert_eq!(fp(), on_x, "staging changes no ref");
     }
 
     /// Manual check: `cargo test -p gitlane-core team_repo_side_panel -- --ignored --nocapture`.

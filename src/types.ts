@@ -181,3 +181,89 @@ export interface SidePanelData {
   stashes: StashEntry[];
   worktrees: Worktree[];
 }
+
+// ---- Working copy (Phase 2) ----
+
+export type WipStatus =
+  | "Added"
+  | "Modified"
+  | "Deleted"
+  | "Renamed"
+  | "Copied"
+  | "TypeChanged"
+  | "Untracked"
+  | "Conflicted";
+
+export interface WipFile {
+  path: string;
+  old_path: string | null;
+  status: WipStatus;
+}
+
+export type OperationKind = "Merge" | "Rebase" | "CherryPick" | "Revert";
+
+/** A merge, rebase, cherry-pick or revert in progress. */
+export interface Operation {
+  kind: OperationKind;
+  step: number | null;
+  total: number | null;
+  head_name: string | null;
+}
+
+export interface WorkingStatus {
+  /** HEAD sha; null on an unborn branch. */
+  head: string | null;
+  /** Short branch name; null when detached. */
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  staged: WipFile[];
+  unstaged: WipFile[];
+  conflicted: WipFile[];
+  operation: Operation | null;
+}
+
+/** A working-copy or staged diff; `hash` identifies the exact patch for hunk/line actions. */
+export type WorkingDiff = FileDiff & { hash: string | null };
+
+// ---- Ops (every write goes through `run_op`) ----
+
+export type PatchAction = "Stage" | "Unstage" | "Discard";
+
+export type Op =
+  | { kind: "StageFiles"; paths: string[] }
+  | { kind: "UnstageFiles"; paths: string[] }
+  | { kind: "StageAll" }
+  | { kind: "UnstageAll" }
+  | { kind: "DiscardFiles"; paths: string[] }
+  | { kind: "DiscardAll" }
+  | { kind: "Patch"; action: PatchAction; path: string; hunk: number; lines: number[] | null; hash: string }
+  | { kind: "Commit"; message: string; amend: boolean };
+
+export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
+
+/** Enough to undo an op that moved a ref: `git reset --<mode> <before>` on `branch`. */
+export interface RestorePoint {
+  label: string;
+  before: string;
+  after: string;
+  /** Full ref name; null when HEAD was detached. */
+  branch: string | null;
+  mode: ResetMode;
+}
+
+export interface OpResult {
+  message: string | null;
+  restore: RestorePoint | null;
+  open_path: string | null;
+  skipped: boolean;
+}
+
+/** Backend event `op-output`: one line of a running op's output. */
+export interface OpOutputEvent {
+  root: string;
+  op_id: number;
+  line: string;
+  stderr: boolean;
+}

@@ -4,13 +4,18 @@ use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff}
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
+use gitlane_core::ops::{self, Op, OpResult};
 use gitlane_core::refs::{self, SidePanelData};
-use gitlane_core::runner::GitRunner;
+use gitlane_core::runner::{CancelToken, GitRunner, StreamLine};
+use gitlane_core::status::{self, WorkingStatus};
 use gitlane_core::tabs::{save_tabs, SavedTabs};
 use gitlane_core::view::GraphFilter;
+use gitlane_core::wip::{self, WorkingDiff};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 /// Built once (login-shell env + git lookup); the error is the message shown on every tab.
 pub static RUNNER: LazyLock<Result<GitRunner, String>> = LazyLock::new(|| {
@@ -29,6 +34,39 @@ pub struct AppState {
     pub cache: Mutex<TabCache>,
     /// One commit index + graph view per open repo.
     pub sessions: Sessions,
+    /// Cancel handles of the running ops, by the UI's op id. A leaf lock.
+    pub ops: Mutex<HashMap<u64, CancelToken>>,
+}
+
+/// Payload of the `op-output` event: one line of a running op's output.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct OpOutputEvent {
+    pub root: String,
+    pub op_id: u64,
+    pub line: String,
+    pub stderr: bool,
+}
+
+impl OpOutputEvent {
+    fn new(root: &str, op_id: u64, line: StreamLine) -> OpOutputEvent {
+        let (line, stderr) = match line {
+            StreamLine::Stdout(l) => (l, false),
+            StreamLine::Stderr(l) => (l, true),
+        };
+        OpOutputEvent { root: root.to_string(), op_id, line, stderr }
+    }
+}
+
+/// Keeps an op's cancel handle registered for as long as it lives.
+struct Registered<'a> {
+    ops: &'a Mutex<HashMap<u64, CancelToken>>,
+    id: u64,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.ops.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl AppState {
@@ -85,6 +123,31 @@ impl AppState {
     /// lock, so the lock order is slots, then saved (nothing takes them the other way round).
     fn is_open(&self, root: &Path) -> bool {
         self.saved.lock().unwrap().paths.iter().any(|p| p == root)
+    }
+
+    /// Runs `op` inside `Sessions::write_op` (op lock, watcher suppressed, one refresh after),
+    /// cancellable through `cancel_op(op_id)` meanwhile. A cancelled op fails with
+    /// `GitError::Cancelled`'s message, `"Cancelled"`.
+    pub fn run_op(
+        &self,
+        runner: &GitRunner,
+        root: &Path,
+        op_id: u64,
+        op: &Op,
+        on_line: &mut dyn FnMut(StreamLine),
+    ) -> Result<OpResult, String> {
+        let cancel = CancelToken::new();
+        self.ops.lock().unwrap().insert(op_id, cancel.clone());
+        let _registered = Registered { ops: &self.ops, id: op_id };
+        self.sessions.write_op(root, &|p| self.is_open(p), op.class(), || {
+            ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Cancels the running op `op_id`; false when no such op is running.
+    pub fn cancel_op(&self, op_id: u64) -> bool {
+        let token = self.ops.lock().unwrap().get(&op_id).cloned();
+        token.inspect(CancelToken::cancel).is_some()
     }
 
     /// Mutate the current state and persist, in one critical section; returns a snapshot.
@@ -315,8 +378,132 @@ pub async fn reveal_in_finder(path: String) -> Result<(), String> {
     .await
 }
 
+/// Every write to a repo goes through here (see `AppState::run_op`). Output lines are emitted
+/// as `op-output` events while the op runs.
+#[tauri::command]
+pub async fn run_op(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    root: String,
+    op_id: u64,
+    op: Op,
+) -> Result<OpResult, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        st.run_op(runner()?, Path::new(&root), op_id, &op, &mut |line| {
+            let _ = app.emit("op-output", OpOutputEvent::new(&root, op_id, line));
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn op_cancel(state: State<'_, Arc<AppState>>, op_id: u64) -> Result<bool, String> {
+    let st = state.inner().clone();
+    blocking(move || Ok(st.cancel_op(op_id))).await
+}
+
+#[tauri::command]
+pub async fn working_status(root: String) -> Result<WorkingStatus, String> {
+    blocking(move || status::working_status(runner()?, Path::new(&root)).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn working_diff(
+    root: String,
+    path: String,
+    old_path: Option<String>,
+    staged: bool,
+    untracked: bool,
+    ignore_whitespace: bool,
+    force: bool,
+) -> Result<WorkingDiff, String> {
+    blocking(move || {
+        let opts = DiffOptions { ignore_whitespace, force };
+        wip::working_diff(runner()?, Path::new(&root), &path, old_path.as_deref(), staged, untracked, opts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// Prints one `GITLANE_PERF <name>=<ms>` line on stdout for the perf scripts.
 #[tauri::command]
 pub fn report_perf(name: String, ms: f64) {
     println!("GITLANE_PERF {name}={ms:.1}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitlane_core::testutil::TestRepo;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn test_runner() -> GitRunner {
+        let env: gitlane_core::env::Env = std::env::vars().collect();
+        GitRunner::new(find_git(&env).expect("git"), env)
+    }
+
+    fn state(dir: &Path, open: &[PathBuf]) -> Arc<AppState> {
+        Arc::new(AppState {
+            saved: Mutex::new(SavedTabs { paths: open.to_vec(), active: Some(0) }),
+            file: dir.join("tabs.json"),
+            cli: Mutex::new(None),
+            cache: Mutex::new(TabCache::default()),
+            sessions: Sessions::new(dir.join("view-state.json"), Arc::new(|_| {})),
+            ops: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn run_op_streams_and_is_cancelled_by_id() {
+        let repo = TestRepo::new();
+        repo.commit("base", &[("a", "1")]);
+        repo.write(&[("a", "2")]);
+        repo.git(&["add", "a"]);
+        let hooks = repo.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), std::slice::from_ref(&root));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = {
+            let (st, root) = (st.clone(), root.clone());
+            std::thread::spawn(move || {
+                let op = Op::Commit { message: "m".into(), amend: false };
+                st.run_op(&test_runner(), &root, 7, &op, &mut |l| {
+                    let _ = tx.send(OpOutputEvent::new("r", 7, l));
+                })
+            })
+        };
+        let first = rx.recv_timeout(Duration::from_secs(10)).expect("no output from the hook");
+        assert_eq!(first.line, "hook-start");
+        assert!(!st.cancel_op(8), "unknown id");
+        let cancelled_at = std::time::Instant::now();
+        assert!(st.cancel_op(7));
+        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        // Not the hook's 30 s: the whole group (hook, sleep) was stopped.
+        assert!(cancelled_at.elapsed() < Duration::from_secs(10), "{:?}", cancelled_at.elapsed());
+        assert!(st.ops.lock().unwrap().is_empty(), "token not removed");
+        assert!(!st.cancel_op(7));
+        assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1\n");
+    }
+
+    #[test]
+    fn run_op_refuses_a_closed_repo() {
+        let repo = TestRepo::new();
+        repo.commit("base", &[("a", "1")]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), &[]);
+        let res = st.run_op(&test_runner(), &root, 1, &Op::StageAll, &mut |_| {});
+        assert_eq!(res, Err(format!("repository is not open: {}", root.display())));
+        assert!(st.ops.lock().unwrap().is_empty());
+    }
 }

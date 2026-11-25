@@ -23,6 +23,8 @@ vi.mock("./api", () => ({
   revealInFinder: vi.fn(),
   graphSetFilter: vi.fn(),
   sidePanel: vi.fn(),
+  runOp: vi.fn(),
+  opCancel: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({

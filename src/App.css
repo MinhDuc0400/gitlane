@@ -145,3 +145,14 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .sp-row:hover .sp-actions, .sp-row:focus-within .sp-actions { display: inline-flex; }
 .sp-actions button { font: inherit; font-size: 10px; padding: 0 5px; background: #2a2d35; color: inherit; border: 1px solid #3a3e48; border-radius: 3px; cursor: pointer; }
 .sp-actions button[aria-pressed="true"] { background: #3d5a80; }
+
+/* Output of a streamed op, docked at the bottom of the centre area */
+.op-panel { flex: none; display: flex; flex-direction: column; max-height: 40%; min-height: 0; background: #14161a; border-top: 1px solid #2a2d35; }
+.op-panel-head { display: flex; align-items: center; gap: 10px; padding: 4px 10px; border-bottom: 1px solid #2a2d35; }
+.op-panel-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.op-panel-status { color: #7d8390; }
+.op-panel-head button { padding: 1px 10px; border-radius: 3px; background: #2a2d35; border: 1px solid #3a3e48; }
+.op-panel-head button:hover { background: #343844; }
+.op-panel-lines { flex: 1; min-height: 0; overflow: auto; padding: 4px 10px; font: 12px/17px ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+.op-line.stderr { color: #8b909a; }
+.op-panel-error { padding: 6px 10px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }

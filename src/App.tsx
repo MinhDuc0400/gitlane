@@ -18,6 +18,8 @@ import { DiffView } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
 import { isFiltered } from "./graph/FilterChip";
 import { showContextMenu } from "./menu";
+import { OpPanel } from "./ops/OpPanel";
+import { useOps } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import type { FileChange, GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
@@ -111,6 +113,9 @@ export default function App() {
 
   const current = view.active !== null ? view.tabs[view.active] : undefined;
   const root = current?.repo?.root ?? null;
+
+  // Every write runs through here, one at a time; failures show git's error in the banner.
+  const ops = useOps(root, setError);
 
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
   // side panel. The graph follows the same event itself; other tabs are current on activation.
@@ -237,6 +242,7 @@ export default function App() {
                   onClose={() => setDiff(null)}
                 />
               )}
+              {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
             </div>
             <aside className="details-panel" aria-label="Details">
               {selectedSha && (

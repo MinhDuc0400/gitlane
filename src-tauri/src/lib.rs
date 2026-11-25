@@ -6,6 +6,7 @@ use commands::{AppState, RUNNER};
 use gitlane_core::tabs::load_tabs;
 use session::{RepoChangedEvent, Sessions};
 use state::{cli_path, TabCache};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::{Emitter, Manager};
@@ -64,6 +65,10 @@ pub fn run() {
       commands::file_diff,
       commands::open_in_editor,
       commands::reveal_in_finder,
+      commands::run_op,
+      commands::op_cancel,
+      commands::working_status,
+      commands::working_diff,
       commands::report_perf
     ])
     .setup(|app| {
@@ -91,6 +96,7 @@ pub fn run() {
         cli: Mutex::new(cli),
         cache: Mutex::new(TabCache::default()),
         sessions,
+        ops: Mutex::new(HashMap::new()),
       }));
       // Resolve the login-shell env off the main thread so the window never waits on it.
       std::thread::spawn(|| {

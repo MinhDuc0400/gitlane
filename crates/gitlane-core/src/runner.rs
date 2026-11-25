@@ -112,6 +112,11 @@ impl CancelToken {
     }
 }
 
+/// After a cancel: how often the child's group is signalled again...
+const CANCEL_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+/// ...and how long it gets to exit on SIGTERM before SIGKILL.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Default)]
 pub struct RunOptions<'a> {
     pub stdin: Option<&'a [u8]>,
@@ -247,9 +252,29 @@ impl GitRunner {
         let h_out = pump(out, tx.clone(), StreamLine::Stdout, emit);
         let h_err = pump(err, tx, StreamLine::Stderr, emit);
 
-        for line in rx {
-            if let Some(f) = on_line.as_mut() {
-                f(line);
+        // Until both pipes close. After a cancel, the group is signalled again every tick: a
+        // process forked while the first SIGTERM was delivered never got it (pending signals
+        // are not inherited) and would hold the pipes open. A group still there after
+        // `CANCEL_GRACE` gets SIGKILL. The leader is not reaped before `wait` below, so `pgid`
+        // cannot name another group meanwhile.
+        let mut cancelled_at: Option<std::time::Instant> = None;
+        loop {
+            match rx.recv_timeout(CANCEL_TICK) {
+                Ok(line) => {
+                    if let Some(f) = on_line.as_mut() {
+                        f(line);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if opts.cancel.is_some_and(|c| c.is_cancelled()) {
+                let since = *cancelled_at.get_or_insert_with(std::time::Instant::now);
+                let sig = if since.elapsed() >= CANCEL_GRACE { libc::SIGKILL } else { libc::SIGTERM };
+                // SAFETY: plain signal syscall on the group we created with setsid.
+                unsafe {
+                    libc::killpg(pgid, sig);
+                }
             }
         }
         let stdout = h_out.join().unwrap_or_default();
@@ -549,6 +574,45 @@ mod tests {
             let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
         }
         assert!(dead, "background child {pid} survived cancel");
+    }
+
+    /// Runs `body` as git, cancels once it printed `started`; returns how long run_with took.
+    fn cancel_after_start(body: &str) -> (Result<GitOutput, GitError>, std::time::Duration) {
+        let (dir, r) = stub_runner(body, Env::new());
+        let token = CancelToken::new();
+        let t2 = token.clone();
+        let start = std::time::Instant::now();
+        let opts = RunOptions { cancel: Some(&token), ..run_opts() };
+        let mut cancelled = false;
+        let res = r.run_with(
+            dir.path(),
+            &[],
+            Access::Write,
+            &opts,
+            Some(&mut |l| {
+                if l == StreamLine::Stdout("started".into()) && !cancelled {
+                    cancelled = true;
+                    t2.cancel();
+                }
+            }),
+        );
+        (res, start.elapsed())
+    }
+
+    #[test]
+    fn cancel_reaches_a_child_forked_after_the_signal() {
+        // A process forked while SIGTERM is delivered does not get it (pending signals are not
+        // inherited); here the shell forks one in its TERM trap, deterministically.
+        let (res, took) = cancel_after_start("trap 'sleep 30 & exit 1' TERM\necho started\nwhile :; do sleep 0.05; done");
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn cancel_kills_a_group_that_ignores_sigterm() {
+        let (res, took) = cancel_after_start("trap '' TERM\necho started\nsleep 30");
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
     }
 
     #[test]
