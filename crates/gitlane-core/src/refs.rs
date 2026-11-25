@@ -113,7 +113,7 @@ fn for_each_ref(
     Ok(records)
 }
 
-fn stashes(runner: &GitRunner, root: &Path) -> Result<Vec<StashEntry>, GitError> {
+pub fn stash_list(runner: &GitRunner, root: &Path) -> Result<Vec<StashEntry>, GitError> {
     let out = runner.run(
         root,
         &["stash", "list", "--format=%gd%x00%H%x00%gs%x1e"],
@@ -206,7 +206,7 @@ pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitE
         let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
         data.tags.push(TagRef { name, sha: if peeled.is_empty() { sha } else { peeled }, full });
     }
-    data.stashes = stashes(runner, root)?;
+    data.stashes = stash_list(runner, root)?;
     data.worktrees = worktrees(runner, root)?;
     Ok(data)
 }

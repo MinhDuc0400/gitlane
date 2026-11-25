@@ -246,7 +246,22 @@ export type Op =
   /** `background`: auto-fetch (skipped, not failed, while another remote op runs). */
   | { kind: "Fetch"; background: boolean }
   | { kind: "Pull"; mode: PullMode }
-  | { kind: "Push"; force: boolean };
+  | { kind: "Push"; force: boolean }
+  | { kind: "Checkout"; name: string }
+  /** `name` is the remote-tracking name, e.g. `origin/feature/x`. */
+  | { kind: "CheckoutRemote"; remote: string; name: string }
+  /** `start` must be a commit sha. */
+  | { kind: "CreateBranch"; name: string; start: string | null; checkout: boolean }
+  | { kind: "RenameBranch"; old: string; new: string }
+  | { kind: "DeleteBranch"; name: string; force: boolean }
+  | { kind: "SetUpstream"; branch: string; upstream: string | null }
+  | { kind: "DeleteRemoteBranch"; remote: string; branch: string }
+  | { kind: "StashSave"; message: string | null }
+  | { kind: "StashApply"; sha: string }
+  | { kind: "StashPop"; sha: string }
+  | { kind: "StashDrop"; sha: string }
+  | { kind: "CreateTag"; name: string; sha: string; message: string | null }
+  | { kind: "DeleteTag"; name: string };
 
 export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
 

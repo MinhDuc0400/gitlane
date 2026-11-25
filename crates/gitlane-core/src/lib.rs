@@ -1,5 +1,6 @@
 //! Gitlane core: Git logic, independent of the UI shell.
 
+pub mod branch;
 pub mod diff;
 pub mod diff_parse;
 pub mod env;

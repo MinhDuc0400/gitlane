@@ -1,5 +1,6 @@
 //! Repository operations the UI can request, as one serializable `Op` type.
 
+use crate::branch;
 use crate::remote::{self, PullMode};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::wip::{self, PatchAction};
@@ -40,6 +41,21 @@ pub enum Op {
     Fetch { background: bool },
     Pull { mode: PullMode },
     Push { force: bool },
+    Checkout { name: String },
+    /// `name` is the remote-tracking name, e.g. `origin/feature/x`.
+    CheckoutRemote { remote: String, name: String },
+    /// `start` must be a commit sha.
+    CreateBranch { name: String, start: Option<String>, checkout: bool },
+    RenameBranch { old: String, new: String },
+    DeleteBranch { name: String, force: bool },
+    SetUpstream { branch: String, upstream: Option<String> },
+    DeleteRemoteBranch { remote: String, branch: String },
+    StashSave { message: Option<String> },
+    StashApply { sha: String },
+    StashPop { sha: String },
+    StashDrop { sha: String },
+    CreateTag { name: String, sha: String, message: Option<String> },
+    DeleteTag { name: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,8 +75,20 @@ impl Op {
             | Op::DiscardFiles { .. }
             | Op::DiscardAll
             | Op::Patch { .. }
-            | Op::Commit { .. } => OpClass::Local,
-            Op::Fetch { .. } | Op::Push { .. } => OpClass::Remote,
+            | Op::Commit { .. }
+            | Op::Checkout { .. }
+            | Op::CheckoutRemote { .. }
+            | Op::CreateBranch { .. }
+            | Op::RenameBranch { .. }
+            | Op::DeleteBranch { .. }
+            | Op::SetUpstream { .. }
+            | Op::StashSave { .. }
+            | Op::StashApply { .. }
+            | Op::StashPop { .. }
+            | Op::StashDrop { .. }
+            | Op::CreateTag { .. }
+            | Op::DeleteTag { .. } => OpClass::Local,
+            Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
     }
@@ -148,6 +176,29 @@ fn dispatch(
             let message = remote::push(runner, root, *force, cancel, on_line)?;
             return Ok(OpResult { message: Some(message), ..OpResult::default() });
         }
+        Op::Checkout { name } => branch::checkout(runner, root, name)?,
+        Op::CheckoutRemote { remote, name } => {
+            let message = branch::checkout_remote(runner, root, remote, name)?;
+            return Ok(OpResult { message: Some(message), ..OpResult::default() });
+        }
+        Op::CreateBranch { name, start, checkout } => {
+            branch::create_branch(runner, root, name, start.as_deref(), *checkout)?
+        }
+        Op::RenameBranch { old, new } => branch::rename_branch(runner, root, old, new)?,
+        Op::DeleteBranch { name, force } => branch::delete_branch(runner, root, name, *force)?,
+        Op::SetUpstream { branch: b, upstream } => branch::set_upstream(runner, root, b, upstream.as_deref())?,
+        Op::DeleteRemoteBranch { remote, branch: b } => {
+            branch::delete_remote_branch(runner, root, remote, b, cancel, on_line)?
+        }
+        Op::StashSave { message } => {
+            let message = branch::stash_save(runner, root, message.as_deref())?;
+            return Ok(OpResult { message: Some(message), ..OpResult::default() });
+        }
+        Op::StashApply { sha } => branch::stash_apply(runner, root, sha)?,
+        Op::StashPop { sha } => branch::stash_pop(runner, root, sha)?,
+        Op::StashDrop { sha } => branch::stash_drop(runner, root, sha)?,
+        Op::CreateTag { name, sha, message } => branch::create_tag(runner, root, name, sha, message.as_deref())?,
+        Op::DeleteTag { name } => branch::delete_tag(runner, root, name)?,
     }
     Ok(OpResult::default())
 }
