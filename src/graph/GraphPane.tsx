@@ -45,6 +45,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
   const [findOpen, setFindOpen] = useState(false);
   const [matches, setMatches] = useState<number[] | null>(null);
   const [matchIdx, setMatchIdx] = useState(0);
+  // A new object per request, so even re-selecting the selected row renders and scrolls.
+  const [scrollReq, setScrollReq] = useState<{ row: number; center: boolean } | null>(null);
 
   // Async replies check these instead of closed-over state.
   const session = useRef(0);
@@ -53,7 +55,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
   const inflight = useRef(new Set<number>());
   const resyncing = useRef(false);
   const findSeq = useRef(0);
-  const scrollReq = useRef<{ row: number; center: boolean } | null>(null);
+  /** The scroll request already applied; a request is applied exactly once. */
+  const scrolled = useRef<object | null>(null);
   const perf = useRef({ t0: 0, done: true });
   const frame = useRef(0);
   const perfFrame = useRef(0);
@@ -100,6 +103,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
     setSelRow(null);
     setPendingRow(null);
     setMatches(null);
+    setScrollReq(null);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     perf.current = { t0: performance.now(), done: false };
     opened.current = graphOpen(root).then(
@@ -169,7 +173,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
       const s = summaryRef.current;
       if (!s || r < 0 || r >= s.len) return;
       setSelRow(r);
-      scrollReq.current = { row: r, center };
+      setScrollReq({ row: r, center });
       const sha = knownSha ?? cache.get(r)?.sha;
       if (sha) {
         setPendingRow(null);
@@ -200,18 +204,19 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
       );
   }, [jumpNonce, jumpSha, select]);
 
-  // Scroll a newly selected row into view once the spacer has its height.
+  // Scroll a newly selected row into view once the spacer has its height. Runs only when a
+  // request (or the summary) changes, and never applies the same request twice.
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    const req = scrollReq.current;
-    if (!el || !req || !summary) return;
-    scrollReq.current = null;
+    const req = scrollReq;
+    if (!el || !req || !summary || scrolled.current === req) return;
+    scrolled.current = req;
     const top = req.row * ROW_HEIGHT;
     const h = el.clientHeight;
     if (top >= el.scrollTop && top + ROW_HEIGHT <= el.scrollTop + h) return;
     if (req.center) el.scrollTop = Math.max(0, top - (h - ROW_HEIGHT) / 2);
     else el.scrollTop = top < el.scrollTop ? top : top + ROW_HEIGHT - h;
-  });
+  }, [scrollReq, summary]);
 
   // Lanes: one canvas the size of the viewport's graph column, drawn in an animation frame.
   const drawNow = useCallback(() => {

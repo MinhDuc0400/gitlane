@@ -295,6 +295,47 @@ test("jump_to_scrolls_and_selects", async () => {
   expect(option(500)).toHaveAttribute("aria-selected", "true");
 });
 
+test("jump_to_the_already_selected_commit_scrolls_back_without_snapping_later", async () => {
+  serve(10_000);
+  vi.mocked(api.graphRowOf).mockResolvedValue(2);
+  const onSelect = vi.fn();
+  const { rerender } = render(<Harness onSelect={onSelect} />);
+  await screen.findByText("commit 2");
+  fireEvent.click(option(2));
+  const el = screen.getByRole("listbox");
+  act(() => {
+    el.scrollTop = 5000 * 24; // selected row far out of view
+  });
+  await screen.findByText("commit 5000");
+
+  const sha = fakeRow(2).sha;
+  rerender(<Harness onSelect={onSelect} jumpTo={{ sha, nonce: 1 }} />);
+  await waitFor(() => expect(el.scrollTop).toBeLessThanOrEqual(2 * 24));
+  expect(2 * 24 + 24).toBeLessThanOrEqual(el.scrollTop + VIEWPORT);
+
+  // A later scroll (window change → re-render) must not be yanked back to the row.
+  act(() => {
+    el.scrollTop = 3000 * 24;
+  });
+  await screen.findByText("commit 3000");
+  expect(el.scrollTop).toBe(3000 * 24);
+});
+
+test("reselecting_the_selected_row_does_not_snap_back_on_the_next_scroll", async () => {
+  serve(10_000);
+  const onSelect = vi.fn();
+  render(<Harness onSelect={onSelect} />);
+  await screen.findByText("commit 0");
+  fireEvent.click(option(0));
+  fireEvent.click(option(0)); // same row again: every setter bails out
+  const el = screen.getByRole("listbox");
+  act(() => {
+    el.scrollTop = 24 * 40;
+  });
+  await screen.findByText("commit 50");
+  expect(el.scrollTop).toBe(24 * 40);
+});
+
 test("jump_to_missing_calls_onJumpMissing", async () => {
   serve(100);
   vi.mocked(api.graphRowOf).mockResolvedValue(null);
