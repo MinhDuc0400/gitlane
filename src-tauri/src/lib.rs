@@ -1,8 +1,10 @@
 mod commands;
+mod session;
 mod state;
 
 use commands::{AppState, RUNNER};
 use gitlane_core::tabs::load_tabs;
+use session::Sessions;
 use state::{cli_path, TabCache};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -49,7 +51,13 @@ pub fn run() {
       commands::open_repo_tab,
       commands::close_tab,
       commands::set_active_tab,
-      commands::refresh_tab
+      commands::refresh_tab,
+      commands::graph_open,
+      commands::graph_rows,
+      commands::graph_find,
+      commands::graph_set_filter,
+      commands::graph_row_of,
+      commands::report_perf
     ])
     .setup(|app| {
       let data_dir = match std::env::var_os("GITLANE_DATA_DIR") {
@@ -57,12 +65,20 @@ pub fn run() {
         None => app.path().app_data_dir()?,
       };
       let file = data_dir.join("tabs.json");
+      let handle = app.handle().clone();
+      let sessions = Sessions::new(
+        data_dir.join("view-state.json"),
+        Arc::new(move |event| {
+          let _ = handle.emit("repo-changed", event);
+        }),
+      );
       let cli = cli_path(&std::env::args().collect::<Vec<_>>());
       app.manage(Arc::new(AppState {
         saved: Mutex::new(load_tabs(&file)),
         file,
         cli: Mutex::new(cli),
         cache: Mutex::new(TabCache::default()),
+        sessions,
       }));
       // Resolve the login-shell env off the main thread so the window never waits on it.
       std::thread::spawn(|| {

@@ -1,8 +1,10 @@
+use crate::session::{FindResult, GraphSummary, RowsPage, Sessions};
 use crate::state::{apply_cli_once, apply_open, open_info, restore_failed, TabCache, TabsView};
 use gitlane_core::env::launch_env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::{save_tabs, SavedTabs};
+use gitlane_core::view::GraphFilter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::State;
@@ -22,6 +24,8 @@ pub struct AppState {
     pub cli: Mutex<Option<String>>,
     /// Opened-repo info per tab; avoids running git for every tab on every command.
     pub cache: Mutex<TabCache>,
+    /// One commit index + graph view per open repo.
+    pub sessions: Sessions,
 }
 
 impl AppState {
@@ -109,6 +113,7 @@ pub async fn close_tab(state: State<'_, Arc<AppState>>, path: String) -> Result<
     let st = state.inner().clone();
     blocking(move || {
         st.init();
+        st.sessions.close(Path::new(&path));
         let saved = st.mutate(|s| {
             if let Some(i) = s.index_of(Path::new(&path)) {
                 s.close(i);
@@ -146,4 +151,82 @@ pub async fn refresh_tab(state: State<'_, Arc<AppState>>, path: String) -> Resul
         Ok(st.view(&saved))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn graph_open(state: State<'_, Arc<AppState>>, root: String) -> Result<GraphSummary, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let g = session.graph.read().unwrap().clone();
+        Ok(GraphSummary::of(&g))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn graph_rows(
+    state: State<'_, Arc<AppState>>,
+    root: String,
+    start: u32,
+    count: u32,
+) -> Result<RowsPage, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let g = session.graph.read().unwrap().clone();
+        let rows = g.view.rows(&g.index, start as usize, count as usize);
+        Ok(RowsPage { generation: g.generation, start, rows })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn graph_find(
+    state: State<'_, Arc<AppState>>,
+    root: String,
+    query: String,
+) -> Result<FindResult, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let g = session.graph.read().unwrap().clone();
+        Ok(FindResult { generation: g.generation, rows: g.view.find(&g.index, &query) })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn graph_set_filter(
+    state: State<'_, Arc<AppState>>,
+    root: String,
+    filter: GraphFilter,
+) -> Result<GraphSummary, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let g = st.sessions.set_filter(&PathBuf::from(root), filter)?;
+        Ok(GraphSummary::of(&g))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn graph_row_of(
+    state: State<'_, Arc<AppState>>,
+    root: String,
+    sha: String,
+) -> Result<Option<u32>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let session = st.sessions.get_or_open(&PathBuf::from(root))?;
+        let g = session.graph.read().unwrap().clone();
+        Ok(g.row_of(&sha))
+    })
+    .await
+}
+
+/// Prints one `GITLANE_PERF <name>=<ms>` line on stdout for the perf scripts.
+#[tauri::command]
+pub fn report_perf(name: String, ms: f64) {
+    println!("GITLANE_PERF {name}={ms:.1}");
 }
