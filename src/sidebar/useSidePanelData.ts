@@ -4,7 +4,7 @@ import type { SidePanelData } from "../types";
 
 /**
  * Side-panel data for `root`, loaded when the repo becomes active and again whenever `reloadKey`
- * changes (the filter). Live refresh on ref changes comes later.
+ * changes (the filter, or refs changed outside the app).
  */
 export function useSidePanelData(root: string | null, reloadKey: string, onError: (message: string) => void) {
   const [state, setState] = useState<{ root: string; data: SidePanelData } | null>(null);

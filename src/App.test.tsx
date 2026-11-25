@@ -4,9 +4,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { TabsView } from "./types";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-const listeners: Record<string, () => void> = {};
+const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (name: string, cb: () => void) => {
+  listen: vi.fn(async (name: string, cb: (e?: { payload: unknown }) => void) => {
     listeners[name] = cb;
     return () => {
       delete listeners[name];
@@ -18,6 +18,7 @@ vi.mock("./api", () => ({
   openRepoTab: vi.fn(),
   closeTab: vi.fn(),
   setActiveTab: vi.fn(),
+  refreshTab: vi.fn(),
   openInEditor: vi.fn(),
   revealInFinder: vi.fn(),
   graphSetFilter: vi.fn(),
@@ -52,7 +53,7 @@ vi.mock("./sidebar/SidePanel", () => ({
 }));
 const lastSide = () => sideProps[sideProps.length - 1];
 
-const graphPaneProps: { root: string; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
+const graphPaneProps: { root: string; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -269,4 +270,30 @@ test("a failed filter change toasts the error", async () => {
   await screen.findByTestId("side-panel");
   await act(async () => lastSide().onSetFilter({ solo: ["refs/heads/x"], hidden: [] }));
   expect(screen.getByRole("status")).toHaveTextContent("filter boom");
+});
+
+test("repo-changed with ref changes refreshes the active tab and the side panel only", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockClear().mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.refreshTab).mockReset().mockResolvedValue(repoTab);
+  render(<App />);
+  await screen.findByTestId("side-panel");
+  await vi.waitFor(() => expect(api.sidePanel).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(listeners["repo-changed"]).toBeDefined());
+
+  const emit = (payload: { root: string; refs: boolean; worktree: boolean }) =>
+    act(async () => listeners["repo-changed"]({ payload: { generation: 7, ...payload } }));
+  await emit({ root: "/other", refs: true, worktree: false });
+  await emit({ root: "/r", refs: false, worktree: true });
+  expect(api.refreshTab).not.toHaveBeenCalled();
+  expect(api.sidePanel).toHaveBeenCalledTimes(1);
+
+  act(() => lastPane().onSelect("a".repeat(40)));
+  await emit({ root: "/r", refs: true, worktree: false });
+  expect(api.refreshTab).toHaveBeenCalledWith("/r");
+  await vi.waitFor(() => expect(api.sidePanel).toHaveBeenCalledTimes(2));
+  // The selection is kept by sha; the graph clears it if the commit is gone.
+  expect(detailsProps[detailsProps.length - 1].sha).toBe("a".repeat(40));
+  act(() => lastPane().onSelect(null));
+  expect(screen.queryByTestId("details")).toBeNull();
 });

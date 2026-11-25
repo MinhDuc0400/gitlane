@@ -4,7 +4,7 @@ mod state;
 
 use commands::{AppState, RUNNER};
 use gitlane_core::tabs::load_tabs;
-use session::Sessions;
+use session::{RepoChangedEvent, Sessions};
 use state::{cli_path, TabCache};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -75,10 +75,15 @@ pub fn run() {
       let handle = app.handle().clone();
       let sessions = Sessions::new(
         data_dir.join("view-state.json"),
-        Arc::new(move |event| {
+        Arc::new(move |event: RepoChangedEvent| {
+          // New refs may mean a new HEAD: the tab's cached info is stale.
+          if event.refs && let Some(st) = handle.try_state::<Arc<AppState>>() {
+            st.cache.lock().unwrap().invalidate(&event.root);
+          }
           let _ = handle.emit("repo-changed", event);
         }),
-      );
+      )
+      .watching(|| RUNNER.as_ref().ok());
       let cli = cli_path(&std::env::args().collect::<Vec<_>>());
       app.manage(Arc::new(AppState {
         saved: Mutex::new(load_tabs(&file)),

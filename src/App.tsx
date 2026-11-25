@@ -1,7 +1,16 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { closeTab, getTabs, graphSetFilter, openInEditor, openRepoTab, revealInFinder, setActiveTab } from "./api";
+import {
+  closeTab,
+  getTabs,
+  graphSetFilter,
+  openInEditor,
+  openRepoTab,
+  refreshTab,
+  revealInFinder,
+  setActiveTab,
+} from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
@@ -10,7 +19,7 @@ import { GraphPane } from "./graph/GraphPane";
 import { showContextMenu } from "./menu";
 import { SidePanel } from "./sidebar/SidePanel";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
-import type { FileChange, GraphFilter, GraphSummary, TabsView, TabView } from "./types";
+import type { FileChange, GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -88,6 +97,29 @@ export default function App() {
   const current = view.active !== null ? view.tabs[view.active] : undefined;
   const root = current?.repo?.root ?? null;
 
+  // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
+  // side panel. The graph follows the same event itself; other tabs are current on activation.
+  const [sideReload, setSideReload] = useState(0);
+  const active = useRef<{ root: string | null; path: string | null }>({ root: null, path: null });
+  active.current = { root, path: current?.path ?? null };
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let disposed = false;
+    void listen<RepoChangedEvent>("repo-changed", (e) => {
+      const { root, path } = active.current;
+      if (!e.payload.refs || e.payload.root !== root || path === null) return;
+      void run(() => refreshTab(path));
+      setSideReload((n) => n + 1);
+    }).then((un) => {
+      if (disposed) un();
+      else off = un;
+    });
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [run]);
+
   // Selection and pending jumps belong to one repo.
   useEffect(() => {
     setSelectedSha(null);
@@ -121,7 +153,7 @@ export default function App() {
     }
   };
 
-  const sideData = useSidePanelData(root, JSON.stringify(filter), toast);
+  const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;

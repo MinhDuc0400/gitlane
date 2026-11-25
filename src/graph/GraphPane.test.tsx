@@ -15,10 +15,12 @@ vi.mock("../api", () => ({
 }));
 vi.mock("../menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 import * as api from "../api";
 import { showContextMenu } from "../menu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { listen } from "@tauri-apps/api/event";
 import { GraphPane } from "./GraphPane";
 
 const ROOT = "/repo";
@@ -66,7 +68,37 @@ beforeEach(() => {
   vi.mocked(api.reportPerf).mockResolvedValue(undefined);
   vi.mocked(writeText).mockResolvedValue(undefined);
   vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  for (const k of Object.keys(listeners)) delete listeners[k];
+  vi.mocked(listen).mockImplementation(async (name, cb) => {
+    listeners[name] = cb as (e: { payload: unknown }) => void;
+    return () => {
+      delete listeners[name];
+    };
+  });
 });
+
+const listeners: Record<string, (e: { payload: unknown }) => void> = {};
+
+/** Delivers a backend `repo-changed` event once the pane has subscribed. */
+async function repoChanged(payload: { root: string; generation: number; refs: boolean; worktree: boolean }) {
+  await waitFor(() => expect(listeners["repo-changed"]).toBeDefined());
+  await act(async () => listeners["repo-changed"]({ payload }));
+}
+
+/** Generation `generation` after `shift` new commits landed on top: old row i is now row i + shift. */
+function shiftedPage(generation: number, start: number, count: number, len: number, shift: number) {
+  const rows = [];
+  for (let i = start; i < Math.min(start + count, len); i++) {
+    rows.push(i < shift ? fakeRow(90_000 + i, { row: i }) : { ...fakeRow(i - shift), row: i });
+  }
+  return { generation, start, rows };
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
 
 afterEach(() => {
   cleanup();
@@ -85,7 +117,7 @@ type Jump = { sha: string; nonce: number } | null;
 
 /** Holds the selection like App does, so ↑/↓ see the updated `selectedSha`. */
 function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {} }: {
-  onSelect: (sha: string) => void;
+  onSelect: (sha: string | null) => void;
   jumpTo?: Jump;
   onJumpMissing?: (sha: string) => void;
 }) {
@@ -372,4 +404,109 @@ test("a pushed summary replaces the view and reports the new filter", async () =
   // A summary pushed for another repo is ignored.
   view.rerender(<GraphPane root={ROOT} selectedSha={null} onSelect={() => {}} jumpTo={null} onJumpMissing={() => {}} onFilterChange={onFilterChange} pushed={{ root: "/other", summary: summary(9, noFilter, 3) }} />);
   expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: "120px" });
+});
+
+test("repo_changed_keeps_the_scroll_anchor_and_the_selection", async () => {
+  serve(1000);
+  const onSelect = vi.fn();
+  render(<Harness onSelect={onSelect} />);
+  await screen.findByText("commit 3");
+  fireEvent.click(option(3));
+  const el = screen.getByRole("listbox");
+  act(() => {
+    el.scrollTop = 10 * 24 + 5; // top visible row: commit 10, 5 px into it
+  });
+  await screen.findByText("commit 25");
+
+  const x = fakeRow(10).sha;
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(1002, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => shiftedPage(2, start, count, 1002, 2));
+  vi.mocked(api.graphRowOf).mockImplementation(async (_r, sha) => (sha === x ? 12 : sha === fakeRow(3).sha ? 5 : null));
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+
+  await waitFor(() => expect(el.scrollTop).toBe(12 * 24 + 5));
+  expect(api.graphRowOf).toHaveBeenCalledWith(ROOT, x);
+  expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${1002 * 24}px` });
+  // Rows come from the new generation, and the selection follows its commit to row 5.
+  await waitFor(() => expect(option(3)).toHaveAttribute("aria-selected", "true"));
+  expect(option(3)).toHaveStyle({ top: `${5 * 24}px` });
+  expect(screen.getByText("commit 10").closest("[role=option]")).toHaveStyle({ top: `${12 * 24}px` });
+  expect(onSelect).toHaveBeenLastCalledWith(fakeRow(3).sha);
+  expect(onSelect).not.toHaveBeenCalledWith(null);
+});
+
+test("repo_changed_without_the_anchor_commit_keeps_scroll_top_clamped", async () => {
+  serve(1000);
+  render(<Harness onSelect={() => {}} />);
+  await screen.findByText("commit 0");
+  const el = screen.getByRole("listbox");
+  act(() => {
+    el.scrollTop = 900 * 24;
+  });
+  await screen.findByText("commit 910");
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(100, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => fakePage(2, start, count, 100));
+  vi.mocked(api.graphRowOf).mockResolvedValue(null);
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+  await waitFor(() => expect(el.scrollTop).toBe(100 * 24 - VIEWPORT));
+});
+
+test("repo_changed_for_another_repo_or_for_the_worktree_only_is_ignored", async () => {
+  serve(100);
+  render(<Harness onSelect={() => {}} />);
+  await screen.findByText("commit 0");
+  await repoChanged({ root: "/other", generation: 5, refs: true, worktree: false });
+  await repoChanged({ root: ROOT, generation: 1, refs: false, worktree: true });
+  await act(async () => new Promise((r) => setTimeout(r, 10)));
+  expect(api.graphOpen).toHaveBeenCalledTimes(1);
+});
+
+test("selection_is_cleared_when_its_commit_is_gone", async () => {
+  serve(1000);
+  const onSelect = vi.fn();
+  render(<Harness onSelect={onSelect} />);
+  await screen.findByText("commit 3");
+  fireEvent.click(option(3));
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(999, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => fakePage(2, start, count, 999));
+  vi.mocked(api.graphRowOf).mockResolvedValue(null);
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+  await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(null));
+  await screen.findByText("commit 3");
+  expect(screen.queryAllByRole("option", { selected: true })).toHaveLength(0);
+});
+
+test("a_late_selection_remap_does_not_override_a_newer_selection", async () => {
+  serve(1000);
+  const onSelect = vi.fn();
+  render(<Harness onSelect={onSelect} />);
+  await screen.findByText("commit 3");
+  fireEvent.click(option(3));
+  const remap = deferred<number | null>();
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(1002, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => shiftedPage(2, start, count, 1002, 2));
+  vi.mocked(api.graphRowOf).mockImplementation((_r, sha) =>
+    sha === fakeRow(3).sha ? remap.promise : Promise.resolve(sha === fakeRow(0).sha ? 2 : null),
+  );
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+  await waitFor(() => expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${1002 * 24}px` }));
+  await screen.findByText("commit 5"); // row 7 in the new generation
+  fireEvent.click(option(5));
+  await act(async () => remap.resolve(5));
+  expect(option(5)).toHaveAttribute("aria-selected", "true");
+  expect(option(3)).toHaveAttribute("aria-selected", "false");
+  expect(onSelect).toHaveBeenLastCalledWith(fakeRow(5).sha);
+});
+
+test("an_older_summary_never_replaces_a_newer_one", async () => {
+  const late = deferred<GraphSummary>();
+  vi.mocked(api.graphOpen).mockReturnValue(late.promise);
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => fakePage(3, start, count, 5));
+  const props = { root: ROOT, selectedSha: null, onSelect: () => {}, jumpTo: null, onJumpMissing: () => {} };
+  const view = render(<GraphPane {...props} />);
+  view.rerender(<GraphPane {...props} pushed={{ root: ROOT, summary: summary(5, noFilter, 3) }} />);
+  expect(await screen.findByText("commit 4")).toBeInTheDocument();
+  await act(async () => late.resolve(summary(1000, noFilter, 1)));
+  expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${5 * 24}px` });
+  expect(screen.getByText("commit 4")).toBeInTheDocument();
 });

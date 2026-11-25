@@ -1,11 +1,15 @@
-//! One in-memory session per open repo: the commit index plus the filtered graph view.
+//! One in-memory session per open repo: the commit index plus the filtered graph view, kept
+//! current by a file watcher.
 
 use gitlane_core::index::{CommitIndex, Oid};
+use gitlane_core::runner::{Access, GitRunner};
 use gitlane_core::view::{GraphFilter, GraphView};
+use gitlane_core::watch::{watch_repo, Changes, RepoWatcher};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 pub struct GraphState {
     pub index: Arc<CommitIndex>,
@@ -43,20 +47,120 @@ fn decode_oid(hex: &str) -> Option<Oid> {
 }
 
 pub struct RepoSession {
-    #[allow(dead_code)]
     pub root: PathBuf,
     pub graph: RwLock<Arc<GraphState>>,
     /// Serialises set_filter / rebuild so generations never skip or repeat.
     update: Mutex<()>,
+    /// Set by `Sessions::close`; a closed session emits nothing more.
+    closed: AtomicBool,
+    refresh: Mutex<Refresh>,
+    /// Stops (and joins its thread) when taken by `close` or dropped with the session.
+    watcher: Mutex<Option<RepoWatcher>>,
 }
 
-/// Payload of the `repo-changed` event (emitted from Task 10 on).
+impl RepoSession {
+    /// Reloads the index from disk, keeps the filter, generation + 1.
+    pub fn rebuild(&self) -> Result<Arc<GraphState>, String> {
+        let _u = self.update.lock().unwrap();
+        let cur = self.graph.read().unwrap().clone();
+        let index = Arc::new(CommitIndex::load(&self.root).map_err(|e| e.to_string())?);
+        let view = GraphView::build(&index, &cur.filter);
+        let next = Arc::new(GraphState {
+            index,
+            view,
+            filter: cur.filter.clone(),
+            generation: cur.generation + 1,
+        });
+        *self.graph.write().unwrap() = next.clone();
+        Ok(next)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let watcher = self.watcher.lock().unwrap().take();
+        drop(watcher);
+    }
+}
+
+type EventFn = Arc<dyn Fn(RepoChangedEvent) + Send + Sync>;
+
+/// Payload of the `repo-changed` event.
 #[derive(Serialize, Clone, Debug)]
 pub struct RepoChangedEvent {
     pub root: PathBuf,
     pub generation: u64,
     pub refs: bool,
     pub worktree: bool,
+}
+
+/// One refresh at a time per session; changes that arrive meanwhile queue exactly one more.
+#[derive(Default)]
+struct Refresh {
+    running: bool,
+    pending: Changes,
+}
+
+impl Refresh {
+    /// Queues `c`; true when the caller must start the refresh loop (none is running).
+    fn request(&mut self, c: Changes) -> bool {
+        self.pending = self.pending.merge(c);
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    /// The queued changes to refresh for next; `None` (and idle again) when nothing is queued.
+    fn next(&mut self) -> Option<Changes> {
+        let c = std::mem::take(&mut self.pending);
+        if c.is_empty() {
+            self.running = false;
+            None
+        } else {
+            Some(c)
+        }
+    }
+}
+
+/// Watcher callback (on the watcher's thread). Holds only a `Weak`, so a late event never keeps
+/// a closed session alive or brings it back.
+fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, c: Changes) {
+    let Some(session) = weak.upgrade() else { return };
+    if session.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    if c.refs {
+        if session.refresh.lock().unwrap().request(c) {
+            let (s, on_event) = (session.clone(), on_event.clone());
+            let spawned = std::thread::Builder::new()
+                .name("gitlane-refresh".into())
+                .spawn(move || refresh(s, on_event));
+            if let Err(e) = spawned {
+                log::warn!("could not refresh {}: {e}", session.root.display());
+                *session.refresh.lock().unwrap() = Refresh::default();
+            }
+        }
+    } else if c.worktree {
+        let generation = session.graph.read().unwrap().generation;
+        on_event(RepoChangedEvent { root: session.root.clone(), generation, refs: false, worktree: true });
+    }
+}
+
+/// Rebuilds until no more changes are queued. A failed rebuild (e.g. the repo was deleted)
+/// keeps the old state and emits nothing.
+fn refresh(session: Arc<RepoSession>, on_event: EventFn) {
+    while let Some(c) = session.refresh.lock().unwrap().next() {
+        if session.closed.load(Ordering::SeqCst) {
+            continue;
+        }
+        match session.rebuild() {
+            Ok(g) if !session.closed.load(Ordering::SeqCst) => on_event(RepoChangedEvent {
+                root: session.root.clone(),
+                generation: g.generation,
+                refs: true,
+                worktree: c.worktree,
+            }),
+            Ok(_) => {}
+            Err(e) => log::warn!("could not refresh {}: {e}", session.root.display()),
+        }
+    }
 }
 
 type Slot = Mutex<Option<Arc<RepoSession>>>;
@@ -66,8 +170,9 @@ pub struct Sessions {
     filters_file: PathBuf,
     /// Serialises read-modify-write of the filters file.
     filters_lock: Mutex<()>,
-    #[allow(dead_code)] // first caller arrives with the file watcher
-    on_event: Arc<dyn Fn(RepoChangedEvent) + Send + Sync>,
+    on_event: EventFn,
+    /// Set by `watching`: the runner for the watcher's git calls, once git has been found.
+    runner: Option<fn() -> Option<&'static GitRunner>>,
     #[cfg(test)]
     pub builds: std::sync::atomic::AtomicUsize,
 }
@@ -104,9 +209,34 @@ impl Sessions {
             filters_file,
             filters_lock: Mutex::new(()),
             on_event,
+            runner: None,
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Watch every repo opened from now on for outside changes (git run through `runner`).
+    pub fn watching(mut self, runner: fn() -> Option<&'static GitRunner>) -> Sessions {
+        self.runner = Some(runner);
+        self
+    }
+
+    /// Starts the session's watcher. `git_dir` and `common_dir` come from the same rev-parse
+    /// `open_repo` uses for the tab's `RepoInfo.git_dir`.
+    fn watch(&self, runner: &GitRunner, session: &Arc<RepoSession>) -> Result<RepoWatcher, String> {
+        let root = &session.root;
+        let out = runner
+            .run(root, &["rev-parse", "--absolute-git-dir", "--git-common-dir"], Access::Read)
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let (Some(git_dir), Some(common_dir)) = (lines.next(), lines.next()) else {
+            return Err(format!("unexpected rev-parse output: {text}"));
+        };
+        // The common dir may be printed relative to the working directory (the root).
+        let (git_dir, common_dir) = (PathBuf::from(git_dir), root.join(common_dir));
+        let (weak, on_event) = (Arc::downgrade(session), self.on_event.clone());
+        watch_repo(runner, root, &git_dir, &common_dir, Box::new(move |c| on_change(&weak, &on_event, c)))
     }
 
     /// Builds the session once per root, even under concurrent calls. The global map lock is
@@ -135,13 +265,28 @@ impl Sessions {
             root: root.to_path_buf(),
             graph: RwLock::new(Arc::new(GraphState { index, view, filter, generation: 0 })),
             update: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            refresh: Mutex::new(Refresh::default()),
+            watcher: Mutex::new(None),
         });
+        if let Some(runner) = self.runner.and_then(|f| f()) {
+            match self.watch(runner, &session) {
+                Ok(w) => *session.watcher.lock().unwrap() = Some(w),
+                Err(e) => log::warn!("not watching {} for changes: {e}", root.display()),
+            }
+        }
         *guard = Some(session.clone());
         Ok(session)
     }
 
+    /// Forgets the session and stops its watcher. Waits for a build in progress, so that build
+    /// cannot complete into a slot nobody will close.
     pub fn close(&self, root: &Path) {
-        self.slots.lock().unwrap().remove(root);
+        let slot = self.slots.lock().unwrap().remove(root);
+        let session = slot.and_then(|slot| slot.lock().unwrap().clone());
+        if let Some(session) = session {
+            session.close();
+        }
     }
 
     /// Rebuilds the view for `filter` (generation + 1) and persists it.
@@ -158,24 +303,6 @@ impl Sessions {
         });
         *session.graph.write().unwrap() = next.clone();
         self.persist_filter(root, filter);
-        Ok(next)
-    }
-
-    #[allow(dead_code)] // first caller arrives with the file watcher
-    /// Reloads the index from disk, keeps the filter, generation + 1.
-    pub fn rebuild(&self, root: &Path) -> Result<Arc<GraphState>, String> {
-        let session = self.get_or_open(root)?;
-        let _u = session.update.lock().unwrap();
-        let cur = session.graph.read().unwrap().clone();
-        let index = Arc::new(CommitIndex::load(root).map_err(|e| e.to_string())?);
-        let view = GraphView::build(&index, &cur.filter);
-        let next = Arc::new(GraphState {
-            index,
-            view,
-            filter: cur.filter.clone(),
-            generation: cur.generation + 1,
-        });
-        *session.graph.write().unwrap() = next.clone();
         Ok(next)
     }
 
@@ -225,13 +352,11 @@ pub struct FindResult {
     pub rows: Vec<u32>,
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gitlane_core::testutil::TestRepo;
-    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     fn sessions(file: &Path) -> Sessions {
         Sessions::new(file.to_path_buf(), Arc::new(|_| {}))
@@ -316,10 +441,119 @@ mod tests {
         let sess = s.get_or_open(repo.path()).unwrap();
         let g0 = sess.graph.read().unwrap().clone();
         let sha = repo.commit("two", &[("a", "2")]);
-        let g1 = s.rebuild(repo.path()).unwrap();
+        let g1 = sess.rebuild().unwrap();
         assert_eq!(g1.generation, g0.generation + 1);
         let rows = g1.view.rows(&g1.index, 0, 1);
         assert_eq!(rows[0].sha, sha);
+    }
+
+    fn test_runner() -> Option<&'static GitRunner> {
+        static RUNNER: std::sync::LazyLock<GitRunner> = std::sync::LazyLock::new(|| {
+            let env: gitlane_core::env::Env = std::env::vars().collect();
+            GitRunner::new(gitlane_core::git_bin::find_git(&env).expect("git"), env)
+        });
+        Some(&RUNNER)
+    }
+
+    /// Sessions that watch their repos and send every event to the returned channel.
+    fn watched(file: &Path) -> (Sessions, std::sync::mpsc::Receiver<RepoChangedEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let s = Sessions::new(file.to_path_buf(), Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        }))
+        .watching(test_runner);
+        (s, rx)
+    }
+
+    /// FSEvents needs a moment before it delivers; drop anything seen while warming up.
+    fn warm_up(rx: &std::sync::mpsc::Receiver<RepoChangedEvent>) {
+        std::thread::sleep(Duration::from_millis(500));
+        while rx.try_recv().is_ok() {}
+    }
+
+    fn next_event(
+        rx: &std::sync::mpsc::Receiver<RepoChangedEvent>,
+        timeout: Duration,
+        pred: impl Fn(&RepoChangedEvent) -> bool,
+    ) -> Option<RepoChangedEvent> {
+        let end = Instant::now() + timeout;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(e) if pred(&e) => return Some(e),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn refs_change_triggers_rebuild() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let sess = s.get_or_open(&root).unwrap();
+        warm_up(&rx);
+        let sha = repo.commit("two", &[("a", "2")]);
+        let ev = next_event(&rx, Duration::from_secs(3), |e| e.refs).expect("no refs event");
+        assert_eq!(ev.root, root);
+        let g = sess.graph.read().unwrap().clone();
+        assert!(g.generation > 0);
+        assert_eq!(ev.generation, g.generation);
+        assert_eq!(g.view.rows(&g.index, 0, 1)[0].sha, sha);
+        assert_eq!(s.builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worktree_change_emits_without_rebuild() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let sess = s.get_or_open(&root).unwrap();
+        warm_up(&rx);
+        std::fs::write(root.join("a"), "edited").unwrap();
+        let ev = next_event(&rx, Duration::from_secs(3), |_| true).expect("no event");
+        assert!(!ev.refs && ev.worktree, "{ev:?}");
+        assert_eq!(ev.generation, 0);
+        assert_eq!(sess.graph.read().unwrap().generation, 0);
+    }
+
+    #[test]
+    fn closed_session_is_not_resurrected_by_the_watcher() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let weak = Arc::downgrade(&s.get_or_open(&root).unwrap());
+        warm_up(&rx);
+        s.close(&root);
+        // Closing frees the session (and with it the watcher).
+        assert!(weak.upgrade().is_none());
+        repo.commit("two", &[("a", "2")]);
+        repo.branch("later");
+        assert!(next_event(&rx, Duration::from_millis(1500), |_| true).is_none());
+        assert_eq!(s.builds.load(Ordering::SeqCst), 1);
+        assert!(s.slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn changes_during_a_refresh_cause_exactly_one_more() {
+        let refs = Changes { refs: true, worktree: false };
+        let wt = Changes { refs: true, worktree: true };
+        let mut r = Refresh::default();
+        assert!(r.request(refs), "idle: start a refresh");
+        assert_eq!(r.next(), Some(refs));
+        assert!(!r.request(refs), "running: only mark dirty");
+        assert!(!r.request(wt));
+        assert_eq!(r.next(), Some(wt), "the queued changes, merged");
+        assert_eq!(r.next(), None, "nothing left: stop");
+        assert!(r.request(refs), "idle again");
     }
 
     #[test]

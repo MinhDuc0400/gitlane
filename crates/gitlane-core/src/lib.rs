@@ -12,5 +12,6 @@ pub mod repo;
 pub mod runner;
 pub mod tabs;
 pub mod view;
+pub mod watch;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

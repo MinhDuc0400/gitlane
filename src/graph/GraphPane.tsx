@@ -9,13 +9,15 @@ import { FindBar, isMatch } from "./FindBar";
 import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
 import { RefPills } from "./RefPill";
 import { RowCache } from "./rowCache";
+import { useLiveRefresh } from "./useLiveRefresh";
 
 const OVERSCAN = 10;
 
 interface Props {
   root: string;
   selectedSha: string | null;
-  onSelect: (sha: string) => void;
+  /** `null`: the commit the graph had selected is gone (after a refresh or a filter change). */
+  onSelect: (sha: string | null) => void;
   /** Scroll to and select this commit whenever `nonce` changes. */
   jumpTo: { sha: string; nonce: number } | null;
   /** The jump target is not in the current view (e.g. hidden by the filter). */
@@ -61,6 +63,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
   const findSeq = useRef(0);
   /** The scroll request already applied; a request is applied exactly once. */
   const scrolled = useRef<object | null>(null);
+  /** The sha the graph itself last selected (as opposed to a selection made outside it). */
+  const ownSha = useRef<string | null>(null);
   const perf = useRef({ t0: 0, done: true });
   const frame = useRef(0);
   const perfFrame = useRef(0);
@@ -74,18 +78,32 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     scrollRef,
   });
 
+  const emitSelect = useCallback((sha: string) => {
+    ownSha.current = sha;
+    latest.current.onSelect(sha);
+  }, []);
+
+  // A summary older than the current one (a late reply) is ignored; returns whether it applied.
   const apply = useCallback(
     (s: GraphSummary) => {
       const prev = summaryRef.current;
+      if (prev && s.generation < prev.generation) return false;
       summaryRef.current = s;
       if (prev?.generation !== s.generation) {
         cache.reset(s.generation);
+        setPendingRow(null); // its row number belongs to the old generation
         // Row numbers change with the generation: find the selected commit again.
         const sha = latest.current.selectedSha;
         if (prev && sha) {
           const id = session.current;
           graphRowOf(root, sha).then(
-            (r) => id === session.current && setSelRow(r),
+            (r) => {
+              // Dropped if the user selected something else, or a newer summary arrived.
+              if (id !== session.current || latest.current.selectedSha !== sha) return;
+              if (summaryRef.current?.generation !== s.generation) return;
+              setSelRow(r);
+              if (r === null && ownSha.current === sha) latest.current.onSelect(null);
+            },
             () => {},
           );
         }
@@ -93,6 +111,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
       }
       latest.current.onFilterChange?.(s.filter);
       setSummary(s);
+      return true;
     },
     [cache, root],
   );
@@ -137,6 +156,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
       .finally(() => (resyncing.current = false));
   }, [root, apply]);
 
+  useLiveRefresh({ root, scrollRef, cache, session, apply, onError: (e) => setError(message(e)) });
+
   // Request the pages of the visible window (and of a pending selection), one request per page.
   useEffect(() => {
     if (!summary || summary.len === 0) return;
@@ -170,7 +191,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     const row = cache.get(pendingRow);
     if (row) {
       setPendingRow(null);
-      latest.current.onSelect(row.sha);
+      emitSelect(row.sha);
     }
   });
 
@@ -187,12 +208,12 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
       const sha = knownSha ?? cache.get(r)?.sha;
       if (sha) {
         setPendingRow(null);
-        latest.current.onSelect(sha);
+        emitSelect(sha);
       } else {
         setPendingRow(r);
       }
     },
-    [cache],
+    [cache, emitSelect],
   );
 
   // Jump: select the commit if the view shows it, otherwise tell the parent. Keyed on the

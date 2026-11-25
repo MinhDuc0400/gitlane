@@ -69,6 +69,14 @@ export interface RowsPage {
   rows: GraphRow[];
 }
 
+/** Backend event `repo-changed`: refs (the graph was rebuilt) or the working copy changed. */
+export interface RepoChangedEvent {
+  root: string;
+  generation: number;
+  refs: boolean;
+  worktree: boolean;
+}
+
 export interface FindResult {
   generation: number;
   rows: number[];
