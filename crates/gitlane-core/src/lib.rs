@@ -12,6 +12,7 @@ pub mod index;
 pub mod layout;
 pub mod ops;
 pub mod patch;
+pub mod rebase;
 pub mod refs;
 pub mod remote;
 pub mod repo;
