@@ -4,6 +4,7 @@ use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff}
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
+use gitlane_core::refs::{self, SidePanelData};
 use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::{save_tabs, SavedTabs};
 use gitlane_core::view::GraphFilter;
@@ -229,6 +230,11 @@ pub async fn graph_row_of(
 
 fn runner() -> Result<&'static GitRunner, String> {
     RUNNER.as_ref().map_err(|e| e.clone())
+}
+
+#[tauri::command]
+pub async fn side_panel(root: String) -> Result<SidePanelData, String> {
+    blocking(move || refs::side_panel(runner()?, Path::new(&root)).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]

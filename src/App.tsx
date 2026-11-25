@@ -1,17 +1,21 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { closeTab, getTabs, openInEditor, openRepoTab, revealInFinder, setActiveTab } from "./api";
+import { closeTab, getTabs, graphSetFilter, openInEditor, openRepoTab, revealInFinder, setActiveTab } from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
 import { DiffView } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
 import { showContextMenu } from "./menu";
-import type { FileChange, TabsView, TabView } from "./types";
+import { SidePanel } from "./sidebar/SidePanel";
+import { useSidePanelData } from "./sidebar/useSidePanelData";
+import type { FileChange, GraphFilter, GraphSummary, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
+
+const NO_FILTER: GraphFilter = { solo: [], hidden: [] };
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
@@ -25,6 +29,10 @@ export default function App() {
 
   // The file whose diff replaces the graph in the centre area.
   const [diff, setDiff] = useState<{ sha: string; parent: number | null; file: FileChange } | null>(null);
+
+  // The graph's filter, mirrored here for the side panel; `pushed` hands a new summary back to the graph.
+  const [filter, setFilter] = useState<GraphFilter>(NO_FILTER);
+  const [pushed, setPushed] = useState<{ root: string; summary: GraphSummary } | null>(null);
 
   const latest = useRef(0);
 
@@ -84,6 +92,8 @@ export default function App() {
   useEffect(() => {
     setSelectedSha(null);
     setJumpTo(null);
+    setFilter(NO_FILTER);
+    setPushed(null);
   }, [root]);
 
   // A diff belongs to the selected commit.
@@ -94,6 +104,24 @@ export default function App() {
     (sha: string) => setJumpTo((j) => ({ sha, nonce: (j?.nonce ?? 0) + 1 })),
     [],
   );
+
+  const onGraphFilter = useCallback(
+    (next: GraphFilter) => setFilter((f) => (JSON.stringify(f) === JSON.stringify(next) ? f : next)),
+    [],
+  );
+
+  const setGraphFilter = async (next: GraphFilter) => {
+    if (!root) return;
+    try {
+      const summary = await graphSetFilter(root, next);
+      setPushed({ root, summary });
+      onGraphFilter(summary.filter);
+    } catch (e) {
+      toast(message(e));
+    }
+  };
+
+  const sideData = useSidePanelData(root, JSON.stringify(filter), toast);
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
@@ -126,7 +154,17 @@ export default function App() {
       <main>
         {root ? (
           <div className="repo-layout">
-            <aside className="side-panel" aria-label="Side panel" />
+            <aside className="side-panel" aria-label="Side panel">
+              <SidePanel
+                root={root}
+                data={sideData}
+                filter={filter}
+                onJump={jump}
+                onShowCommit={setSelectedSha}
+                onSetFilter={(f) => void setGraphFilter(f)}
+                onOpenRepo={(p) => void run(() => openRepoTab(p))}
+              />
+            </aside>
             <div className="centre">
               {/* Stays mounted (just hidden) while a diff is open, so its scroll position survives. */}
               <div className={`centre-graph${diff ? " hidden" : ""}`}>
@@ -136,6 +174,8 @@ export default function App() {
                   onSelect={setSelectedSha}
                   jumpTo={jumpTo}
                   onJumpMissing={() => toast("Commit is hidden by the current filter")}
+                  pushed={pushed}
+                  onFilterChange={onGraphFilter}
                 />
               </div>
               {diff && (

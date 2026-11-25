@@ -21,7 +21,7 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px; background: #2d313b; color: #d7dae0; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); }
 
 /* Repo layout: side | graph | details */
-.repo-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr) 320px; height: 100%; }
+.repo-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr) 320px; height: 100%; }
 .side-panel, .details-panel { background: #181a1f; border-right: 1px solid #2a2d35; }
 .details-panel { border-right: 0; border-left: 1px solid #2a2d35; }
 
@@ -124,3 +124,24 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .diff-row.add .diff-sign, .diff-cell.add .diff-sign { color: #7fd4a0; }
 .diff-row.del, .diff-cell.del { background: #4a2226; }
 .diff-row.del .diff-sign, .diff-cell.del .diff-sign { color: #ff8b94; }
+
+.side-panel { overflow: hidden; }
+.sp { display: flex; flex-direction: column; height: 100%; font-size: 12px; }
+.sp-empty { padding: 12px; color: #8b909a; }
+.sp-filter { margin: 8px; padding: 4px 8px; background: #1f2229; border: 1px solid #2a2d35; border-radius: 4px; color: inherit; font: inherit; }
+.sp-scroll { flex: 1; overflow-y: auto; }
+.sp-title { display: block; width: 100%; text-align: left; padding: 4px 8px; background: none; border: 0; color: #8b909a; font: inherit; font-weight: 600; text-transform: uppercase; font-size: 11px; cursor: pointer; }
+.sp-row { display: flex; align-items: center; gap: 6px; padding: 2px 8px 2px 18px; height: 22px; white-space: nowrap; cursor: default; }
+.sp-row:hover, .sp-row:focus { background: #23262e; outline: none; }
+.sp-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sp-name.head { font-weight: 700; }
+.sp-check { margin-left: -12px; color: #6cc070; }
+.sp-sub { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #8b909a; }
+.sp-track { color: #8b909a; font-variant-numeric: tabular-nums; }
+.sp-gone { color: #d19a66; font-style: italic; }
+.sp-solo { color: #e5c07b; }
+.sp-row.hidden-ref .sp-name { opacity: 0.4; text-decoration: line-through; }
+.sp-actions { margin-left: auto; display: none; gap: 2px; }
+.sp-row:hover .sp-actions, .sp-row:focus-within .sp-actions { display: inline-flex; }
+.sp-actions button { font: inherit; font-size: 10px; padding: 0 5px; background: #2a2d35; color: inherit; border: 1px solid #3a3e48; border-radius: 3px; cursor: pointer; }
+.sp-actions button[aria-pressed="true"] { background: #3d5a80; }

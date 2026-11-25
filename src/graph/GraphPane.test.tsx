@@ -353,3 +353,23 @@ test("graph_open_error_is_shown_verbatim", async () => {
   render(<Harness onSelect={() => {}} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("fatal: bad object HEAD");
 });
+
+test("a pushed summary replaces the view and reports the new filter", async () => {
+  serve(1000);
+  const onFilterChange = vi.fn();
+  const view = render(<GraphPane root={ROOT} selectedSha={null} onSelect={() => {}} jumpTo={null} onJumpMissing={() => {}} onFilterChange={onFilterChange} />);
+  await screen.findByText("commit 0");
+  expect(onFilterChange).toHaveBeenLastCalledWith(noFilter);
+
+  const filter = { solo: ["refs/heads/main"], hidden: [] };
+  vi.mocked(api.graphRows).mockImplementation(async (_root, start, count) => fakePage(2, start, count, 5));
+  const pushed = { root: ROOT, summary: summary(5, filter, 2) };
+  view.rerender(<GraphPane root={ROOT} selectedSha={null} onSelect={() => {}} jumpTo={null} onJumpMissing={() => {}} onFilterChange={onFilterChange} pushed={pushed} />);
+  expect(await screen.findByLabelText("Graph filter")).toHaveTextContent("Solo: main");
+  expect(onFilterChange).toHaveBeenLastCalledWith(filter);
+  await waitFor(() => expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: "120px" }));
+
+  // A summary pushed for another repo is ignored.
+  view.rerender(<GraphPane root={ROOT} selectedSha={null} onSelect={() => {}} jumpTo={null} onJumpMissing={() => {}} onFilterChange={onFilterChange} pushed={{ root: "/other", summary: summary(9, noFilter, 3) }} />);
+  expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: "120px" });
+});

@@ -1,0 +1,381 @@
+//! Side-panel data: branches with ahead/behind, remote branches, tags, stashes, worktrees.
+//!
+//! All from the `git` CLI (read-only), so upstream tracking and worktree state match
+//! what terminal `git` reports.
+
+use crate::runner::{Access, GitError, GitRunner};
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalBranch {
+    pub name: String,
+    pub full: String,
+    pub sha: String,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub gone: bool,
+    pub is_head: bool,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBranch {
+    pub name: String,
+    pub full: String,
+    pub remote: String,
+    pub sha: String,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct TagRef {
+    pub name: String,
+    pub full: String,
+    /// The tagged commit (annotated tags are peeled).
+    pub sha: String,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    pub index: u32,
+    pub name: String,
+    pub sha: String,
+    pub message: String,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub sha: Option<String>,
+    pub is_current: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidePanelData {
+    pub local: Vec<LocalBranch>,
+    pub remote: Vec<RemoteBranch>,
+    pub tags: Vec<TagRef>,
+    pub stashes: Vec<StashEntry>,
+    pub worktrees: Vec<Worktree>,
+}
+
+/// `%(upstream:track,nobracket)`: `"ahead 3, behind 2"` → (3, 2, false); `"gone"` → (0, 0, true).
+pub fn parse_track(s: &str) -> (u32, u32, bool) {
+    if s.trim() == "gone" {
+        return (0, 0, true);
+    }
+    let (mut ahead, mut behind) = (0, 0);
+    for part in s.split(',') {
+        let mut words = part.split_whitespace();
+        match (words.next(), words.next().and_then(|n| n.parse().ok())) {
+            (Some("ahead"), Some(n)) => ahead = n,
+            (Some("behind"), Some(n)) => behind = n,
+            _ => {}
+        }
+    }
+    (ahead, behind, false)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn opt(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+const REF_FORMAT: &str = "%(refname)%00%(objectname)%00%(*objectname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%1e";
+
+/// Records of `for-each-ref` with [`REF_FORMAT`]: (full, sha, peeled, upstream, track, head).
+fn for_each_ref(
+    runner: &GitRunner,
+    root: &Path,
+    sort: &str,
+    patterns: &[&str],
+) -> Result<Vec<[String; 6]>, GitError> {
+    let format = format!("--format={REF_FORMAT}");
+    let sort = format!("--sort={sort}");
+    let mut args = vec!["for-each-ref", format.as_str(), sort.as_str()];
+    args.extend_from_slice(patterns);
+    let out = runner.run(root, &args, Access::Read)?;
+    let mut records = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0x1e) {
+        let rec = text(rec);
+        let f: Vec<&str> = rec.trim_start_matches('\n').split('\0').collect();
+        if f.len() == 6 {
+            records.push(std::array::from_fn(|i| f[i].to_string()));
+        }
+    }
+    Ok(records)
+}
+
+fn stashes(runner: &GitRunner, root: &Path) -> Result<Vec<StashEntry>, GitError> {
+    let out = runner.run(
+        root,
+        &["stash", "list", "--format=%gd%x00%H%x00%gs%x1e"],
+        Access::Read,
+    )?;
+    let mut list = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0x1e) {
+        let rec = text(rec);
+        let f: Vec<&str> = rec.trim_start_matches('\n').splitn(3, '\0').collect();
+        if f.len() != 3 {
+            continue;
+        }
+        let Some(index) = f[0]
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.parse().ok())
+        else {
+            continue;
+        };
+        list.push(StashEntry { index, name: f[0].to_string(), sha: f[1].to_string(), message: f[2].to_string() });
+    }
+    Ok(list)
+}
+
+fn worktrees(runner: &GitRunner, root: &Path) -> Result<Vec<Worktree>, GitError> {
+    let out = runner.run(root, &["worktree", "list", "--porcelain", "-z"], Access::Read)?;
+    let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut list = Vec::new();
+    let mut cur: Option<Worktree> = None;
+    // Fields end with NUL; an empty field ends the record.
+    for field in out.stdout.split(|&b| b == 0) {
+        let field = text(field);
+        if field.is_empty() {
+            list.extend(cur.take());
+            continue;
+        }
+        let (key, value) = field.split_once(' ').unwrap_or((field.as_str(), ""));
+        if key == "worktree" {
+            list.extend(cur.take());
+            let is_current = std::fs::canonicalize(value).is_ok_and(|p| p == here);
+            cur = Some(Worktree {
+                path: value.to_string(),
+                branch: None,
+                sha: None,
+                is_current,
+                locked: false,
+                prunable: false,
+            });
+        } else if let Some(w) = cur.as_mut() {
+            match key {
+                "HEAD" => w.sha = opt(value),
+                "branch" => w.branch = opt(value.strip_prefix("refs/heads/").unwrap_or(value)),
+                "locked" => w.locked = true,
+                "prunable" => w.prunable = true,
+                _ => {}
+            }
+        }
+    }
+    list.extend(cur);
+    Ok(list)
+}
+
+pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitError> {
+    let mut data = SidePanelData::default();
+    for [full, sha, _, upstream, track, head] in
+        for_each_ref(runner, root, "refname", &["refs/heads", "refs/remotes"])?
+    {
+        if let Some(name) = full.strip_prefix("refs/heads/") {
+            let (ahead, behind, gone) = parse_track(&track);
+            data.local.push(LocalBranch {
+                name: name.to_string(),
+                sha,
+                upstream: opt(&upstream),
+                ahead,
+                behind,
+                gone,
+                is_head: head == "*",
+                full,
+            });
+        } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+            // `refs/remotes/<remote>/HEAD` is a pointer, not a branch.
+            if name.ends_with("/HEAD") {
+                continue;
+            }
+            let remote = name.split('/').next().unwrap_or(name).to_string();
+            data.remote.push(RemoteBranch { name: name.to_string(), remote, sha, full });
+        }
+    }
+    for [full, sha, peeled, ..] in for_each_ref(runner, root, "-creatordate", &["refs/tags"])? {
+        let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
+        data.tags.push(TagRef { name, sha: if peeled.is_empty() { sha } else { peeled }, full });
+    }
+    data.stashes = stashes(runner, root)?;
+    data.worktrees = worktrees(runner, root)?;
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Env;
+    use crate::git_bin::find_git;
+    use crate::runner::GitRunner;
+    use crate::testutil::TestRepo;
+
+    fn runner() -> GitRunner {
+        let env: Env = std::env::vars().collect();
+        GitRunner::new(find_git(&env).expect("git"), env)
+    }
+
+    fn panel(r: &TestRepo) -> SidePanelData {
+        side_panel(&runner(), r.path()).unwrap()
+    }
+
+    #[test]
+    fn parse_track_cases() {
+        assert_eq!(parse_track("ahead 3, behind 2"), (3, 2, false));
+        assert_eq!(parse_track("ahead 1"), (1, 0, false));
+        assert_eq!(parse_track("behind 4"), (0, 4, false));
+        assert_eq!(parse_track("gone"), (0, 0, true));
+        assert_eq!(parse_track(""), (0, 0, false));
+    }
+
+    #[test]
+    fn local_branches_with_ahead_behind() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1")]);
+        r.branch("feature");
+        r.checkout("feature");
+        r.commit("f1", &[("f", "1")]);
+        r.commit("f2", &[("f", "2")]);
+        r.checkout("main");
+        let main_sha = r.commit("m1", &[("m", "1")]);
+        r.git(&["branch", "-u", "main", "feature"]);
+
+        let p = panel(&r);
+        assert_eq!(p.local.len(), 2);
+        let feature = p.local.iter().find(|b| b.name == "feature").unwrap();
+        assert_eq!(feature.full, "refs/heads/feature");
+        assert_eq!(feature.upstream.as_deref(), Some("main"));
+        assert_eq!((feature.ahead, feature.behind), (2, 1));
+        assert!(!feature.gone && !feature.is_head);
+        let main = p.local.iter().find(|b| b.name == "main").unwrap();
+        assert!(main.is_head);
+        assert_eq!(main.sha, main_sha);
+        assert_eq!(main.upstream, None);
+        assert_eq!((main.ahead, main.behind, main.gone), (0, 0, false));
+    }
+
+    #[test]
+    fn gone_upstream() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1")]);
+        r.branch("topic");
+        r.git(&["remote", "add", "origin", "/nonexistent/remote"]);
+        r.git(&["config", "branch.topic.remote", "origin"]);
+        r.git(&["config", "branch.topic.merge", "refs/heads/missing"]);
+
+        let p = panel(&r);
+        let topic = p.local.iter().find(|b| b.name == "topic").unwrap();
+        assert!(topic.gone);
+        assert_eq!((topic.ahead, topic.behind), (0, 0));
+    }
+
+    #[test]
+    fn remote_branches_skip_head() {
+        let r = TestRepo::new();
+        let sha = r.commit("base", &[("a", "1")]);
+        r.git(&["update-ref", "refs/remotes/origin/main", &sha]);
+        r.git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
+        let p = panel(&r);
+        assert_eq!(p.remote.len(), 1);
+        let b = &p.remote[0];
+        assert_eq!(b.name, "origin/main");
+        assert_eq!(b.full, "refs/remotes/origin/main");
+        assert_eq!(b.remote, "origin");
+        assert_eq!(b.sha, sha);
+    }
+
+    #[test]
+    fn annotated_tag_is_peeled() {
+        let r = TestRepo::new();
+        let sha = r.commit("base", &[("a", "1")]);
+        r.git(&["tag", "-a", "v1", "-m", "release"]);
+        r.git(&["tag", "light"]);
+
+        let p = panel(&r);
+        assert_eq!(p.tags.len(), 2);
+        for t in &p.tags {
+            assert_eq!(t.sha, sha, "tag {}", t.name);
+        }
+        let v1 = p.tags.iter().find(|t| t.name == "v1").unwrap();
+        assert_eq!(v1.full, "refs/tags/v1");
+    }
+
+    #[test]
+    fn stashes_listed_newest_first() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1\n")]);
+        assert!(panel(&r).stashes.is_empty());
+
+        std::fs::write(r.path().join("a"), "2\n").unwrap();
+        r.git(&["stash", "push", "-m", "first change"]);
+        std::fs::write(r.path().join("a"), "3\n").unwrap();
+        r.git(&["stash", "push", "-m", "second change"]);
+
+        let s = panel(&r).stashes;
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].index, s[0].name.as_str()), (0, "stash@{0}"));
+        assert!(s[0].message.contains("second change"));
+        assert_eq!((s[1].index, s[1].name.as_str()), (1, "stash@{1}"));
+        assert!(s[1].message.contains("first change"));
+        assert_eq!(s[0].sha, r.git(&["rev-parse", "stash@{0}"]).trim());
+    }
+
+    #[test]
+    fn worktrees_listed() {
+        let r = TestRepo::new_in("repo");
+        let sha = r.commit("base", &[("a", "1")]);
+        r.git(&["worktree", "add", "../wt", "-b", "wtb"]);
+
+        let p = panel(&r);
+        assert_eq!(p.worktrees.len(), 2);
+        let main = p.worktrees.iter().find(|w| w.is_current).unwrap();
+        assert_eq!(main.branch.as_deref(), Some("main"));
+        assert_eq!(
+            std::fs::canonicalize(&main.path).unwrap(),
+            std::fs::canonicalize(r.path()).unwrap()
+        );
+        let wt = p.worktrees.iter().find(|w| !w.is_current).unwrap();
+        assert_eq!(wt.branch.as_deref(), Some("wtb"));
+        assert_eq!(wt.sha.as_deref(), Some(sha.as_str()));
+        assert!(!wt.locked && !wt.prunable);
+        // From inside the linked worktree, its own branch is the HEAD one.
+        let inner = side_panel(&runner(), Path::new(&wt.path)).unwrap();
+        assert!(inner.local.iter().find(|b| b.name == "wtb").unwrap().is_head);
+        assert!(!inner.local.iter().find(|b| b.name == "main").unwrap().is_head);
+    }
+
+    #[test]
+    fn names_with_slashes_and_unicode() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1")]);
+        r.branch("feature/Ức-1");
+
+        let p = panel(&r);
+        let b = p.local.iter().find(|b| b.name == "feature/Ức-1").unwrap();
+        assert_eq!(b.full, "refs/heads/feature/Ức-1");
+    }
+
+    /// Manual check: `cargo test -p gitlane-core team_repo_side_panel -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn team_repo_side_panel() {
+        let home = std::env::var("HOME").unwrap();
+        let root = Path::new(&home).join("code/team-repo");
+        let t = std::time::Instant::now();
+        let p = side_panel(&runner(), &root).unwrap();
+        println!(
+            "team-repo: local={} remote={} tags={} stashes={} worktrees={} in {:?}",
+            p.local.len(), p.remote.len(), p.tags.len(), p.stashes.len(), p.worktrees.len(), t.elapsed()
+        );
+        assert!(!p.local.is_empty());
+    }
+}

@@ -7,6 +7,7 @@ pub mod external;
 pub mod git_bin;
 pub mod index;
 pub mod layout;
+pub mod refs;
 pub mod repo;
 pub mod runner;
 pub mod tabs;

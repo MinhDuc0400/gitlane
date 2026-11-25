@@ -125,3 +125,51 @@ export interface FileDiff {
   too_large: { lines: number; bytes: number } | null;
   hunks: Hunk[];
 }
+
+export interface LocalBranch {
+  name: string;
+  full: string;
+  sha: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  gone: boolean;
+  is_head: boolean;
+}
+
+export interface RemoteBranch {
+  name: string;
+  full: string;
+  remote: string;
+  sha: string;
+}
+
+export interface TagRef {
+  name: string;
+  full: string;
+  sha: string;
+}
+
+export interface StashEntry {
+  index: number;
+  name: string;
+  sha: string;
+  message: string;
+}
+
+export interface Worktree {
+  path: string;
+  branch: string | null;
+  sha: string | null;
+  is_current: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export interface SidePanelData {
+  local: LocalBranch[];
+  remote: RemoteBranch[];
+  tags: TagRef[];
+  stashes: StashEntry[];
+  worktrees: Worktree[];
+}

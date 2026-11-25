@@ -7,6 +7,7 @@ import type {
   GraphFilter,
   GraphSummary,
   RowsPage,
+  SidePanelData,
   TabsView,
 } from "./types";
 
@@ -25,6 +26,7 @@ export const graphSetFilter = (root: string, filter: GraphFilter) =>
   invoke<GraphSummary>("graph_set_filter", { root, filter });
 export const graphRowOf = (root: string, sha: string) =>
   invoke<number | null>("graph_row_of", { root, sha });
+export const sidePanel = (root: string) => invoke<SidePanelData>("side_panel", { root });
 export const reportPerf = (name: string, ms: number) => invoke<void>("report_perf", { name, ms });
 
 export const commitDetails = (root: string, sha: string) =>

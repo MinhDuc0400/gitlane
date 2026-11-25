@@ -58,6 +58,7 @@ pub fn run() {
       commands::graph_find,
       commands::graph_set_filter,
       commands::graph_row_of,
+      commands::side_panel,
       commands::commit_details,
       commands::commit_files,
       commands::file_diff,

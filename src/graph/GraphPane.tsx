@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { graphFind, graphOpen, graphRowOf, graphRows, graphSetFilter, reportPerf } from "../api";
 import { useVirtualRows } from "../lib/useVirtualRows";
 import { showContextMenu } from "../menu";
-import type { GraphSummary } from "../types";
+import type { GraphFilter, GraphSummary } from "../types";
 import { FilterChip, isFiltered } from "./FilterChip";
 import { FindBar, isMatch } from "./FindBar";
 import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
@@ -20,6 +20,10 @@ interface Props {
   jumpTo: { sha: string; nonce: number } | null;
   /** The jump target is not in the current view (e.g. hidden by the filter). */
   onJumpMissing: (sha: string) => void;
+  /** A summary produced outside the pane (the side panel changed the filter); applied once per object. */
+  pushed?: { root: string; summary: GraphSummary } | null;
+  /** The graph's filter after every summary the pane applies, so the parent can mirror it. */
+  onFilterChange?: (filter: GraphFilter) => void;
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -31,7 +35,7 @@ export function formatTime(unix: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }: Props) {
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -60,8 +64,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
   const perf = useRef({ t0: 0, done: true });
   const frame = useRef(0);
   const perfFrame = useRef(0);
-  const latest = useRef({ root, onSelect, onJumpMissing, selectedSha });
-  latest.current = { root, onSelect, onJumpMissing, selectedSha };
+  const latest = useRef({ root, onSelect, onJumpMissing, selectedSha, onFilterChange });
+  latest.current = { root, onSelect, onJumpMissing, selectedSha, onFilterChange };
 
   const { first, last, totalHeight } = useVirtualRows({
     count: summary?.len ?? 0,
@@ -87,6 +91,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
         }
         setMatches(null);
       }
+      latest.current.onFilterChange?.(s.filter);
       setSummary(s);
     },
     [cache, root],
@@ -114,6 +119,11 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing }
       session.current++;
     };
   }, [root, cache, apply]);
+
+  // The side panel changed the filter: take its summary (only for this repo, once per object).
+  useEffect(() => {
+    if (pushed && pushed.root === root) apply(pushed.summary);
+  }, [pushed, root, apply]);
 
   const resync = useCallback(() => {
     if (resyncing.current) return;

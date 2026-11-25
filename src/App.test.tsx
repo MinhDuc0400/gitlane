@@ -20,6 +20,8 @@ vi.mock("./api", () => ({
   setActiveTab: vi.fn(),
   openInEditor: vi.fn(),
   revealInFinder: vi.fn(),
+  graphSetFilter: vi.fn(),
+  sidePanel: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({
@@ -33,7 +35,24 @@ vi.mock("./diff/DiffView", () => ({
 }));
 const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
 
-const graphPaneProps: { root: string; onJumpMissing: (sha: string) => void; onSelect: (sha: string) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
+type SideProps = {
+  data: { local: unknown[] } | null;
+  filter: { solo: string[]; hidden: string[] };
+  onJump: (sha: string) => void;
+  onShowCommit: (sha: string) => void;
+  onSetFilter: (f: { solo: string[]; hidden: string[] }) => void;
+  onOpenRepo: (path: string) => void;
+};
+const sideProps: SideProps[] = [];
+vi.mock("./sidebar/SidePanel", () => ({
+  SidePanel: (props: SideProps) => {
+    sideProps.push(props);
+    return <div data-testid="side-panel" />;
+  },
+}));
+const lastSide = () => sideProps[sideProps.length - 1];
+
+const graphPaneProps: { root: string; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -202,4 +221,52 @@ test("tab right-click menu opens in editor, reveals and closes", async () => {
   expect(await screen.findByRole("status")).toHaveTextContent("File not found: /r");
   items[2].action();
   expect(api.closeTab).toHaveBeenCalledWith("/r");
+});
+
+test("side panel: loads data, jumps, shows stash commits and opens worktrees", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [{} as never], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.openRepoTab).mockResolvedValue(one("wt"));
+  render(<App />);
+  await screen.findByTestId("side-panel");
+  await vi.waitFor(() => expect(lastSide().data?.local).toHaveLength(1));
+  expect(api.sidePanel).toHaveBeenCalledWith("/r");
+
+  act(() => lastSide().onJump("a".repeat(40)));
+  expect(lastPane().jumpTo).toEqual({ sha: "a".repeat(40), nonce: 1 });
+
+  act(() => lastSide().onShowCommit("s".repeat(40)));
+  expect(detailsProps[detailsProps.length - 1].sha).toBe("s".repeat(40));
+
+  await act(async () => lastSide().onOpenRepo("/wt"));
+  expect(api.openRepoTab).toHaveBeenCalledWith("/wt");
+});
+
+test("side panel filter changes reach the graph, and the graph's own changes reach the panel", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  const filter = { solo: ["refs/heads/main"], hidden: [] };
+  const summary = { generation: 2, len: 3, width: 1, filter };
+  vi.mocked(api.graphSetFilter).mockResolvedValue(summary);
+  render(<App />);
+  await screen.findByTestId("side-panel");
+
+  await act(async () => lastSide().onSetFilter(filter));
+  expect(api.graphSetFilter).toHaveBeenCalledWith("/r", filter);
+  expect(lastPane().pushed).toEqual({ root: "/r", summary });
+  expect(lastSide().filter).toEqual(filter);
+  await vi.waitFor(() => expect(api.sidePanel).toHaveBeenCalledTimes(2)); // reloaded after the change
+
+  act(() => lastPane().onFilterChange({ solo: [], hidden: [] })); // e.g. the chip's Clear
+  expect(lastSide().filter).toEqual({ solo: [], hidden: [] });
+});
+
+test("a failed filter change toasts the error", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.graphSetFilter).mockRejectedValue("filter boom");
+  render(<App />);
+  await screen.findByTestId("side-panel");
+  await act(async () => lastSide().onSetFilter({ solo: ["refs/heads/x"], hidden: [] }));
+  expect(screen.getByRole("status")).toHaveTextContent("filter boom");
 });
