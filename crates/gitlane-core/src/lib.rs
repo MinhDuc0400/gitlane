@@ -10,8 +10,10 @@ pub mod layout;
 pub mod refs;
 pub mod repo;
 pub mod runner;
+pub mod status;
 pub mod tabs;
 pub mod view;
 pub mod watch;
+pub mod wip;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

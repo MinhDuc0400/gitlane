@@ -97,6 +97,9 @@ fn classify_git(rel: &Path) -> Changes {
         ["worktrees", _, "index"] => Changes::default(),
         ["worktrees", ..] => Changes::REFS,
         ["index"] => Changes::WORKTREE,
+        // An operation (merge, rebase, cherry-pick, revert) started or ended.
+        ["MERGE_HEAD"] | ["CHERRY_PICK_HEAD"] | ["REVERT_HEAD"] | ["rebase-merge", ..]
+        | ["rebase-apply", ..] | ["sequencer", ..] => Changes::WORKTREE,
         _ => Changes::default(),
     }
 }
@@ -309,6 +312,11 @@ mod tests {
             (".git/logs/HEAD", NONE),
             (".git/FETCH_HEAD", NONE),
             (".git/index", WORKTREE),
+            (".git/MERGE_HEAD", WORKTREE),
+            (".git/CHERRY_PICK_HEAD", WORKTREE),
+            (".git/rebase-merge/msgnum", WORKTREE),
+            (".git/sequencer/todo", WORKTREE),
+            (".git/MERGE_HEAD.lock", NONE),
             ("src/a.ts", WORKTREE),
             (".gitignore", WORKTREE),
             ("node_modules/x/y.js", NONE),

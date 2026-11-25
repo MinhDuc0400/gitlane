@@ -84,7 +84,7 @@ fn bad(msg: String) -> GitError {
     }
 }
 
-fn check_sha(sha: &str) -> Result<(), String> {
+pub(crate) fn check_sha(sha: &str) -> Result<(), String> {
     if valid_sha(sha) {
         Ok(())
     } else {
@@ -170,7 +170,7 @@ fn run_tree(
 }
 
 /// `(additions, deletions, binary)` per entry, keyed by new path.
-fn parse_numstat(out: &[u8]) -> HashMap<String, (u32, u32, bool)> {
+pub(crate) fn parse_numstat(out: &[u8]) -> HashMap<String, (u32, u32, bool)> {
     let mut map = HashMap::new();
     let mut it = out.split(|&b| b == 0);
     while let Some(rec) = it.next() {
@@ -269,6 +269,35 @@ pub fn file_diff(
     if let Some(o) = old_path.filter(|o| *o != path) {
         paths.push(o);
     }
+    let ws: &[&str] = if opts.ignore_whitespace { &["-w"] } else { &[] };
+    let (result, _) = build_file_diff(
+        path,
+        old_path,
+        opts,
+        || {
+            let mut fmt = vec!["--numstat", "-z"];
+            fmt.extend_from_slice(ws);
+            run_tree(runner, root, &fmt, &range, &paths)
+        },
+        || {
+            let mut fmt = vec!["-p", "-U3"];
+            fmt.extend_from_slice(ws);
+            run_tree(runner, root, &fmt, &range, &paths)
+        },
+    )?;
+    Ok(result)
+}
+
+/// Shared by commit and working-copy diffs: numstat first (binary, line cap),
+/// then the patch (byte cap), then parse. Also returns the raw patch bytes
+/// when the diff was actually produced (not binary, not too large).
+pub(crate) fn build_file_diff(
+    path: &str,
+    old_path: Option<&str>,
+    opts: DiffOptions,
+    numstat: impl FnOnce() -> Result<Vec<u8>, GitError>,
+    patch: impl FnOnce() -> Result<Vec<u8>, GitError>,
+) -> Result<(FileDiff, Option<Vec<u8>>), GitError> {
     let mut result = FileDiff {
         path: path.to_string(),
         old_path: old_path.map(str::to_string),
@@ -276,31 +305,24 @@ pub fn file_diff(
         too_large: None,
         hunks: Vec::new(),
     };
-
-    let ws: &[&str] = if opts.ignore_whitespace { &["-w"] } else { &[] };
-    let mut fmt = vec!["--numstat", "-z"];
-    fmt.extend_from_slice(ws);
-    let stats = parse_numstat(&run_tree(runner, root, &fmt, &range, &paths)?);
+    let stats = parse_numstat(&numstat()?);
     let (additions, deletions, binary) = stats.get(path).copied().unwrap_or((0, 0, false));
     if binary {
         result.binary = true;
-        return Ok(result);
+        return Ok((result, None));
     }
     let lines = additions + deletions;
     if lines > HUGE_DIFF_LINES && !opts.force {
         result.too_large = Some(TooLarge { lines, bytes: 0 });
-        return Ok(result);
+        return Ok((result, None));
     }
-
-    let mut fmt = vec!["-p", "-U3"];
-    fmt.extend_from_slice(ws);
-    let patch = run_tree(runner, root, &fmt, &range, &paths)?;
+    let patch = patch()?;
     if patch.len() as u64 > HUGE_DIFF_BYTES && !opts.force {
         result.too_large = Some(TooLarge {
             lines,
             bytes: patch.len() as u64,
         });
-        return Ok(result);
+        return Ok((result, None));
     }
     let mut parsed = parse_patch(&patch);
     // A deleted file has no new path; match it by its old one.
@@ -315,7 +337,7 @@ pub fn file_diff(
             result.old_path = f.old_path.filter(|o| o != path).or(result.old_path);
         }
     }
-    Ok(result)
+    Ok((result, Some(patch)))
 }
 
 #[cfg(test)]
