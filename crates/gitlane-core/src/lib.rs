@@ -7,5 +7,6 @@ pub mod layout;
 pub mod repo;
 pub mod runner;
 pub mod tabs;
+pub mod view;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
