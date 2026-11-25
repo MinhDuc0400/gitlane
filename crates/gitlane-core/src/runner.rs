@@ -3,10 +3,11 @@
 use crate::env::Env;
 use crate::git_bin::GitBinary;
 use serde::ser::SerializeStruct;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub enum GitError {
     },
     #[error("git timed out")]
     Timeout,
+    #[error("Cancelled")]
+    Cancelled,
 }
 
 impl GitError {
@@ -48,6 +51,7 @@ impl GitError {
             GitError::Spawn(_) => "spawn",
             GitError::Failed { .. } => "failed",
             GitError::Timeout => "timeout",
+            GitError::Cancelled => "cancelled",
         }
     }
 }
@@ -61,6 +65,63 @@ impl serde::Serialize for GitError {
     }
 }
 
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: bool,
+    pgid: Option<i32>,
+}
+
+/// Shared handle; `cancel()` marks it and terminates the running child's process group.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<Mutex<CancelState>>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        let mut st = self.0.lock().unwrap();
+        st.cancelled = true;
+        if let Some(pgid) = st.pgid {
+            // SAFETY: plain signal syscall on the group we created with setsid.
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    /// Record the running child's group; if cancel already raced in, kill it now.
+    fn set_pgid(&self, pgid: i32) {
+        let mut st = self.0.lock().unwrap();
+        st.pgid = Some(pgid);
+        if st.cancelled {
+            // SAFETY: as in `cancel`.
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+        }
+    }
+
+    fn clear_pgid(&self) {
+        self.0.lock().unwrap().pgid = None;
+    }
+}
+
+#[derive(Default)]
+pub struct RunOptions<'a> {
+    pub stdin: Option<&'a [u8]>,
+    /// Applied after the defaults (may override them).
+    pub env: &'a [(&'a str, &'a str)],
+    /// Exit codes besides 0 that count as success.
+    pub ok_codes: &'a [i32],
+    pub cancel: Option<&'a CancelToken>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GitRunner {
     git: GitBinary,
@@ -69,17 +130,6 @@ pub struct GitRunner {
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
-}
-
-/// Lossy line without its trailing `\n` / `\r\n`.
-fn line_string(mut b: Vec<u8>) -> String {
-    if b.last() == Some(&b'\n') {
-        b.pop();
-        if b.last() == Some(&b'\r') {
-            b.pop();
-        }
-    }
-    lossy(&b)
 }
 
 impl GitRunner {
@@ -127,30 +177,7 @@ impl GitRunner {
     }
 
     pub fn run(&self, cwd: &Path, args: &[&str], access: Access) -> Result<GitOutput, GitError> {
-        let mut child = self
-            .command(cwd, args, access)
-            .spawn()
-            .map_err(|e| GitError::Spawn(e.to_string()))?;
-        let mut out = child.stdout.take().expect("piped stdout");
-        let mut err = child.stderr.take().expect("piped stderr");
-        let t_out = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        });
-        let t_err = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            buf
-        });
-        let status = child.wait().map_err(|e| GitError::Spawn(e.to_string()))?;
-        let stdout = t_out.join().unwrap_or_default();
-        let stderr = lossy(&t_err.join().unwrap_or_default());
-        if status.success() {
-            Ok(GitOutput { stdout, stderr })
-        } else {
-            Err(Self::failed(args, status.code(), stderr))
-        }
+        self.run_with(cwd, args, access, &RunOptions::default(), None)
     }
 
     /// Like `run`, but delivers output line by line on the calling thread.
@@ -162,54 +189,129 @@ impl GitRunner {
         access: Access,
         on_line: &mut dyn FnMut(StreamLine),
     ) -> Result<(), GitError> {
-        let mut child = self
-            .command(cwd, args, access)
-            .spawn()
-            .map_err(|e| GitError::Spawn(e.to_string()))?;
+        self.run_with(cwd, args, access, &RunOptions::default(), Some(on_line)).map(|_| ())
+    }
+
+    /// The general runner: optional stdin, extra env, extra success codes, cancel, and
+    /// line streaming. Stdout is always captured; lines (split on `\n` and `\r`) are
+    /// also delivered to `on_line` when given.
+    pub fn run_with(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        access: Access,
+        opts: &RunOptions,
+        mut on_line: Option<&mut dyn FnMut(StreamLine)>,
+    ) -> Result<GitOutput, GitError> {
+        if opts.cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(GitError::Cancelled);
+        }
+        let mut cmd = self.command(cwd, args, access);
+        if access == Access::Write {
+            cmd.env("GIT_EDITOR", "true");
+            cmd.env("GIT_MERGE_AUTOEDIT", "no");
+        }
+        for (k, v) in opts.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        // New session and process group: no controlling terminal (nothing can prompt on
+        // /dev/tty), and killpg reaches hooks and ssh children. pid == pgid.
+        // SAFETY: setsid is async-signal-safe and allowed between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
+        let pgid = child.id() as i32;
+        if let Some(c) = opts.cancel {
+            c.set_pgid(pgid);
+        }
+
+        let stdin_thread = child.stdin.take().map(|mut stdin| {
+            let data = opts.stdin.unwrap_or_default().to_vec();
+            thread::spawn(move || {
+                // A child that exits early closes the pipe; that is not our error.
+                let _ = stdin.write_all(&data);
+            })
+        });
         let out = child.stdout.take().expect("piped stdout");
         let err = child.stderr.take().expect("piped stderr");
         let (tx, rx) = mpsc::channel::<StreamLine>();
+        let emit = on_line.is_some();
+        let h_out = pump(out, tx.clone(), StreamLine::Stdout, emit);
+        let h_err = pump(err, tx, StreamLine::Stderr, emit);
 
-        fn pump<R: Read + Send + 'static>(
-            r: R,
-            tx: mpsc::Sender<StreamLine>,
-            wrap: fn(String) -> StreamLine,
-        ) -> thread::JoinHandle<()> {
-            thread::spawn(move || {
-                let mut r = BufReader::new(r);
-                loop {
-                    let mut buf = Vec::new();
-                    match r.read_until(b'\n', &mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if tx.send(wrap(line_string(buf))).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })
-        }
-        let h1 = pump(out, tx.clone(), StreamLine::Stdout);
-        let h2 = pump(err, tx, StreamLine::Stderr);
-
-        let mut stderr_text = String::new();
         for line in rx {
-            if let StreamLine::Stderr(s) = &line {
-                stderr_text.push_str(s);
-                stderr_text.push('\n');
+            if let Some(f) = on_line.as_mut() {
+                f(line);
             }
-            on_line(line);
         }
-        let _ = h1.join();
-        let _ = h2.join();
-        let status = child.wait().map_err(|e| GitError::Spawn(e.to_string()))?;
-        if status.success() {
-            Ok(())
+        let stdout = h_out.join().unwrap_or_default();
+        let stderr = lossy(&h_err.join().unwrap_or_default());
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let status = child.wait().map_err(|e| GitError::Spawn(e.to_string()));
+        let cancelled = opts.cancel.is_some_and(|c| {
+            let was = c.is_cancelled();
+            c.clear_pgid();
+            was
+        });
+        let status = status?;
+        let ok = status.success() || status.code().is_some_and(|c| opts.ok_codes.contains(&c));
+        if ok {
+            Ok(GitOutput { stdout, stderr })
+        } else if cancelled {
+            Err(GitError::Cancelled)
         } else {
-            Err(Self::failed(args, status.code(), stderr_text))
+            Err(Self::failed(args, status.code(), stderr))
         }
     }
+}
+
+/// Reads `r` to the end, returning the raw bytes; when `emit`, also sends each
+/// `\n`/`\r`-separated non-empty piece as a line.
+fn pump<R: Read + Send + 'static>(
+    mut r: R,
+    tx: mpsc::Sender<StreamLine>,
+    wrap: fn(String) -> StreamLine,
+    emit: bool,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            all.extend_from_slice(&chunk[..n]);
+            if !emit {
+                continue;
+            }
+            for &b in &chunk[..n] {
+                if b == b'\n' || b == b'\r' {
+                    if !pending.is_empty() {
+                        let _ = tx.send(wrap(lossy(&pending)));
+                        pending.clear();
+                    }
+                } else {
+                    pending.push(b);
+                }
+            }
+        }
+        if emit && !pending.is_empty() {
+            let _ = tx.send(wrap(lossy(&pending)));
+        }
+        all
+    })
 }
 
 #[cfg(test)]
@@ -356,5 +458,141 @@ mod tests {
         let r = GitRunner::new(git, Env::new());
         let err = r.run(Path::new("/"), &[], Access::Read).unwrap_err();
         assert!(matches!(err, GitError::Spawn(_)));
+    }
+
+    fn run_opts<'a>() -> RunOptions<'a> {
+        RunOptions::default()
+    }
+
+    #[test]
+    fn stdin_is_delivered() {
+        let (dir, r) = stub_runner("cat", Env::new());
+        let input: Vec<u8> = (0..2 * 1024 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+        let opts = RunOptions { stdin: Some(&input), ..run_opts() };
+        let out = r.run_with(dir.path(), &[], Access::Write, &opts, None).unwrap();
+        assert_eq!(out.stdout, input);
+    }
+
+    #[test]
+    fn write_access_sets_editor_env() {
+        let (dir, r) = stub_runner("env", Env::new());
+        let s = String::from_utf8(
+            r.run_with(dir.path(), &[], Access::Write, &run_opts(), None).unwrap().stdout,
+        )
+        .unwrap();
+        assert!(s.contains("GIT_EDITOR=true"), "{s}");
+        assert!(s.contains("GIT_MERGE_AUTOEDIT=no"), "{s}");
+        let s = String::from_utf8(
+            r.run_with(dir.path(), &[], Access::Read, &run_opts(), None).unwrap().stdout,
+        )
+        .unwrap();
+        assert!(!s.contains("GIT_EDITOR"), "{s}");
+        assert!(!s.contains("GIT_MERGE_AUTOEDIT"), "{s}");
+        let env = [("GIT_EDITOR", "vi")];
+        let opts = RunOptions { env: &env, ..run_opts() };
+        let s = String::from_utf8(
+            r.run_with(dir.path(), &[], Access::Write, &opts, None).unwrap().stdout,
+        )
+        .unwrap();
+        assert!(s.contains("GIT_EDITOR=vi"), "{s}");
+        assert!(!s.contains("GIT_EDITOR=true"), "{s}");
+    }
+
+    #[test]
+    fn ok_codes_accept_exit_1() {
+        let (dir, r) = stub_runner("echo x\nexit 1", Env::new());
+        assert!(r.run_with(dir.path(), &[], Access::Read, &run_opts(), None).is_err());
+        let opts = RunOptions { ok_codes: &[1], ..run_opts() };
+        let out = r.run_with(dir.path(), &[], Access::Read, &opts, None).unwrap();
+        assert_eq!(out.stdout, b"x\n");
+    }
+
+    fn pid_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn cancel_kills_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("pid");
+        let (dir, r) = stub_runner(
+            &format!("sleep 30 &\necho $! > '{}'\nwait", pidfile.display()),
+            Env::new(),
+        );
+        let token = CancelToken::new();
+        let t2 = token.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(200));
+            t2.cancel();
+        });
+        let start = std::time::Instant::now();
+        let opts = RunOptions { cancel: Some(&token), ..run_opts() };
+        let res = r.run_with(dir.path(), &[], Access::Write, &opts, None);
+        canceller.join().unwrap();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        let mut dead = false;
+        for _ in 0..20 {
+            if !pid_alive(&pid) {
+                dead = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !dead {
+            let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
+        }
+        assert!(dead, "background child {pid} survived cancel");
+    }
+
+    #[test]
+    fn cancel_before_start_does_not_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("marker");
+        let (dir, r) = stub_runner(&format!("touch '{}'", marker.display()), Env::new());
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(token.is_cancelled());
+        let opts = RunOptions { cancel: Some(&token), ..run_opts() };
+        let res = r.run_with(dir.path(), &[], Access::Write, &opts, None);
+        assert!(matches!(res, Err(GitError::Cancelled)));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn cancelled_error_display_and_kind() {
+        let v = serde_json::to_value(GitError::Cancelled).unwrap();
+        assert_eq!(v["kind"], "cancelled");
+        assert_eq!(v["message"], "Cancelled");
+    }
+
+    #[test]
+    fn child_has_no_controlling_terminal() {
+        // /dev/tty fails whenever the test run is headless, so also require the
+        // child to lead its own process group (pid == pgid), which only setsid gives.
+        let (dir, r) = stub_runner(
+            "(exec 3</dev/tty) 2>/dev/null && echo tty || echo none\nset -- $(ps -o pid=,pgid= -p $$)\n[ \"$1\" = \"$2\" ] && echo leader || echo follower",
+            Env::new(),
+        );
+        for access in [Access::Read, Access::Write] {
+            let out = r.run_with(dir.path(), &[], access, &run_opts(), None).unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), "none\nleader\n");
+        }
+    }
+
+    #[test]
+    fn streaming_splits_carriage_returns() {
+        let (dir, r) = stub_runner("printf 'a\\rb\\n'", Env::new());
+        let mut got = Vec::new();
+        let mut cb = |l| got.push(l);
+        let out = r.run_with(dir.path(), &[], Access::Write, &run_opts(), Some(&mut cb)).unwrap();
+        assert_eq!(got, [StreamLine::Stdout("a".into()), StreamLine::Stdout("b".into())]);
+        assert_eq!(out.stdout, b"a\rb\n");
     }
 }
