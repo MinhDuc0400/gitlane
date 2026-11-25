@@ -14,7 +14,7 @@ import {
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
-import { DiffView } from "./diff/DiffView";
+import { DiffView, type DiffSource } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
 import { isFiltered } from "./graph/FilterChip";
 import { showContextMenu } from "./menu";
@@ -24,12 +24,15 @@ import { SidePanel } from "./sidebar/SidePanel";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { FileChange, GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
+import type { GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
 
 const NO_FILTER: GraphFilter = { solo: [], hidden: [] };
+
+const diffKey = (s: DiffSource) =>
+  s.kind === "commit" ? `c:${s.sha}:${s.parent}:${s.file.path}` : `w:${s.staged}:${s.file.path}`;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
@@ -44,7 +47,7 @@ export default function App() {
   const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
 
   // The file whose diff replaces the graph in the centre area.
-  const [diff, setDiff] = useState<{ sha: string; parent: number | null; file: FileChange } | null>(null);
+  const [diff, setDiff] = useState<{ source: DiffSource } | null>(null);
 
   // The graph's filter, mirrored here for the side panel; `pushed` hands a new summary back to the graph.
   const [filter, setFilter] = useState<GraphFilter>(NO_FILTER);
@@ -188,11 +191,20 @@ export default function App() {
     setWipSelected(true);
   }, []);
 
-  const { status: wipStatus } = useWorkingStatus(root, toast);
+  const { status: wipStatus, version: wipVersion } = useWorkingStatus(root, toast);
   const wipCount = wipStatus ? wipStatus.staged.length + wipStatus.unstaged.length + wipStatus.conflicted.length : 0;
   const wip = wipStatus
     ? { label: wipCount > 0 ? `${wipCount} ${wipCount === 1 ? "change" : "changes"}` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
     : null;
+
+  // A working-copy diff follows its file's current status (staging part of an untracked file makes it tracked).
+  const diffSource = ((): DiffSource | null => {
+    if (!diff) return null;
+    const src = diff.source;
+    if (src.kind !== "wip" || !wipStatus) return src;
+    const file = (src.staged ? wipStatus.staged : wipStatus.unstaged).find((f) => f.path === src.file.path);
+    return file ? { ...src, file } : src;
+  })();
 
   const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);
 
@@ -254,14 +266,14 @@ export default function App() {
                   onFilterChange={onGraphFilter}
                 />
               </div>
-              {diff && (
+              {diff && diffSource && (
                 <DiffView
-                  key={`${diff.sha}:${diff.parent}:${diff.file.path}`}
+                  key={diffKey(diffSource)}
                   root={root}
-                  sha={diff.sha}
-                  parent={diff.parent}
-                  file={diff.file}
+                  source={diffSource}
                   onClose={() => setDiff(null)}
+                  run={diffSource.kind === "wip" ? ops.run : undefined}
+                  reloadKey={wipVersion}
                 />
               )}
               {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
@@ -273,7 +285,7 @@ export default function App() {
                   root={root}
                   status={wipStatus}
                   ops={ops}
-                  onOpenFile={() => {} /* the diff arrives with Task 7 */}
+                  onOpenFile={(file, staged) => setDiff({ source: { kind: "wip", file, staged } })}
                   onError={toast}
                 />
               )}
@@ -282,7 +294,7 @@ export default function App() {
                   key={`${root}:${selectedSha}`}
                   root={root}
                   sha={selectedSha}
-                  onOpenFile={(file, parent) => setDiff({ sha: selectedSha, parent, file })}
+                  onOpenFile={(file, parent) => setDiff({ source: { kind: "commit", sha: selectedSha, parent, file } })}
                   onJump={jump}
                   onError={toast}
                 />

@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { FileChange, FileDiff } from "../types";
+import type { FileChange, FileDiff, WipFile, WorkingDiff } from "../types";
 
-vi.mock("../api", () => ({ fileDiff: vi.fn() }));
+vi.mock("../api", () => ({ fileDiff: vi.fn(), workingDiff: vi.fn() }));
+vi.mock("../dialogs/confirm", () => ({ confirmAction: vi.fn() }));
 import * as api from "../api";
-import { DiffView } from "./DiffView";
+import { confirmAction } from "../dialogs/confirm";
+import type { OpOutcome } from "../ops/useOps";
+import { DiffView, type DiffSource } from "./DiffView";
 
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
 beforeEach(() => {
@@ -46,7 +49,7 @@ const diff = (over: Partial<FileDiff> = {}): FileDiff => ({
   ...over,
 });
 const view = (onClose = vi.fn()) =>
-  render(<DiffView root="/r" sha={"a".repeat(40)} parent={null} file={file} onClose={onClose} />);
+  render(<DiffView root="/r" source={{ kind: "commit", sha: "a".repeat(40), parent: null, file }} onClose={onClose} />);
 
 test("too_large shows Load anyway, which re-requests with force", async () => {
   vi.mocked(api.fileDiff)
@@ -126,4 +129,203 @@ test("errors are shown verbatim", async () => {
   vi.mocked(api.fileDiff).mockRejectedValue("fatal: bad object");
   view();
   expect(await screen.findByRole("alert")).toHaveTextContent("fatal: bad object");
+});
+
+// ---- working-copy diffs ----
+
+const wipFile: WipFile = { path: "src/a.ts", old_path: null, status: "Modified" };
+const ok: OpOutcome = { ok: true, result: {} as never };
+const wipDiff = (over: Partial<WorkingDiff> = {}): WorkingDiff => ({
+  ...diff(),
+  hash: "h1",
+  hunks: [
+    {
+      header: "@@ -1,4 +1,4 @@",
+      old_start: 1,
+      old_lines: 4,
+      new_start: 1,
+      new_lines: 4,
+      lines: [
+        { kind: "Context", old_no: 1, new_no: 1, text: "keep", no_eol: false },
+        { kind: "Del", old_no: 2, new_no: null, text: "old one", no_eol: false },
+        { kind: "Add", old_no: null, new_no: 2, text: "new one", no_eol: false },
+        { kind: "Add", old_no: null, new_no: 3, text: "new two", no_eol: false },
+      ],
+    },
+  ],
+  ...over,
+});
+const wipView = (opts: { staged?: boolean; run?: ReturnType<typeof vi.fn>; reloadKey?: number; file?: WipFile } = {}) => {
+  const source: DiffSource = { kind: "wip", file: opts.file ?? wipFile, staged: opts.staged ?? false };
+  const props = (reloadKey?: number) => ({ root: "/r", source, onClose: vi.fn(), run: (opts.run ?? vi.fn().mockResolvedValue(ok)) as never, reloadKey });
+  const r = render(<DiffView {...props(opts.reloadKey)} />);
+  return { ...r, again: (reloadKey: number) => r.rerender(<DiffView {...props(reloadKey)} />) };
+};
+const gutter = (text: string) => screen.getByText(text).closest(".diff-row")!.querySelector(".diff-gutter")!;
+const patch = (over: object) => ({ kind: "Patch", path: "src/a.ts", hunk: 0, lines: null, hash: "h1", ...over });
+
+test("a WIP diff loads with the staged and untracked flags and labels its side", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  wipView();
+  await screen.findByText("new one");
+  expect(api.workingDiff).toHaveBeenCalledWith("/r", "src/a.ts", null, false, false, false, false);
+  expect(screen.getByText("Unstaged")).toBeInTheDocument();
+  expect(api.fileDiff).not.toHaveBeenCalled();
+});
+
+test("an untracked file is requested as untracked", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  wipView({ file: { ...wipFile, status: "Untracked" } });
+  await screen.findByText("new one");
+  expect(api.workingDiff).toHaveBeenCalledWith("/r", "src/a.ts", null, false, true, false, false);
+});
+
+test("Stage hunk runs a Patch for the whole hunk, then reloads", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ run });
+  fireEvent.click(await screen.findByRole("button", { name: "Stage hunk" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage" })));
+  await waitFor(() => expect(api.workingDiff).toHaveBeenCalledTimes(2));
+});
+
+test("selecting two lines relabels the hunk actions and sends their indices", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ run });
+  await screen.findByText("new one");
+  fireEvent.click(gutter("old one"));
+  fireEvent.click(gutter("new two"), { shiftKey: true });
+  // shift selects the changed lines 1..3
+  fireEvent.click(await screen.findByRole("button", { name: "Stage 3 lines" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [1, 2, 3] })));
+});
+
+test("two single clicks select two lines", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ run });
+  await screen.findByText("new one");
+  fireEvent.click(gutter("new one"));
+  expect(screen.getByRole("button", { name: "Stage 1 line" })).toBeInTheDocument();
+  fireEvent.click(gutter("new two"));
+  fireEvent.click(screen.getByRole("button", { name: "Stage 2 lines" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2, 3] })));
+});
+
+test("a staged diff offers only Unstage", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ staged: true, run });
+  const btn = await screen.findByRole("button", { name: "Unstage hunk" });
+  expect(screen.getByText("Staged")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Stage hunk|Discard/ })).toBeNull();
+  fireEvent.click(btn);
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Unstage" })));
+});
+
+test("Discard confirms first and does nothing when declined", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  vi.mocked(confirmAction).mockResolvedValue(false);
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ run });
+  fireEvent.click(await screen.findByRole("button", { name: "Discard hunk…" }));
+  await waitFor(() => expect(confirmAction).toHaveBeenCalledWith("Discard this hunk? This can't be undone.", "Discard"));
+  expect(run).not.toHaveBeenCalled();
+  expect(api.workingDiff).toHaveBeenCalledTimes(1);
+});
+
+test("Discard of selected lines confirms with the count, then runs", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  vi.mocked(confirmAction).mockResolvedValue(true);
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ run });
+  await screen.findByText("new one");
+  fireEvent.click(gutter("new one"));
+  fireEvent.click(gutter("new two"));
+  fireEvent.click(screen.getByRole("button", { name: "Discard 2 lines…" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Discard", lines: [2, 3] })));
+  expect(confirmAction).toHaveBeenCalledWith("Discard 2 selected lines? This can't be undone.", "Discard");
+});
+
+test("hash null disables hunk actions and line selection, with the reason", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff({ hash: null }));
+  wipView();
+  const btn = await screen.findByRole("button", { name: "Stage hunk" });
+  expect(btn).toBeDisabled();
+  expect(btn).toHaveAttribute("title", "Hunk staging isn't available for this file");
+  expect(screen.getByRole("button", { name: "Discard hunk…" })).toBeDisabled();
+  fireEvent.click(gutter("new one"));
+  expect(screen.getByRole("button", { name: "Stage hunk" })).toBeInTheDocument();
+});
+
+test("hash null with Ignore whitespace on says to turn it off", async () => {
+  localStorage.setItem("gitlane.diff.ignoreWhitespace", "1");
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff({ hash: null }));
+  wipView();
+  expect(await screen.findByRole("button", { name: "Stage hunk" })).toHaveAttribute(
+    "title",
+    "Turn off Ignore whitespace to stage hunks or lines",
+  );
+});
+
+test("a hunk with a no-newline line ignores gutter clicks but still stages whole", async () => {
+  const d = wipDiff();
+  d.hunks[0].lines[2].no_eol = true;
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  wipView();
+  await screen.findByText("new one");
+  fireEvent.click(gutter("new two"));
+  expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
+  expect(gutter("new two")).toHaveAttribute("title", "This hunk changes the end of the file; stage the whole hunk");
+});
+
+test("failed_action_reloads_diff: a failed op still reloads and clears the selection", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+  const run = vi.fn().mockResolvedValue({ ok: false, error: "stale", cancelled: false });
+  wipView({ run });
+  await screen.findByText("new one");
+  fireEvent.click(gutter("new one"));
+  fireEvent.click(screen.getByRole("button", { name: "Stage 1 line" }));
+  await waitFor(() => expect(api.workingDiff).toHaveBeenCalledTimes(2));
+  expect(await screen.findByRole("button", { name: "Stage hunk" })).toBeInTheDocument();
+});
+
+test("a changed reloadKey refetches without blanking the diff; a changed hash drops the selection", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValueOnce(wipDiff()).mockResolvedValueOnce(wipDiff({ hash: "h2" }));
+  const { again } = wipView();
+  await screen.findByText("new one");
+  fireEvent.click(gutter("new one"));
+  expect(screen.getByRole("button", { name: "Stage 1 line" })).toBeInTheDocument();
+  again(1);
+  expect(screen.getByText("new one")).toBeInTheDocument(); // still shown while reloading
+  await waitFor(() => expect(api.workingDiff).toHaveBeenCalledTimes(2));
+  expect(await screen.findByRole("button", { name: "Stage hunk" })).toBeInTheDocument();
+});
+
+test("with no hunks left it says No changes", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValueOnce(wipDiff()).mockResolvedValueOnce(wipDiff({ hunks: [] }));
+  wipView();
+  fireEvent.click(await screen.findByRole("button", { name: "Stage hunk" }));
+  expect(await screen.findByText("No changes")).toBeInTheDocument();
+});
+
+test("commit diffs have no hunk actions", async () => {
+  vi.mocked(api.fileDiff).mockResolvedValue(diff());
+  view();
+  await screen.findByText("new line");
+  expect(screen.queryByRole("button", { name: /Stage|Discard/ })).toBeNull();
+});
+
+test("split mode sizes its columns by the longest line so long lines scroll instead of clipping", async () => {
+  const d = wipDiff();
+  d.hunks[0].lines[2].text = "x".repeat(300);
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  const { container } = wipView();
+  await screen.findByText("new two");
+  fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  const spacer = container.querySelector(".diff-spacer") as HTMLElement;
+  expect(spacer.style.getPropertyValue("--split-col")).toBe(`${48 + 14 + 300 + 2}ch`);
+  // Cells must not clip: the row is as wide as its content, the pane scrolls.
+  expect(container.querySelector(".diff-row.split")).not.toBeNull();
 });

@@ -112,8 +112,17 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .diff-notice { padding: 24px; color: #9aa0ab; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 .diff-notice.error { color: #ffb3b8; white-space: pre-wrap; }
 .diff-row { position: absolute; left: 0; min-width: 100%; width: max-content; display: flex; white-space: pre; }
-.diff-row.split { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
-.diff-hunk { background: #1f2a3f; color: #7fb0ff; padding-left: 10px; }
+/* Split columns are as wide as the longest line (--split-col), so long lines scroll with the pane instead of being clipped. */
+.diff-row.split { display: grid; grid-template-columns: 1fr 1fr; width: calc(2 * var(--split-col, 50%)); min-width: 100%; }
+.diff-hunk { background: #1f2a3f; color: #7fb0ff; padding-left: 10px; align-items: center; }
+.diff-actions { display: flex; gap: 6px; margin-left: 14px; position: sticky; left: 10px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+.diff-act { padding: 0 8px; line-height: 16px; font-size: 11px; color: #cfd6e4; background: #29406b; border-radius: 3px; }
+.diff-act:disabled { opacity: 0.45; cursor: not-allowed; }
+.diff-side { color: #9aa0ab; padding: 0 6px; border: 1px solid #3a3e48; border-radius: 3px; font-size: 11px; }
+.diff-gutter { display: flex; flex: none; }
+.diff-gutter.pick { cursor: pointer; }
+.diff-gutter.pick:hover .diff-no { color: #cfd6e4; }
+.diff-row.selected { box-shadow: inset 3px 0 0 #7fb0ff; filter: brightness(1.35); }
 .diff-cell { display: flex; min-width: 0; overflow: hidden; }
 .diff-cell.right { border-left: 1px solid #2a2d35; }
 .diff-cell.empty { background: #181a1f; }

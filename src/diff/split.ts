@@ -1,6 +1,6 @@
 import type { DiffLine, Hunk } from "../types";
 
-export type SplitRow = { kind: "hunk"; header: string } | { left: DiffLine | null; right: DiffLine | null };
+export type SplitRow = { kind: "hunk"; header: string; hunk: number } | { left: DiffLine | null; right: DiffLine | null };
 
 /**
  * Side-by-side rows. Context goes on both sides; within a hunk a run of deletions followed by
@@ -8,8 +8,8 @@ export type SplitRow = { kind: "hunk"; header: string } | { left: DiffLine | nul
  */
 export function toSplitRows(hunks: Hunk[]): SplitRow[] {
   const rows: SplitRow[] = [];
-  for (const hunk of hunks) {
-    rows.push({ kind: "hunk", header: hunk.header });
+  hunks.forEach((hunk, n) => {
+    rows.push({ kind: "hunk", header: hunk.header, hunk: n });
     const lines = hunk.lines;
     let i = 0;
     while (i < lines.length) {
@@ -27,6 +27,6 @@ export function toSplitRows(hunks: Hunk[]): SplitRow[] {
         rows.push({ left: dels[k] ?? null, right: adds[k] ?? null });
       }
     }
-  }
+  });
   return rows;
 }

@@ -39,11 +39,19 @@ vi.mock("./details/CommitDetails", () => ({
     return <div data-testid="details" />;
   },
 }));
+const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void }[] = [];
 vi.mock("./wip/WipPanel", () => ({
-  WipPanel: (props: { root: string }) => <div data-testid="wip-panel">{props.root}</div>,
+  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void }) => {
+    wipPanelProps.push(props);
+    return <div data-testid="wip-panel">{props.root}</div>;
+  },
 }));
+const diffProps: { source: unknown; run?: unknown; reloadKey?: number }[] = [];
 vi.mock("./diff/DiffView", () => ({
-  DiffView: (props: { onClose: () => void }) => <button data-testid="diff" onClick={props.onClose} />,
+  DiffView: (props: { onClose: () => void; source: unknown; run?: unknown; reloadKey?: number }) => {
+    diffProps.push(props);
+    return <button data-testid="diff" onClick={props.onClose} />;
+  },
 }));
 const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
 
@@ -226,6 +234,21 @@ test("opening a file shows the diff over a still-mounted graph; closing or chang
   act(() => details().onOpenFile({ path: "x" }, null));
   act(() => lastPane().onSelect("b".repeat(40)));
   expect(screen.queryByTestId("diff")).toBeNull();
+});
+
+test("opening a working-copy file shows its diff with the WIP source and ops", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  const file = { path: "x.ts", old_path: null, status: "Modified" };
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile(file, true));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  const last = diffProps[diffProps.length - 1];
+  expect(last.source).toEqual({ kind: "wip", file, staged: true });
+  expect(typeof last.run).toBe("function");
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
 });
 
 test("a parent link jumps through jumpTo with a fresh nonce each time", async () => {
