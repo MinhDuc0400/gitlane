@@ -264,6 +264,7 @@ export default function App() {
                   }
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
+                  shortcuts={!diff}
                 />
               </div>
               {diff && diffSource && (

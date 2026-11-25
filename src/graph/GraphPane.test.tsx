@@ -581,3 +581,15 @@ test("wip_row_shows_label_and_selects", async () => {
   );
   expect(screen.getByRole("button", { name: /Working copy clean/ })).toHaveAttribute("aria-pressed", "true");
 });
+
+test("⌘F does not open the find bar while the graph is covered (shortcuts off) and works again after", async () => {
+  serve(1000);
+  const props = { root: ROOT, selectedSha: null, onSelect: () => {}, jumpTo: null, onJumpMissing: () => {} };
+  const view = render(<GraphPane {...props} shortcuts={false} />);
+  await screen.findByText("commit 0");
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  expect(screen.queryByRole("searchbox", { name: "Find commits" })).toBeNull();
+  view.rerender(<GraphPane {...props} shortcuts />);
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  expect(screen.getByRole("searchbox", { name: "Find commits" })).toBeInTheDocument();
+});

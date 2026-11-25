@@ -28,6 +28,8 @@ interface Props {
   onFilterChange?: (filter: GraphFilter) => void;
   /** The working-copy row pinned above the list; absent when there is no working copy to show. */
   wip?: { label: string; selected: boolean; onSelect: () => void } | null;
+  /** False while something covers the graph (a diff): ⌘F must not open the hidden find bar. Default true. */
+  shortcuts?: boolean;
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -39,7 +41,7 @@ export function formatTime(unix: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null }: Props) {
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null, shortcuts = true }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -314,9 +316,12 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     };
   }, [scheduleDraw]);
 
-  // Find: ⌘F opens the bar (or refocuses it).
+  // Find: ⌘F opens the bar (or refocuses it) while the graph is the visible pane.
+  const shortcutsRef = useRef(shortcuts);
+  shortcutsRef.current = shortcuts;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!shortcutsRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         findState.current.open = true;

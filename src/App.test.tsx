@@ -251,6 +251,19 @@ test("opening a working-copy file shows its diff with the WIP source and ops", a
   expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
 });
 
+test("the graph's shortcuts are off while a diff covers it", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(true);
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x", old_path: null, status: "Modified" }, false));
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(false);
+  fireEvent.click(screen.getByTestId("diff"));
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(true);
+});
+
 test("a parent link jumps through jumpTo with a fresh nonce each time", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
   render(<App />);
