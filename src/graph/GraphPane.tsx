@@ -2,8 +2,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { graphFind, graphOpen, graphRowOf, graphRows, graphSetFilter, reportPerf } from "../api";
 import { useVirtualRows } from "../lib/useVirtualRows";
-import { showContextMenu } from "../menu";
-import type { GraphFilter, GraphSummary } from "../types";
+import { showContextMenu, type MenuEntry } from "../menu";
+import type { GraphFilter, GraphRow, GraphSummary } from "../types";
 import { FilterChip, isFiltered } from "./FilterChip";
 import { FindBar, isMatch } from "./FindBar";
 import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
@@ -30,6 +30,8 @@ interface Props {
   wip?: { label: string; selected: boolean; onSelect: () => void } | null;
   /** False while something covers the graph (a diff): ⌘F must not open the hidden find bar. Default true. */
   shortcuts?: boolean;
+  /** The right-click menu of a commit row. Default: `Copy commit SHA`. */
+  rowMenu?: (row: GraphRow) => MenuEntry[];
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -41,7 +43,7 @@ export function formatTime(unix: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null, shortcuts = true }: Props) {
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null, shortcuts = true, rowMenu }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -381,11 +383,13 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     select(Math.max(0, Math.min(len - 1, next)));
   };
 
-  const onRowMenu = (e: React.MouseEvent, sha: string) => {
+  const onRowMenu = (e: React.MouseEvent, row: GraphRow) => {
     e.preventDefault();
-    showContextMenu([
-      { label: "Copy commit SHA", action: () => void writeText(sha).catch((err) => setError(message(err))) },
-    ]).catch((err) => setError(message(err)));
+    showContextMenu(
+      rowMenu
+        ? rowMenu(row)
+        : [{ label: "Copy commit SHA", action: () => void writeText(row.sha).catch((err) => setError(message(err))) }],
+    ).catch((err) => setError(message(err)));
   };
 
   const status = matches === null ? "" : matches.length === 0 ? "No matches" : `${matchIdx + 1} of ${matches.length}`;
@@ -409,7 +413,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
         className={`graph-row${selected ? " selected" : ""}${match ? " match" : ""}${row.is_head ? " head" : ""}`}
         style={{ top: r * ROW_HEIGHT }}
         onClick={() => select(r)}
-        onContextMenu={(e) => onRowMenu(e, row.sha)}
+        onContextMenu={(e) => onRowMenu(e, row)}
       >
         <span className="c-refs">
           <RefPills refs={row.refs} />

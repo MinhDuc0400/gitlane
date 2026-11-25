@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { GraphFilter, GraphSummary } from "../types";
+import type { MenuEntry } from "../menu";
+import type { GraphFilter, GraphRow, GraphSummary } from "../types";
 import { fakePage, fakeRow } from "./testRows";
 
 vi.mock("../api", () => ({
@@ -116,7 +117,8 @@ function serve(len: number, filter = noFilter) {
 type Jump = { sha: string; nonce: number } | null;
 
 /** Holds the selection like App does, so ↑/↓ see the updated `selectedSha`. */
-function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {} }: {
+function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {}, rowMenu }: {
+  rowMenu?: (row: GraphRow) => MenuEntry[];
   onSelect: (sha: string | null) => void;
   jumpTo?: Jump;
   onJumpMissing?: (sha: string) => void;
@@ -132,6 +134,7 @@ function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {} }: {
       }}
       jumpTo={jumpTo}
       onJumpMissing={onJumpMissing}
+      rowMenu={rowMenu}
     />
   );
 }
@@ -326,8 +329,18 @@ test("right_click_offers_copy_commit_sha", async () => {
   expect(showContextMenu).toHaveBeenCalledTimes(1);
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Copy commit SHA"]);
-  items[0].action();
+  items[0].action!();
   expect(writeText).toHaveBeenCalledWith(fakeRow(1).sha);
+});
+
+test("rowMenu_is_used_on_right_click", async () => {
+  serve(10);
+  const rowMenu = vi.fn((row: GraphRow): MenuEntry[] => [{ label: `menu for ${row.summary}`, action: () => {} }]);
+  render(<Harness onSelect={() => {}} rowMenu={rowMenu} />);
+  await screen.findByText("commit 1");
+  fireEvent.contextMenu(option(1));
+  expect(rowMenu).toHaveBeenCalledWith(expect.objectContaining({ sha: fakeRow(1).sha }));
+  expect(vi.mocked(showContextMenu).mock.calls[0][0].map((i) => i.label)).toEqual(["menu for commit 1"]);
 });
 
 test("jump_to_scrolls_and_selects", async () => {

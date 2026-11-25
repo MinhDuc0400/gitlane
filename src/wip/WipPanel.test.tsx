@@ -85,7 +85,7 @@ test("discard runs only after the confirmation resolves true", async () => {
   const discard = async () => {
     fireEvent.contextMenu(screen.getByTitle("a.ts"));
     const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
-    items.find((i) => i.label === "Discard changes…")!.action();
+    items.find((i) => i.label === "Discard changes…")!.action!();
   };
   await discard();
   await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
@@ -114,7 +114,7 @@ test("the context menu offers editor, Finder, copy path, and discard only for un
   expect(labels(0)).toEqual(["Open in editor", "Reveal in Finder", "Copy path", "Discard changes…"]);
   fireEvent.contextMenu(screen.getByTitle("s.ts"));
   expect(labels(1)).toEqual(["Open in editor", "Reveal in Finder", "Copy path"]);
-  vi.mocked(showContextMenu).mock.calls[1][0][0].action();
+  vi.mocked(showContextMenu).mock.calls[1][0][0].action!();
   expect(api.openInEditor).toHaveBeenCalledWith("/repo/s.ts");
 });
 

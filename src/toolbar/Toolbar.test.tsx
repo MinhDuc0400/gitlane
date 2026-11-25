@@ -66,7 +66,7 @@ const pick = (items: MenuEntry[], label: string) =>
   act(async () => {
     const item = items.find((i) => i.label.endsWith(label));
     if (!item) throw new Error(`no item ${label} in ${items.map((i) => i.label).join(", ")}`);
-    item.action();
+    item.action!();
   });
 
 test("Push runs a streamed, non-forced push and toasts its message", async () => {

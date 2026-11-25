@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { TabsView, WorkingStatus } from "./types";
+import type { GraphRow, TabsView, WorkingStatus } from "./types";
+import type { MenuEntry } from "./menu";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), ask: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), ask: vi.fn(), save: vi.fn() }));
 const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
 const subscribers: Record<string, Set<(e?: { payload: unknown }) => void>> = {};
 vi.mock("@tauri-apps/api/event", () => ({
@@ -27,12 +28,14 @@ vi.mock("./api", () => ({
   openInEditor: vi.fn(),
   revealInFinder: vi.fn(),
   graphSetFilter: vi.fn(),
+  createPatch: vi.fn(),
   sidePanel: vi.fn(),
   runOp: vi.fn(),
   opCancel: vi.fn(),
   workingStatus: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({
   CommitDetails: (props: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }) => {
     detailsProps.push(props);
@@ -72,7 +75,7 @@ vi.mock("./sidebar/SidePanel", () => ({
 }));
 const lastSide = () => sideProps[sideProps.length - 1];
 
-const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
+const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; rowMenu?: (row: GraphRow) => MenuEntry[]; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -287,11 +290,11 @@ test("tab right-click menu opens in editor, reveals and closes", async () => {
   fireEvent.contextMenu(await screen.findByRole("tab", { name: "r" }));
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Open in editor", "Reveal in Finder", "Close tab"]);
-  items[0].action();
+  items[0].action!();
   expect(api.openInEditor).toHaveBeenCalledWith("/r");
-  items[1].action();
+  items[1].action!();
   expect(await screen.findByRole("status")).toHaveTextContent("File not found: /r");
-  items[2].action();
+  items[2].action!();
   expect(api.closeTab).toHaveBeenCalledWith("/r");
 });
 
@@ -491,4 +494,51 @@ test("a rejected push toasts a Force push… action that stays 8 s and confirms 
   } finally {
     vi.useRealTimers();
   }
+});
+
+const flushAll = () => act(async () => {});
+const done = (over: object) => ({ message: null, restore: null, open_path: null, skipped: false, ...over });
+
+test("a result with a restore point toasts an action that runs Restore { point }, and the commit menu offers it", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ restore: point }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  expect(lastPane().rowMenu!(row).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  // Any op carrying a restore point stores it; Pull is just the nearest button to drive one.
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent("Reset main done.");
+  expect(lastPane().rowMenu!(row).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({}));
+  fireEvent.click(screen.getByRole("button", { name: "Restore previous state" }));
+  await flushAll();
+  expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point });
+});
+
+test("a CreateWorktree result with open_path opens it as a tab", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.openRepoTab).mockReset().mockResolvedValue(repoTab);
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ open_path: "/wt" }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().rowMenu).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  vi.mocked(ask).mockReset();
+  const items = lastPane().rowMenu!(row);
+  const wt = items.find((i) => i.label === "Create worktree from this commit…")!;
+  wt.action!();
+  await flushAll();
+  // The prompt is the real modal here: fill and submit it.
+  fireEvent.click(await screen.findByRole("button", { name: "Create" }));
+  await flushAll();
+  expect(api.openRepoTab).toHaveBeenCalledWith("/wt");
 });

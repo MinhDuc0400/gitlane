@@ -42,7 +42,7 @@ beforeEach(() => {
 const find = (items: MenuEntry[], label: string) => items.find((i) => i.label === label)!;
 /** Fires a menu entry and waits for its async flow. */
 const fire = async (items: MenuEntry[], label: string) => {
-  find(items, label).action();
+  find(items, label).action!();
   await new Promise((r) => setTimeout(r, 0));
 };
 

@@ -1,8 +1,10 @@
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeTab,
+  createPatch,
   getTabs,
   graphSetFilter,
   openInEditor,
@@ -15,13 +17,15 @@ import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
 import { DiffView, type DiffSource } from "./diff/DiffView";
+import { OperationBanner } from "./banner/OperationBanner";
+import { commitMenu, patchFileName } from "./graph/commitMenu";
 import { GraphPane } from "./graph/GraphPane";
 import { isFiltered } from "./graph/FilterChip";
 import { confirmAction } from "./dialogs/confirm";
 import { usePrompt } from "./dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "./menu";
 import { OpPanel } from "./ops/OpPanel";
-import { useOps } from "./ops/useOps";
+import { useOps, type RunOp } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
 import {
   checkoutLocal,
@@ -36,7 +40,7 @@ import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
+import type { GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -141,7 +145,30 @@ export default function App() {
   const root = current?.repo?.root ?? null;
 
   // Every write runs through here, one at a time; failures show git's error in the banner.
-  const ops = useOps(root, setError);
+  const rawOps = useOps(root, setError);
+  const rawRun = rawOps.run;
+
+  // The newest restore point per repo; one is valid only while HEAD is still where the op left it
+  // (the commit menu checks that, and core refuses otherwise).
+  const [restorePoints, setRestorePoints] = useState<Record<string, RestorePoint>>({});
+  const trackedRun = useCallback<RunOp>(
+    async (op, opts) => {
+      const out = await rawRun(op, opts);
+      if (!out.ok) return out;
+      const { restore, open_path } = out.result;
+      if (restore && root !== null && op.kind !== "Restore") {
+        setRestorePoints((m) => ({ ...m, [root]: restore }));
+        toast(`${restore.label} done.`, {
+          label: "Restore previous state",
+          run: () => void rawRun({ kind: "Restore", point: restore }, { stream: false }),
+        });
+      }
+      if (open_path) void run(() => openRepoTab(open_path));
+      return out;
+    },
+    [rawRun, root, toast, run],
+  );
+  const ops = { ...rawOps, run: trackedRun };
 
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
   // side panel. The graph follows the same event itself; other tabs are current on activation.
@@ -232,6 +259,33 @@ export default function App() {
   const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
   const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
 
+  const savePatch = async (sha: string, summary: string) => {
+    if (!root) return;
+    try {
+      const dest = await save({
+        defaultPath: patchFileName(sha, summary),
+        filters: [{ name: "Patch", extensions: ["patch"] }],
+      });
+      if (!dest) return;
+      await createPatch(root, sha, dest);
+      toast("Patch saved.");
+    } catch (e) {
+      toast(message(e));
+    }
+  };
+  const rowMenu = (row: GraphRow) =>
+    commitMenu(row, {
+      root: root ?? "",
+      status: wipStatus,
+      restore: root !== null ? (restorePoints[root] ?? null) : null,
+      run: ops.run,
+      prompt,
+      confirm: confirmAction,
+      toast,
+      savePatch,
+      copy: (text) => void writeText(text).catch((e) => toast(message(e))),
+    });
+
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
     const report = (p: Promise<unknown>) => p.catch((e) => toast(message(e)));
@@ -253,6 +307,16 @@ export default function App() {
         onContextMenu={onTabMenu}
       />
       {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} stashes={side.data?.stashes ?? []} prompt={prompt} />}
+      {root && wipStatus?.operation && (
+        <OperationBanner
+          op={wipStatus.operation}
+          conflicted={wipStatus.conflicted.length}
+          busy={ops.busy}
+          onContinue={() => void ops.run({ kind: "Continue" }, { stream: true, label: "Continue" })}
+          onSkip={() => void ops.run({ kind: "Skip" }, { stream: true, label: "Skip" })}
+          onAbort={() => void ops.run({ kind: "Abort" }, { stream: false })}
+        />
+      )}
       {error && (
         <div className="banner" role="alert">
           <span>{error}</span>
@@ -298,6 +362,7 @@ export default function App() {
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
                   shortcuts={!diff}
+                  rowMenu={rowMenu}
                 />
               </div>
               {diff && diffSource && (
