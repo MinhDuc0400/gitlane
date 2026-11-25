@@ -35,7 +35,7 @@ a Helper at 195.2 MB, the main process at 158.5 MB).
 
 ## Phase 1
 
-Date: 2026-11-25. Git sha of the first ("before fix") measurements: db59e24 (generator/script changes at ae0964a plus these docs); the "after fix" runs are at the commit that contains the pack prefetch (see the Fix round 1 section). Release build: `pnpm tauri build`, which compiled `target/release/gitlane` but then failed in the unrelated DMG step (Finder AppleScript timeout); the measured binary is that release executable (no bundle). Settle 60 s, fresh `GITLANE_DATA_DIR` per run, three runs per repo. Sizes are MiB. `first_paint` is the `GITLANE_PERF first_paint=<ms>` line the app printed.
+Date: 2026-11-25. Git sha of the first ("before fix") measurements: db59e24 (generator/script changes at ae0964a plus these docs); the "after fix" runs are at a66ea82 (see the Fix round 1 section). Release build: `pnpm tauri build`, which compiled `target/release/gitlane` but then failed in the unrelated DMG step (Finder AppleScript timeout); the measured binary is that release executable (no bundle). Settle 60 s, fresh `GITLANE_DATA_DIR` per run, three runs per repo. Sizes are MiB. `first_paint` is the `GITLANE_PERF first_paint=<ms>` line the app printed.
 
 The 100k fixture `~/code/.gitlane-fixtures/synthetic-100k` was regenerated with the updated generator (default options, `commits=100000`, `merges=35000`, 600 remote branches).
 
@@ -93,7 +93,7 @@ Root cause (measured with temporary timers, since removed). first_paint was bimo
 
 Fix: `prefetch_packs` in `crates/gitlane-core/src/index.rs` reads the repo's pack files (.idx/.pack, at most 512 MiB in total) sequentially before the walk, so the walk finds them in the page cache instead of faulting them in page by page. Best effort; read errors are ignored. The perf test now does one untimed warm-up load, so it guards the warm in-process cost; cold first paint is guarded by these app measurements.
 
-Final measurements (release build `pnpm tauri build --no-bundle`, settle 60 s, sha: HEAD after the commit that adds the prefetch; working tree equals that commit):
+Final measurements (release build `pnpm tauri build --no-bundle`, settle 60 s, sha: a66ea82; the binary was built from the working tree just before that commit, whose code is identical (the commit only adds docs and the report on top)):
 
 | repo / run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint |
 |---|---|---|---|---|---|---|---|
@@ -101,7 +101,7 @@ Final measurements (release build `pnpm tauri build --no-bundle`, settle 60 s, s
 | team-repo 2 | 84.1 (130.5) | 26.1 (28.4) | 15.0 (78.9) | 6.3 (7.4) | **131.5** | 245.1 | 147 ms |
 | team-repo 3 | 83.2 (131.2) | 26.0 (27.9) | 9.7 (82.8) | 6.4 (7.7) | **125.2** | 249.6 | 171 ms |
 | 100k 1 | 81.1 (132.6) | 40.4 (56.8) | 16.0 (87.4) | 6.2 (7.7) | **143.7** | 284.5 | 437 ms |
-| 100k 2 | 81.3 (131.6) | 40.5 (57.6) | 15.5 (78.7) | 6.3 + 5.4 | **149.0** | 282.3 | 360 ms |
+| 100k 2 | 81.3 (131.6) | 40.5 (57.6) | 15.5 (78.7) | 6.3 (7.4) + 5.4 (6.9) (two processes) | **149.0** | 282.3 | 360 ms |
 | 100k 3 | 81.3 (132.8) | 42.6 (55.1) | 15.8 (90.3) | 6.5 (7.7) | **146.1** | 286.0 | 372 ms |
 
 (An intermediate run of the unfixed build, settle 60, gave 918, 944 and 1035 ms on 100k, confirming the miss was reproducible.)
