@@ -14,6 +14,7 @@ export function totalsFromFootprintJson(json) {
   });
 }
 
+// Sizes are MiB (1048576 bytes); the names keep the historical "MB" spelling.
 const toMB = (bytes) => Math.round((bytes / 1048576) * 10) / 10;
 
 export function sumMB(rows) {

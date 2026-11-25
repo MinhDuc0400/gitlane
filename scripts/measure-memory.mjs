@@ -95,15 +95,15 @@ function report(label, rows, targetPids) {
   }
   if (rows.length === 0) fail(`no processes measured for ${label}`);
   console.log(`\n${label}`);
-  console.log("pid".padEnd(8) + "name".padEnd(48) + "MB".padStart(10) + "PEAK MB".padStart(10));
+  console.log("pid".padEnd(8) + "name".padEnd(48) + "MiB".padStart(10) + "PEAK MiB".padStart(10));
   for (const r of [...rows].sort((a, b) => b.bytes - a.bytes)) {
     console.log(
       String(r.pid).padEnd(8) + r.name.slice(0, 46).padEnd(48) + (r.bytes / 1048576).toFixed(1).padStart(10) +
         (r.peakBytes / 1048576).toFixed(1).padStart(10),
     );
   }
-  console.log(`TOTAL ${sumMB(rows)} MB (${rows.length} processes)`);
-  console.log(`PEAK TOTAL ${sumPeakMB(rows)} MB (upper bound: sum of per-process peaks, which may not coincide)`);
+  console.log(`TOTAL ${sumMB(rows)} MiB (${rows.length} processes)`);
+  console.log(`PEAK TOTAL ${sumPeakMB(rows)} MiB (upper bound: sum of per-process peaks, which may not coincide)`);
 }
 
 async function runGitlane(opts) {
@@ -117,7 +117,19 @@ async function runGitlane(opts) {
   const launchedAt = Date.now();
   const child = spawn(binary, [repo], {
     env: { ...process.env, GITLANE_DATA_DIR: dataDir },
-    stdio: "ignore",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  // The app prints `GITLANE_PERF <name>=<ms>` lines to stdout; keep them for the report.
+  const perfLines = [];
+  let pending = "";
+  child.stdout.on("data", (chunk) => {
+    pending += chunk;
+    const lines = pending.split("\n");
+    pending = lines.pop();
+    for (const line of lines) if (line.startsWith("GITLANE_PERF ")) perfLines.push(line.trimEnd());
+  });
+  child.stdout.on("end", () => {
+    if (pending.startsWith("GITLANE_PERF ")) perfLines.push(pending.trimEnd());
   });
   let exited = false;
   child.on("exit", () => (exited = true));
@@ -128,7 +140,14 @@ async function runGitlane(opts) {
       reject(new Fail(`could not launch ${binary}: ${e.message}`));
     });
     for (const sig of ["SIGINT", "SIGTERM"]) {
-      process.once(sig, () => reject(new Fail(`interrupted by ${sig}`)));
+      process.once(sig, () => {
+        reject(new Fail(`interrupted by ${sig}`));
+        // A second signal means "now": kill the app and leave without waiting.
+        process.once(sig, () => {
+          child.kill("SIGKILL");
+          process.exit(130);
+        });
+      });
     }
   });
   interrupt.catch(() => {});
@@ -138,7 +157,13 @@ async function runGitlane(opts) {
     console.error(
       "warning: other apps starting WebKit views during the settle window could be miscounted.",
     );
-    await Promise.race([sleep(opts.settle * 1000), interrupt]);
+    let settleTimer;
+    const settled = new Promise((r) => (settleTimer = setTimeout(r, opts.settle * 1000)));
+    try {
+      await Promise.race([settled, interrupt]);
+    } finally {
+      clearTimeout(settleTimer);
+    }
     if (exited) fail("app exited before measurement");
 
     const procs = listProcesses();
@@ -151,6 +176,7 @@ async function runGitlane(opts) {
     const pids = targets.map((p) => p.pid);
     if (pids.length === 0) fail("no target processes found");
     report(`Gitlane on ${repo}`, measure(pids), pids);
+    console.log(perfLines.length ? perfLines.join("\n") : "no GITLANE_PERF lines seen");
   } finally {
     if (!exited) {
       child.kill("SIGTERM");

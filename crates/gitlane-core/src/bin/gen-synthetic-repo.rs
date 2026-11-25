@@ -5,6 +5,7 @@
 //!
 //! Writes one `git fast-import` stream. Standalone: calls `git` directly.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -67,7 +68,14 @@ struct OpenBranch {
     made: usize,
     target: usize,
     synced: usize,
+    /// Files this branch changed since it left main, with their latest content.
+    files: BTreeMap<String, String>,
+    /// How much of the main change log was already merged into this branch.
+    main_seen: usize,
 }
+
+/// A file change: (path, content).
+type Edit = (String, String);
 
 const EPOCH: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 const IDENT: &str = "Gitlane Synth <synth@example.com>";
@@ -112,7 +120,8 @@ impl<W: Write> Stream<W> {
         parents: &[usize],
         msg: &str,
         edit_files: bool,
-    ) -> io::Result<usize> {
+        carried: &[Edit],
+    ) -> io::Result<(usize, Vec<Edit>)> {
         let mark = self.next_mark;
         self.next_mark += 1;
         self.time += 1 + self.rng.below(600) as u64;
@@ -128,6 +137,11 @@ impl<W: Write> Stream<W> {
         for p in parents.iter().skip(1) {
             writeln!(self.w, "merge :{p}")?;
         }
+        let mut edits: Vec<Edit> = Vec::new();
+        for (path, content) in carried {
+            writeln!(self.w, "M 100644 inline {path}\ndata {}\n{}", content.len(), content)?;
+            edits.push((path.clone(), content.clone()));
+        }
         if edit_files {
             let nfiles = 1 + self.rng.below(3);
             for _ in 0..nfiles {
@@ -140,17 +154,13 @@ impl<W: Write> Stream<W> {
                         self.rng.below(1_000_000)
                     ));
                 }
-                writeln!(
-                    self.w,
-                    "M 100644 inline src/d{}/file_{n}.txt\ndata {}\n{}",
-                    n % 50,
-                    content.len(),
-                    content
-                )?;
+                let path = format!("src/d{}/file_{n}.txt", n % 50);
+                writeln!(self.w, "M 100644 inline {path}\ndata {}\n{}", content.len(), content)?;
+                edits.push((path, content));
             }
         }
         writeln!(self.w)?;
-        Ok(mark)
+        Ok((mark, edits))
     }
 }
 
@@ -186,7 +196,10 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
     let mut open: Vec<OpenBranch> = Vec::new();
     let mut merged: Vec<(String, usize)> = Vec::new();
 
-    let mut main_tip = s.commit("refs/heads/main", &[], "root commit\n", true)?;
+    // Every change that landed on main, in order (sync merges replay the part a branch lacks).
+    let mut main_log: Vec<Edit> = Vec::new();
+    let (mut main_tip, e) = s.commit("refs/heads/main", &[], "root commit\n", true, &[])?;
+    main_log.extend(e);
     commits += 1;
     let mut max_open = 0usize;
     let mut max_closed_len = 0usize;
@@ -214,15 +227,28 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
             };
             let name = format!("feature/b{branch_id}");
             branch_id += 1;
-            let tip = s.commit(TMP_REF, &[main_tip], &format!("{name}: change 1\n"), true)?;
-            open.push(OpenBranch { name, tip, made: 1, target, synced: main_tip });
+            let (tip, e) =
+                s.commit(TMP_REF, &[main_tip], &format!("{name}: change 1\n"), true, &[])?;
+            open.push(OpenBranch {
+                name,
+                tip,
+                made: 1,
+                target,
+                synced: main_tip,
+                files: e.into_iter().collect(),
+                main_seen: main_log.len(),
+            });
             max_open = max_open.max(open.len());
         } else if behind && !finished.is_empty() && (r < 50 || syncable.is_empty()) {
             // PR merge: branch -> main, closing the branch.
             let i = finished[s.rng.below(finished.len())];
             let b = open.swap_remove(i);
             let msg = format!("Merge branch '{}'\n", b.name);
-            main_tip = s.commit("refs/heads/main", &[main_tip, b.tip], &msg, false)?;
+            let carried: Vec<Edit> = b.files.into_iter().collect();
+            let (tip, _) =
+                s.commit("refs/heads/main", &[main_tip, b.tip], &msg, false, &carried)?;
+            main_tip = tip;
+            main_log.extend(carried);
             merges += 1;
             max_closed_len = max_closed_len.max(b.made);
             merged.push((b.name, b.tip));
@@ -231,18 +257,27 @@ pub fn generate(opts: &GenOpts, git: &Path) -> io::Result<GenSummary> {
             let i = syncable[s.rng.below(syncable.len())];
             let b = &mut open[i];
             let msg = format!("Merge main into '{}'\n", b.name);
-            b.tip = s.commit(TMP_REF, &[b.tip, main_tip], &msg, false)?;
+            let incoming: BTreeMap<String, String> =
+                main_log[b.main_seen..].iter().cloned().collect();
+            let carried: Vec<Edit> = incoming.into_iter().collect();
+            b.tip = s.commit(TMP_REF, &[b.tip, main_tip], &msg, false, &carried)?.0;
+            b.files.extend(carried);
+            b.main_seen = main_log.len();
             b.synced = main_tip;
             merges += 1;
         } else if r < 15 || unfinished.is_empty() {
             let msg = format!("main: change {commits}\n");
-            main_tip = s.commit("refs/heads/main", &[main_tip], &msg, true)?;
+            let (tip, e) = s.commit("refs/heads/main", &[main_tip], &msg, true, &[])?;
+            main_tip = tip;
+            main_log.extend(e);
         } else {
             let i = unfinished[s.rng.below(unfinished.len())];
             let b = &mut open[i];
             b.made += 1;
             let msg = format!("{}: change {}\n", b.name, b.made);
-            b.tip = s.commit(TMP_REF, &[b.tip], &msg, true)?;
+            let (tip, e) = s.commit(TMP_REF, &[b.tip], &msg, true, &[])?;
+            b.tip = tip;
+            b.files.extend(e);
         }
         commits += 1;
     }
@@ -399,6 +434,31 @@ mod tests {
             git_out(&repo, &["rev-parse", "main"]),
             git_out(&tmp2.path().join("repo"), &["rev-parse", "main"])
         );
+    }
+
+    #[test]
+    fn merges_change_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = GenOpts {
+            out: tmp.path().join("repo"),
+            commits: 500,
+            branches: 20,
+            seed: 7,
+            ..GenOpts::default()
+        };
+        generate(&opts, Path::new("git")).unwrap();
+        let repo = tmp.path().join("repo");
+        let merges = git_out(&repo, &["rev-list", "--all", "--merges"]);
+        let (mut total, mut changed) = (0, 0);
+        for m in merges.lines() {
+            total += 1;
+            let first_parent = format!("{m}^1");
+            if !git_out(&repo, &["diff-tree", "--name-only", "-r", &first_parent, m]).is_empty() {
+                changed += 1;
+            }
+        }
+        assert!(total > 0);
+        assert!(changed * 10 >= total * 9, "{changed} of {total} merges change the tree");
     }
 
     #[test]
