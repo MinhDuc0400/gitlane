@@ -184,15 +184,28 @@ fn get_hunk(fp: &FilePatch, hunk: usize) -> Result<&RawHunk, String> {
     fp.hunks.get(hunk).ok_or_else(|| format!("The diff has no hunk {hunk}"))
 }
 
-/// Header plus one hunk, unchanged.
+/// The file header for a hunk or lines patch: everything but `old mode` / `new mode`, so
+/// one hunk never stages, unstages or discards a mode change (that moves only with the
+/// whole file). Git prints the `index` line without a mode when the mode changes, which
+/// `git apply` accepts on its own, keeping the file's current mode.
+fn cut_header(fp: &FilePatch) -> Vec<u8> {
+    fp.header
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|l| !l.starts_with(b"old mode ") && !l.starts_with(b"new mode "))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// Header (without mode lines) plus one hunk, unchanged.
 pub fn hunk_patch(fp: &FilePatch, hunk: usize) -> Result<Vec<u8>, String> {
     let h = get_hunk(fp, hunk)?;
-    let mut out = fp.header.clone();
+    let mut out = cut_header(fp);
     out.extend(hunk_bytes(h));
     Ok(out)
 }
 
-/// Header plus one hunk reduced to the `selected` lines (indices into `RawHunk.lines`).
+/// Header (without mode lines) plus one hunk reduced to the `selected` lines (indices into `RawHunk.lines`).
 /// Forward: unselected additions are dropped, unselected deletions become context.
 /// Reverse (applied with `-R`): unselected deletions are dropped, unselected additions
 /// become context.
@@ -223,7 +236,7 @@ pub fn lines_patch(fp: &FilePatch, hunk: usize, selected: &[u32], dir: Direction
         }
     }
     let cut = RawHunk { old_start: h.old_start, new_start: h.new_start, section: h.section.clone(), lines };
-    let mut out = fp.header.clone();
+    let mut out = cut_header(fp);
     out.extend(hunk_bytes(&cut));
     Ok(out)
 }
@@ -339,6 +352,20 @@ mod tests {
             with_header(b"@@ -10 +10 @@ fn main()\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n")
         );
         assert!(hunk_patch(&fp, 2).is_err());
+    }
+
+    #[test]
+    fn mode_lines_are_dropped_from_cut_patches() {
+        let input = b"diff --git a/s.sh b/s.sh\nold mode 100644\nnew mode 100755\nindex 1111111..2222222\n--- a/s.sh\n+++ b/s.sh\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n".to_vec();
+        let fp = split_file_patch(&input).unwrap();
+        let want_hdr: &[u8] = b"diff --git a/s.sh b/s.sh\nindex 1111111..2222222\n--- a/s.sh\n+++ b/s.sh\n";
+        assert_eq!(hunk_patch(&fp, 0).unwrap(), [want_hdr, b"@@ -1,2 +1,2 @@\n a\n-b\n+B\n"].concat());
+        assert_eq!(
+            lines_patch(&fp, 0, &[1, 2], Direction::Forward).unwrap(),
+            [want_hdr, b"@@ -1,2 +1,2 @@\n a\n-b\n+B\n"].concat()
+        );
+        // The split itself keeps every byte.
+        assert!(fp.header.windows(9).any(|w| w == b"old mode "));
     }
 
     #[test]

@@ -711,6 +711,65 @@ mod staging_tests {
         assert_eq!(index(&r, "f.txt"), thirty(&[]).as_bytes());
     }
 
+    fn index_mode(r: &TestRepo, path: &str) -> String {
+        r.git(&["ls-files", "-s", "--", path]).split(' ').next().unwrap_or_default().to_string()
+    }
+
+    fn executable(r: &TestRepo, path: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(r.path().join(path)).unwrap().permissions().mode() & 0o111 != 0
+    }
+
+    fn chmod_x(r: &TestRepo, path: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.path().join(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn hunk_stage_leaves_mode_change_unstaged() {
+        let r = TestRepo::new();
+        r.commit("base", &[("s.sh", &thirty(&[]))]);
+        r.write(&[("s.sh", &thirty(&[(2, "L2"), (28, "L28")]))]);
+        chmod_x(&r, "s.sh");
+        assert!(String::from_utf8_lossy(&file_patch_bytes(&rn(), r.path(), "s.sh", false).unwrap())
+            .contains("new mode 100755"));
+        act(&r, PatchAction::Stage, "s.sh", 0, None).unwrap();
+        assert_eq!(index(&r, "s.sh"), thirty(&[(2, "L2")]).as_bytes());
+        assert_eq!(index_mode(&r, "s.sh"), "100644");
+        act(&r, PatchAction::Stage, "s.sh", 0, Some(&[3, 4])).unwrap();
+        assert_eq!(index(&r, "s.sh"), thirty(&[(2, "L2"), (28, "L28")]).as_bytes());
+        assert_eq!(index_mode(&r, "s.sh"), "100644");
+        assert!(executable(&r, "s.sh"));
+
+        // Unstaging a hunk of a staged mode change leaves the staged mode alone.
+        r.git(&["add", "s.sh"]);
+        assert_eq!(index_mode(&r, "s.sh"), "100755");
+        act(&r, PatchAction::Unstage, "s.sh", 1, None).unwrap();
+        assert_eq!(index(&r, "s.sh"), thirty(&[(2, "L2")]).as_bytes());
+        assert_eq!(index_mode(&r, "s.sh"), "100755");
+        // Whole-file unstage still moves the mode.
+        unstage_files(&rn(), r.path(), &s(&["s.sh"])).unwrap();
+        assert_eq!(index_mode(&r, "s.sh"), "100644");
+    }
+
+    #[test]
+    fn discard_hunk_keeps_exec_bit() {
+        let r = TestRepo::new();
+        r.commit("base", &[("s.sh", &thirty(&[]))]);
+        r.write(&[("s.sh", &thirty(&[(2, "L2"), (28, "L28")]))]);
+        chmod_x(&r, "s.sh");
+        act(&r, PatchAction::Discard, "s.sh", 1, None).unwrap();
+        assert_eq!(wt(&r, "s.sh"), thirty(&[(2, "L2")]).as_bytes());
+        assert!(executable(&r, "s.sh"));
+        act(&r, PatchAction::Discard, "s.sh", 0, Some(&[1, 2])).unwrap();
+        assert_eq!(wt(&r, "s.sh"), thirty(&[]).as_bytes());
+        assert!(executable(&r, "s.sh"));
+        assert_eq!(index_mode(&r, "s.sh"), "100644");
+        // Whole-file discard still reverts the mode.
+        discard_files(&rn(), r.path(), &s(&["s.sh"])).unwrap();
+        assert!(!executable(&r, "s.sh"));
+    }
+
     #[test]
     fn stage_lines_with_hostile_config() {
         let r = TestRepo::new();
