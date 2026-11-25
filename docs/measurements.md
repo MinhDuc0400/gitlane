@@ -104,6 +104,18 @@ Final measurements (release build `pnpm tauri build --no-bundle`, settle 60 s, s
 | 100k 2 | 81.3 (131.6) | 40.5 (57.6) | 15.5 (78.7) | 6.3 (7.4) + 5.4 (6.9) (two processes) | **149.0** | 282.3 | 360 ms |
 | 100k 3 | 81.3 (132.8) | 42.6 (55.1) | 15.8 (90.3) | 6.5 (7.7) | **146.1** | 286.0 | 372 ms |
 
+Raw output of 100k run 2 (the one with two Networking processes):
+
+```
+26712   com.apple.WebKit.WebContent                           81.3     131.6
+26709   gitlane                                               40.5      57.6
+26710   com.apple.WebKit.GPU                                  15.5      78.7
+26711   com.apple.WebKit.Networking                            6.3       7.4
+27537   com.apple.WebKit.Networking                            5.4       6.9
+TOTAL 149 MiB (5 processes)
+PEAK TOTAL 282.3 MiB
+```
+
 (An intermediate run of the unfixed build, settle 60, gave 918, 944 and 1035 ms on 100k, confirming the miss was reproducible.)
 
 | target | result |
