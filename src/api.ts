@@ -1,5 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { FindResult, GraphFilter, GraphSummary, RowsPage, TabsView } from "./types";
+import type {
+  CommitDetails,
+  FileChange,
+  FileDiff,
+  FindResult,
+  GraphFilter,
+  GraphSummary,
+  RowsPage,
+  TabsView,
+} from "./types";
 
 export const getTabs = () => invoke<TabsView>("get_tabs");
 export const openRepoTab = (path: string) => invoke<TabsView>("open_repo_tab", { path });
@@ -17,3 +26,20 @@ export const graphSetFilter = (root: string, filter: GraphFilter) =>
 export const graphRowOf = (root: string, sha: string) =>
   invoke<number | null>("graph_row_of", { root, sha });
 export const reportPerf = (name: string, ms: number) => invoke<void>("report_perf", { name, ms });
+
+export const commitDetails = (root: string, sha: string) =>
+  invoke<CommitDetails>("commit_details", { root, sha });
+/** `parent` is 1-based; null means the first parent. */
+export const commitFiles = (root: string, sha: string, parent: number | null) =>
+  invoke<FileChange[]>("commit_files", { root, sha, parent });
+export const fileDiff = (
+  root: string,
+  sha: string,
+  parent: number | null,
+  path: string,
+  oldPath: string | null,
+  ignoreWhitespace: boolean,
+  force: boolean,
+) => invoke<FileDiff>("file_diff", { root, sha, parent, path, oldPath, ignoreWhitespace, force });
+export const openInEditor = (path: string) => invoke<void>("open_in_editor", { path });
+export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });

@@ -18,11 +18,24 @@ vi.mock("./api", () => ({
   openRepoTab: vi.fn(),
   closeTab: vi.fn(),
   setActiveTab: vi.fn(),
+  openInEditor: vi.fn(),
+  revealInFinder: vi.fn(),
 }));
+vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
+vi.mock("./details/CommitDetails", () => ({
+  CommitDetails: (props: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }) => {
+    detailsProps.push(props);
+    return <div data-testid="details" />;
+  },
+}));
+vi.mock("./diff/DiffView", () => ({
+  DiffView: (props: { onClose: () => void }) => <button data-testid="diff" onClick={props.onClose} />,
+}));
+const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
 
-const graphPaneProps: { root: string; onJumpMissing: (sha: string) => void }[] = [];
+const graphPaneProps: { root: string; onJumpMissing: (sha: string) => void; onSelect: (sha: string) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
-  GraphPane: (props: { root: string; onJumpMissing: (sha: string) => void }) => {
+  GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
     return <div data-testid="graph-pane" />;
   },
@@ -32,6 +45,7 @@ const lastPane = () => graphPaneProps[graphPaneProps.length - 1];
 
 import App from "./App";
 import * as api from "./api";
+import { showContextMenu } from "./menu";
 
 afterEach(cleanup);
 
@@ -126,4 +140,66 @@ test("repo tab shows the graph layout and a missing jump target raises a toast",
   } finally {
     vi.useRealTimers();
   }
+});
+
+const repoTab: TabsView = {
+  tabs: [
+    {
+      path: "/r",
+      repo: { root: "/r", git_dir: "/r/.git", name: "r", head: { kind: "Branch", name: "main" } },
+      error: null,
+    },
+  ],
+  active: 0,
+};
+
+test("opening a file shows the diff over a still-mounted graph; closing or changing commit returns", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onSelect("a".repeat(40)));
+  const details = () => detailsProps[detailsProps.length - 1];
+  expect(details().sha).toBe("a".repeat(40));
+
+  act(() => details().onOpenFile({ path: "x" }, 2));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
+
+  fireEvent.click(screen.getByTestId("diff")); // onClose
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+
+  act(() => details().onOpenFile({ path: "x" }, null));
+  act(() => lastPane().onSelect("b".repeat(40)));
+  expect(screen.queryByTestId("diff")).toBeNull();
+});
+
+test("a parent link jumps through jumpTo with a fresh nonce each time", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onSelect("a".repeat(40)));
+  const details = () => detailsProps[detailsProps.length - 1];
+  act(() => details().onJump("p".repeat(40)));
+  expect(lastPane().jumpTo).toEqual({ sha: "p".repeat(40), nonce: 1 });
+  act(() => details().onJump("p".repeat(40)));
+  expect(lastPane().jumpTo).toEqual({ sha: "p".repeat(40), nonce: 2 });
+});
+
+test("tab right-click menu opens in editor, reveals and closes", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  vi.mocked(api.openInEditor).mockResolvedValue(undefined);
+  vi.mocked(api.revealInFinder).mockRejectedValue("File not found: /r");
+  vi.mocked(api.closeTab).mockResolvedValue({ tabs: [], active: null });
+  render(<App />);
+  fireEvent.contextMenu(await screen.findByRole("tab", { name: "r" }));
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((i) => i.label)).toEqual(["Open in editor", "Reveal in Finder", "Close tab"]);
+  items[0].action();
+  expect(api.openInEditor).toHaveBeenCalledWith("/r");
+  items[1].action();
+  expect(await screen.findByRole("status")).toHaveTextContent("File not found: /r");
+  items[2].action();
+  expect(api.closeTab).toHaveBeenCalledWith("/r");
 });

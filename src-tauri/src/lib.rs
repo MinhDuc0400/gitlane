@@ -58,6 +58,11 @@ pub fn run() {
       commands::graph_find,
       commands::graph_set_filter,
       commands::graph_row_of,
+      commands::commit_details,
+      commands::commit_files,
+      commands::file_diff,
+      commands::open_in_editor,
+      commands::reveal_in_finder,
       commands::report_perf
     ])
     .setup(|app| {

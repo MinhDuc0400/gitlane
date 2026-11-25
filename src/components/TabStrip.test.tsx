@@ -41,3 +41,12 @@ test("renders tabs, marks active, wires close and add", () => {
   fireEvent.click(screen.getByRole("button", { name: "Open repository" }));
   expect(onAdd).toHaveBeenCalled();
 });
+
+test("right-click reports the tab", () => {
+  const onContextMenu = vi.fn();
+  render(
+    <TabStrip tabs={tabs} active={0} onSelect={vi.fn()} onClose={vi.fn()} onAdd={vi.fn()} onContextMenu={onContextMenu} />,
+  );
+  fireEvent.contextMenu(screen.getByText("alpha"));
+  expect(onContextMenu).toHaveBeenCalledWith(tabs[0]);
+});

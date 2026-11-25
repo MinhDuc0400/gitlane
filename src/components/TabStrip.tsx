@@ -6,6 +6,7 @@ interface Props {
   onSelect: (path: string) => void;
   onClose: (path: string) => void;
   onAdd: () => void;
+  onContextMenu?: (tab: TabView) => void;
 }
 
 export function tabLabel(tab: TabView): string {
@@ -14,11 +15,19 @@ export function tabLabel(tab: TabView): string {
   return parts[parts.length - 1] ?? tab.path;
 }
 
-export function TabStrip({ tabs, active, onSelect, onClose, onAdd }: Props) {
+export function TabStrip({ tabs, active, onSelect, onClose, onAdd, onContextMenu }: Props) {
   return (
     <div className="tab-strip" role="tablist">
       {tabs.map((tab, i) => (
-        <div key={tab.path} className={`tab${i === active ? " active" : ""}`}>
+        <div
+          key={tab.path}
+          className={`tab${i === active ? " active" : ""}`}
+          onContextMenu={(e) => {
+            if (!onContextMenu) return;
+            e.preventDefault();
+            onContextMenu(tab);
+          }}
+        >
           <button
             role="tab"
             className="tab-label"

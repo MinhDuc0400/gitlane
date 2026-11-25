@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod diff_parse;
 pub mod env;
+pub mod external;
 pub mod git_bin;
 pub mod index;
 pub mod layout;

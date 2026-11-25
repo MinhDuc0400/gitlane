@@ -73,3 +73,55 @@ export interface FindResult {
   generation: number;
   rows: number[];
 }
+
+export interface Person {
+  name: string;
+  email: string;
+  time: number;
+}
+
+export interface CommitDetails {
+  sha: string;
+  parents: string[];
+  author: Person;
+  committer: Person;
+  message: string;
+}
+
+export type FileStatus = "Added" | "Modified" | "Deleted" | "Renamed" | "Copied" | "TypeChanged";
+
+export interface FileChange {
+  path: string;
+  old_path: string | null;
+  status: FileStatus;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export type LineKind = "Context" | "Add" | "Del";
+
+export interface DiffLine {
+  kind: LineKind;
+  old_no: number | null;
+  new_no: number | null;
+  text: string;
+  no_eol: boolean;
+}
+
+export interface Hunk {
+  header: string;
+  old_start: number;
+  old_lines: number;
+  new_start: number;
+  new_lines: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  old_path: string | null;
+  binary: boolean;
+  too_large: { lines: number; bytes: number } | null;
+  hunks: Hunk[];
+}

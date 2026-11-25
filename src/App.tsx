@@ -1,11 +1,14 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { closeTab, getTabs, openRepoTab, setActiveTab } from "./api";
+import { closeTab, getTabs, openInEditor, openRepoTab, revealInFinder, setActiveTab } from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
+import { CommitDetails } from "./details/CommitDetails";
+import { DiffView } from "./diff/DiffView";
 import { GraphPane } from "./graph/GraphPane";
-import type { TabsView } from "./types";
+import { showContextMenu } from "./menu";
+import type { FileChange, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -19,6 +22,9 @@ export default function App() {
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
   // Set by the panels of later tasks (branch list, details) to reveal a commit in the graph.
   const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
+
+  // The file whose diff replaces the graph in the centre area.
+  const [diff, setDiff] = useState<{ sha: string; parent: number | null; file: FileChange } | null>(null);
 
   const latest = useRef(0);
 
@@ -80,6 +86,25 @@ export default function App() {
     setJumpTo(null);
   }, [root]);
 
+  // A diff belongs to the selected commit.
+  useEffect(() => setDiff(null), [root, selectedSha]);
+
+  // The graph only follows `jumpTo`, so moving the selection from outside goes through it.
+  const jump = useCallback(
+    (sha: string) => setJumpTo((j) => ({ sha, nonce: (j?.nonce ?? 0) + 1 })),
+    [],
+  );
+
+  const onTabMenu = (tab: TabView) => {
+    const path = tab.repo?.root ?? tab.path;
+    const report = (p: Promise<unknown>) => p.catch((e) => toast(message(e)));
+    void showContextMenu([
+      { label: "Open in editor", action: () => void report(openInEditor(path)) },
+      { label: "Reveal in Finder", action: () => void report(revealInFinder(path)) },
+      { label: "Close tab", action: () => void run(() => closeTab(tab.path)) },
+    ]).catch((e) => toast(message(e)));
+  };
+
   return (
     <div className="app">
       <TabStrip
@@ -88,6 +113,7 @@ export default function App() {
         onSelect={(p) => void run(() => setActiveTab(p))}
         onClose={(p) => void run(() => closeTab(p))}
         onAdd={() => void onAdd()}
+        onContextMenu={onTabMenu}
       />
       {error && (
         <div className="banner" role="alert">
@@ -101,14 +127,40 @@ export default function App() {
         {root ? (
           <div className="repo-layout">
             <aside className="side-panel" aria-label="Side panel" />
-            <GraphPane
-              root={root}
-              selectedSha={selectedSha}
-              onSelect={setSelectedSha}
-              jumpTo={jumpTo}
-              onJumpMissing={() => toast("Commit is hidden by the current filter")}
-            />
-            <aside className="details-panel" aria-label="Details" />
+            <div className="centre">
+              {/* Stays mounted (just hidden) while a diff is open, so its scroll position survives. */}
+              <div className={`centre-graph${diff ? " hidden" : ""}`}>
+                <GraphPane
+                  root={root}
+                  selectedSha={selectedSha}
+                  onSelect={setSelectedSha}
+                  jumpTo={jumpTo}
+                  onJumpMissing={() => toast("Commit is hidden by the current filter")}
+                />
+              </div>
+              {diff && (
+                <DiffView
+                  key={`${diff.sha}:${diff.parent}:${diff.file.path}`}
+                  root={root}
+                  sha={diff.sha}
+                  parent={diff.parent}
+                  file={diff.file}
+                  onClose={() => setDiff(null)}
+                />
+              )}
+            </div>
+            <aside className="details-panel" aria-label="Details">
+              {selectedSha && (
+                <CommitDetails
+                  key={`${root}:${selectedSha}`}
+                  root={root}
+                  sha={selectedSha}
+                  onOpenFile={(file, parent) => setDiff({ sha: selectedSha, parent, file })}
+                  onJump={jump}
+                  onError={toast}
+                />
+              )}
+            </aside>
           </div>
         ) : current ? (
           <RepoPlaceholder tab={current} />

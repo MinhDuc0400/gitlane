@@ -1,6 +1,8 @@
 use crate::session::{FindResult, GraphSummary, RowsPage, Sessions};
 use crate::state::{apply_cli_once, apply_open, open_info, restore_failed, TabCache, TabsView};
+use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
+use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
 use gitlane_core::runner::GitRunner;
 use gitlane_core::tabs::{save_tabs, SavedTabs};
@@ -221,6 +223,72 @@ pub async fn graph_row_of(
         let session = st.sessions.get_or_open(&PathBuf::from(root))?;
         let g = session.graph.read().unwrap().clone();
         Ok(g.row_of(&sha))
+    })
+    .await
+}
+
+fn runner() -> Result<&'static GitRunner, String> {
+    RUNNER.as_ref().map_err(|e| e.clone())
+}
+
+#[tauri::command]
+pub async fn commit_details(root: String, sha: String) -> Result<CommitDetails, String> {
+    blocking(move || diff::commit_details(Path::new(&root), &sha)).await
+}
+
+/// `parent` is 1-based; `None` means the first parent (or the root commit's empty tree).
+#[tauri::command]
+pub async fn commit_files(root: String, sha: String, parent: Option<u32>) -> Result<Vec<FileChange>, String> {
+    blocking(move || {
+        diff::commit_files(runner()?, Path::new(&root), &sha, parent).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn file_diff(
+    root: String,
+    sha: String,
+    parent: Option<u32>,
+    path: String,
+    old_path: Option<String>,
+    ignore_whitespace: bool,
+    force: bool,
+) -> Result<FileDiff, String> {
+    blocking(move || {
+        let opts = DiffOptions { ignore_whitespace, force };
+        diff::file_diff(runner()?, Path::new(&root), &sha, parent, &path, old_path.as_deref(), opts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+fn existing(path: &str) -> Result<&Path, String> {
+    let p = Path::new(path);
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(format!("File not found: {path}"))
+    }
+}
+
+#[tauri::command]
+pub async fn open_in_editor(path: String) -> Result<(), String> {
+    blocking(move || {
+        let runner = runner()?;
+        let argv = editor_argv(runner.env(), existing(&path)?);
+        spawn_detached(&argv, runner.env()).map_err(|e| format!("Could not start {}: {e}", argv[0]))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reveal_in_finder(path: String) -> Result<(), String> {
+    blocking(move || {
+        let runner = runner()?;
+        let argv = reveal_argv(existing(&path)?);
+        spawn_detached(&argv, runner.env()).map_err(|e| format!("Could not start {}: {e}", argv[0]))
     })
     .await
 }

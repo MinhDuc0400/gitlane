@@ -87,6 +87,11 @@ impl GitRunner {
         GitRunner { git, env }
     }
 
+    /// The captured login-shell environment every `git` call (and spawned editor) uses.
+    pub fn env(&self) -> &Env {
+        &self.env
+    }
+
     pub fn git(&self) -> &GitBinary {
         &self.git
     }
