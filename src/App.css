@@ -159,6 +159,7 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .sp-title { display: block; width: 100%; text-align: left; padding: 4px 8px; background: none; border: 0; color: #8b909a; font: inherit; font-weight: 600; text-transform: uppercase; font-size: 11px; cursor: pointer; }
 .sp-row { display: flex; align-items: center; gap: 6px; padding: 2px 8px 2px 18px; height: 22px; white-space: nowrap; cursor: default; }
 .sp-row:hover, .sp-row:focus { background: #23262e; outline: none; }
+.sp-row.sp-drop { background: #2c3e57; outline: 1px dashed #5b8ac4; outline-offset: -1px; }
 .sp-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sp-name.head { font-weight: 700; }
 .sp-check { margin-left: -12px; color: #6cc070; }

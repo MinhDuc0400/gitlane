@@ -41,6 +41,7 @@ function setup(filter: GraphFilter = none, panelData: SidePanelData | null = dat
     onStashMenu: vi.fn(),
     onLocalOpen: vi.fn(),
     onRemoteOpen: vi.fn(),
+    onBranchDrop: vi.fn(),
     onRetry: vi.fn(),
   };
   render(<SidePanel {...props} data={panelData} error={panelError} />);
@@ -202,4 +203,46 @@ test("after a failed filter change the next click builds on the applied filter",
   await Promise.resolve();
   fireEvent.click(screen.getByRole("button", { name: "Hide old" }));
   expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: [], hidden: ["refs/heads/old"] });
+});
+
+function dragTo(from: HTMLElement, to: HTMLElement) {
+  const dataTransfer = { setData: vi.fn(), getData: vi.fn(), effectAllowed: "", dropEffect: "" };
+  fireEvent.dragStart(from, { dataTransfer });
+  fireEvent.dragOver(to, { dataTransfer });
+  fireEvent.drop(to, { dataTransfer });
+  fireEvent.dragEnd(from, { dataTransfer });
+}
+const row = (name: string) => screen.getByText(name, { selector: ".sp-name" }).closest(".sp-row") as HTMLElement;
+
+test("dragging a local row onto another reports both refs", () => {
+  const p = setup();
+  dragTo(row("feature/x"), row("main"));
+  expect(p.onBranchDrop).toHaveBeenCalledWith({ name: "feature/x", local: true }, { name: "main", local: true });
+  expect(p.onJump).not.toHaveBeenCalled();
+  expect(p.onLocalOpen).not.toHaveBeenCalled();
+});
+
+test("remote rows drag and accept drops", () => {
+  const p = setup();
+  dragTo(row("origin/other"), row("main"));
+  expect(p.onBranchDrop).toHaveBeenLastCalledWith({ name: "origin/other", local: false }, { name: "main", local: true });
+  dragTo(row("main"), row("origin/feature/x"));
+  expect(p.onBranchDrop).toHaveBeenLastCalledWith({ name: "main", local: true }, { name: "origin/feature/x", local: false });
+});
+
+test("dropping a row on itself does nothing, and the highlight clears", () => {
+  const p = setup();
+  dragTo(row("main"), row("main"));
+  expect(p.onBranchDrop).not.toHaveBeenCalled();
+  expect(document.querySelector(".sp-drop")).toBeNull();
+});
+
+test("a drag over another row highlights it", () => {
+  setup();
+  const dataTransfer = { setData: vi.fn(), effectAllowed: "", dropEffect: "" };
+  fireEvent.dragStart(row("feature/x"), { dataTransfer });
+  fireEvent.dragOver(row("main"), { dataTransfer });
+  expect(row("main").classList.contains("sp-drop")).toBe(true);
+  fireEvent.dragLeave(row("main"), { dataTransfer });
+  expect(row("main").classList.contains("sp-drop")).toBe(false);
 });

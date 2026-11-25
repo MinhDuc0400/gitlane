@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { DragRef } from "./dropMenu";
 import type { GraphFilter, LocalBranch, RemoteBranch, SidePanelData, StashEntry, TagRef } from "../types";
 
 interface Props {
@@ -20,7 +21,11 @@ interface Props {
   onStashMenu: (s: StashEntry) => void;
   onLocalOpen: (b: LocalBranch) => void;
   onRemoteOpen: (b: RemoteBranch) => void;
+  /** A branch row was dropped on another (never on itself). */
+  onBranchDrop?: (source: DragRef, target: DragRef) => void;
 }
+
+const sameRef = (a: DragRef, b: DragRef) => a.name === b.name && a.local === b.local;
 
 type Key = "local" | "remote" | "tags" | "stashes" | "worktrees";
 
@@ -93,8 +98,11 @@ export function SidePanel({
   onStashMenu,
   onLocalOpen,
   onRemoteOpen,
+  onBranchDrop,
 }: Props) {
   const [query, setQuery] = useState("");
+  const dragging = useRef<DragRef | null>(null);
+  const [over, setOver] = useState<string | null>(null);
   // Two clicks can land before the first one's new filter comes back as the prop, so each click
   // builds on the filter the previous click produced; a new prop replaces it.
   const applied = useRef(filter);
@@ -154,6 +162,37 @@ export function SidePanel({
     if (e.target === e.currentTarget && e.key === "Enter") act();
   };
 
+  /** Drag and drop props for a branch row; `id` is the row's full ref name. */
+  const dragProps = (id: string, ref: DragRef) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      dragging.current = ref;
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", ref.name);
+    },
+    onDragEnd: () => {
+      dragging.current = null;
+      setOver(null);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      const src = dragging.current;
+      if (!onBranchDrop || !src || sameRef(src, ref)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setOver(id);
+    },
+    onDragLeave: () => setOver((o) => (o === id ? null : o)),
+    onDrop: (e: React.DragEvent) => {
+      const src = dragging.current;
+      dragging.current = null;
+      setOver(null);
+      if (!onBranchDrop || !src || sameRef(src, ref)) return;
+      e.preventDefault();
+      onBranchDrop(src, ref);
+    },
+  });
+  const dropClass = (id: string) => (over === id ? " sp-drop" : "");
+
   const section = (key: Key, title: string, count: number, rows: React.ReactNode) => (
     <section className="sp-section" key={key}>
       <button className="sp-title" aria-expanded={!collapsed[key]} onClick={() => setCollapsed((c) => ({ ...c, [key]: !c[key] }))}>
@@ -182,7 +221,8 @@ export function SidePanel({
           local.map((b) => (
             <div
               key={b.full}
-              className={refClass(b.full)}
+              className={refClass(b.full) + dropClass(b.full)}
+              {...dragProps(b.full, { name: b.name, local: true })}
               tabIndex={0}
               onClick={() => onJump(b.sha)}
               onDoubleClick={() => onLocalOpen(b)}
@@ -212,7 +252,8 @@ export function SidePanel({
           remote.map((b) => (
             <div
               key={b.full}
-              className={refClass(b.full)}
+              className={refClass(b.full) + dropClass(b.full)}
+              {...dragProps(b.full, { name: b.name, local: false })}
               tabIndex={0}
               onClick={() => onJump(b.sha)}
               onDoubleClick={() => onRemoteOpen(b)}

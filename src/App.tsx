@@ -32,6 +32,7 @@ import { showContextMenu, type MenuEntry } from "./menu";
 import { useRebaseEditor } from "./rebase/RebaseEditor";
 import { OpPanel } from "./ops/OpPanel";
 import { useOps, type RunOp } from "./ops/useOps";
+import { dropMenu } from "./sidebar/dropMenu";
 import { SidePanel } from "./sidebar/SidePanel";
 import {
   checkoutLocal,
@@ -420,6 +421,7 @@ export default function App() {
                 onStashMenu={(s) => refMenu(stashMenu(s, refCtx))}
                 onLocalOpen={(b) => void checkoutLocal(b, refCtx)}
                 onRemoteOpen={(b) => void checkoutRemote(b, refCtx)}
+                onBranchDrop={(src, dst) => refMenu(dropMenu(src, dst, wipStatus?.branch ?? null, { ...refCtx, status: wipStatus }))}
               />
             </aside>
             <div className="centre">
