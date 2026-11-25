@@ -63,6 +63,7 @@ pub fn run() {
       commands::commit_details,
       commands::commit_files,
       commands::file_diff,
+      commands::create_patch,
       commands::open_in_editor,
       commands::reveal_in_finder,
       commands::run_op,

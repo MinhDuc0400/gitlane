@@ -263,7 +263,19 @@ export type Op =
   | { kind: "StashPop"; sha: string }
   | { kind: "StashDrop"; sha: string }
   | { kind: "CreateTag"; name: string; sha: string; message: string | null }
-  | { kind: "DeleteTag"; name: string };
+  | { kind: "DeleteTag"; name: string }
+  | { kind: "CheckoutDetached"; sha: string }
+  /** `path`: absolute, missing or an empty dir; a new `branch`, or detached when null. */
+  | { kind: "CreateWorktree"; path: string; sha: string; branch: string | null }
+  | { kind: "CherryPick"; sha: string }
+  | { kind: "Revert"; sha: string }
+  /** `Keep` is refused (restore only). */
+  | { kind: "Reset"; sha: string; mode: ResetMode }
+  /** Continue / skip / abort the merge, rebase, cherry-pick or revert in progress. */
+  | { kind: "Continue" }
+  | { kind: "Skip" }
+  | { kind: "Abort" }
+  | { kind: "Restore"; point: RestorePoint };
 
 export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
 

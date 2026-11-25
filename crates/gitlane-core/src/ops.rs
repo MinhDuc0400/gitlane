@@ -1,6 +1,7 @@
 //! Repository operations the UI can request, as one serializable `Op` type.
 
 use crate::branch;
+use crate::history::{self, Step};
 use crate::remote::{self, PullMode};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::wip::{self, PatchAction};
@@ -56,6 +57,18 @@ pub enum Op {
     StashDrop { sha: String },
     CreateTag { name: String, sha: String, message: Option<String> },
     DeleteTag { name: String },
+    CheckoutDetached { sha: String },
+    /// `path`: absolute, and missing or an empty directory. A new `branch`, or detached when `None`.
+    CreateWorktree { path: String, sha: String, branch: Option<String> },
+    CherryPick { sha: String },
+    Revert { sha: String },
+    /// `Keep` is refused (it is only for restoring).
+    Reset { sha: String, mode: ResetMode },
+    /// Continue / skip / abort the merge, rebase, cherry-pick or revert in progress.
+    Continue,
+    Skip,
+    Abort,
+    Restore { point: RestorePoint },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +100,16 @@ impl Op {
             | Op::StashPop { .. }
             | Op::StashDrop { .. }
             | Op::CreateTag { .. }
-            | Op::DeleteTag { .. } => OpClass::Local,
+            | Op::DeleteTag { .. }
+            | Op::CheckoutDetached { .. }
+            | Op::CreateWorktree { .. }
+            | Op::CherryPick { .. }
+            | Op::Revert { .. }
+            | Op::Reset { .. }
+            | Op::Continue
+            | Op::Skip
+            | Op::Abort
+            | Op::Restore { .. } => OpClass::Local,
             Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
@@ -103,7 +125,7 @@ pub struct OpResult {
 }
 
 /// The full name of the branch HEAD points at, or `None` when detached.
-fn head_ref(runner: &GitRunner, root: &Path) -> Result<Option<String>, GitError> {
+pub(crate) fn head_ref(runner: &GitRunner, root: &Path) -> Result<Option<String>, GitError> {
     let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
     let out = runner.run_with(root, &["symbolic-ref", "-q", "HEAD"], Access::Read, &ro, None)?;
     let name = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
@@ -111,10 +133,27 @@ fn head_ref(runner: &GitRunner, root: &Path) -> Result<Option<String>, GitError>
 }
 
 /// HEAD's sha; empty on an unborn branch (where `commit --amend` then fails with git's error).
-fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
+pub(crate) fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
     let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
     let out = runner.run_with(root, &["rev-parse", "-q", "--verify", "HEAD^{commit}"], Access::Read, &ro, None)?;
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Runs `f` and returns a restore point that undoes it with `git reset --<mode> <before>`.
+/// None when HEAD was unborn (there is nothing to go back to).
+fn with_restore(
+    runner: &GitRunner,
+    root: &Path,
+    label: String,
+    mode: ResetMode,
+    f: impl FnOnce() -> Result<(), GitError>,
+) -> Result<OpResult, GitError> {
+    let before = head_sha(runner, root)?;
+    let branch = head_ref(runner, root)?;
+    f()?;
+    let after = head_sha(runner, root)?;
+    let restore = (!before.is_empty()).then_some(RestorePoint { label, before, after, branch, mode });
+    Ok(OpResult { restore, ..OpResult::default() })
 }
 
 /// Runs `op`. A failed remote op (one that talks to a remote) whose error looks like an
@@ -163,12 +202,9 @@ fn dispatch(
         }
         Op::Commit { message, amend: false } => wip::commit(runner, root, message, false, cancel, on_line)?,
         Op::Commit { message, amend: true } => {
-            let before = head_sha(runner, root)?;
-            let branch = head_ref(runner, root)?;
-            wip::commit(runner, root, message, true, cancel, on_line)?;
-            let after = head_sha(runner, root)?;
-            let restore = RestorePoint { label: "amend".into(), before, after, branch, mode: ResetMode::Soft };
-            return Ok(OpResult { restore: Some(restore), ..OpResult::default() });
+            return with_restore(runner, root, "amend".into(), ResetMode::Soft, || {
+                wip::commit(runner, root, message, true, cancel, on_line)
+            });
         }
         Op::Fetch { .. } => remote::fetch(runner, root, cancel, on_line)?,
         Op::Pull { mode } => remote::pull(runner, root, *mode, cancel, on_line)?,
@@ -199,6 +235,36 @@ fn dispatch(
         Op::StashDrop { sha } => branch::stash_drop(runner, root, sha)?,
         Op::CreateTag { name, sha, message } => branch::create_tag(runner, root, name, sha, message.as_deref())?,
         Op::DeleteTag { name } => branch::delete_tag(runner, root, name)?,
+        Op::CheckoutDetached { sha } => history::checkout_detached(runner, root, sha)?,
+        Op::CreateWorktree { path, sha, branch: b } => {
+            history::create_worktree(runner, root, path, sha, b.as_deref())?;
+            return Ok(OpResult { open_path: Some(path.clone()), ..OpResult::default() });
+        }
+        Op::CherryPick { sha } => {
+            let label = format!("cherry-pick of {}", history::short(sha));
+            return with_restore(runner, root, label, ResetMode::Keep, || {
+                history::cherry_pick(runner, root, sha, on_line)
+            });
+        }
+        Op::Revert { sha } => {
+            let label = format!("revert of {}", history::short(sha));
+            return with_restore(runner, root, label, ResetMode::Keep, || {
+                history::revert(runner, root, sha, on_line)
+            });
+        }
+        Op::Reset { sha, mode } => {
+            // A hard reset is undone with --keep, which refuses to clobber uncommitted work.
+            let undo = if *mode == ResetMode::Hard { ResetMode::Keep } else { *mode };
+            let label = format!("reset to {}", history::short(sha));
+            return with_restore(runner, root, label, undo, || history::reset(runner, root, sha, *mode));
+        }
+        Op::Continue => history::step_operation(runner, root, Step::Continue, cancel, on_line)?,
+        Op::Skip => history::step_operation(runner, root, Step::Skip, cancel, on_line)?,
+        Op::Abort => history::step_operation(runner, root, Step::Abort, cancel, on_line)?,
+        Op::Restore { point } => {
+            let message = history::restore(runner, root, point)?;
+            return Ok(OpResult { message: Some(message), ..OpResult::default() });
+        }
     }
     Ok(OpResult::default())
 }

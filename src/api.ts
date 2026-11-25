@@ -49,6 +49,9 @@ export const fileDiff = (
 ) => invoke<FileDiff>("file_diff", { root, sha, parent, path, oldPath, ignoreWhitespace, force });
 export const openInEditor = (path: string) => invoke<void>("open_in_editor", { path });
 export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });
+/** Writes the commit's patch (`git format-patch`) to `dest`, an absolute file path. */
+export const createPatch = (root: string, sha: string, dest: string) =>
+  invoke<void>("create_patch", { root, sha, dest });
 
 /** Every write to a repo. `opId` names the op for `opCancel` and its `op-output` events. */
 export const runOp = (root: string, opId: number, op: Op) => invoke<OpResult>("run_op", { root, opId, op });

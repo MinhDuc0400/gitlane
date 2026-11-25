@@ -4,6 +4,7 @@ use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff}
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
+use gitlane_core::history;
 use gitlane_core::ops::{self, Op, OpClass, OpResult};
 use gitlane_core::refs::{self, SidePanelData};
 use gitlane_core::runner::{CancelToken, GitError, GitRunner, StreamLine};
@@ -441,6 +442,21 @@ pub async fn reveal_in_finder(path: String) -> Result<(), String> {
     .await
 }
 
+/// Writes the commit's patch to `dest` (from the save dialog). The repo itself is untouched,
+/// so this does not go through `write_op`.
+fn write_patch(runner: &GitRunner, root: &Path, sha: &str, dest: &str) -> Result<(), String> {
+    if !Path::new(dest).is_absolute() || dest.ends_with('/') {
+        return Err(format!("Invalid patch file path: {dest}"));
+    }
+    let bytes = history::format_patch(runner, root, sha).map_err(|e| e.to_string())?;
+    std::fs::write(dest, bytes).map_err(|e| format!("Could not write {dest}: {e}"))
+}
+
+#[tauri::command]
+pub async fn create_patch(root: String, sha: String, dest: String) -> Result<(), String> {
+    blocking(move || write_patch(runner()?, Path::new(&root), &sha, &dest)).await
+}
+
 /// Every write to a repo goes through here (see `AppState::run_op`). Output lines are emitted
 /// as `op-output` events while the op runs.
 #[tauri::command]
@@ -562,6 +578,26 @@ mod tests {
         assert!(st.ops.lock().unwrap().is_empty(), "token not removed");
         assert!(!st.cancel_op(7));
         assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1\n");
+    }
+
+    #[test]
+    fn write_patch_writes_format_patch_output() {
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        let sha = r.commit("second", &[("f", "2\n")]);
+        let out = tempfile::TempDir::new().unwrap();
+        let dest = out.path().join("second.patch").to_string_lossy().into_owned();
+        write_patch(&test_runner(), r.path(), &sha, &dest).unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.starts_with(&format!("From {sha} ")), "{text}");
+        assert_eq!(r.git(&["status", "--porcelain"]), "");
+
+        for bad in ["relative.patch", "/tmp/dir/"] {
+            let e = write_patch(&test_runner(), r.path(), &sha, bad).unwrap_err();
+            assert_eq!(e, format!("Invalid patch file path: {bad}"));
+        }
+        let e = write_patch(&test_runner(), r.path(), "-x", &dest).unwrap_err();
+        assert!(e.starts_with("Invalid commit id"), "{e}");
     }
 
     #[test]
