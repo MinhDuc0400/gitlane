@@ -21,6 +21,7 @@ import { showContextMenu } from "./menu";
 import { OpPanel } from "./ops/OpPanel";
 import { useOps } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
+import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
@@ -28,6 +29,8 @@ import type { GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } f
 import "./App.css";
 
 const TOAST_MS = 4000;
+/** A toast with an action button stays longer, so there is time to use it. */
+const ACTION_TOAST_MS = 8000;
 
 const NO_FILTER: GraphFilter = { solo: [], hidden: [] };
 
@@ -39,7 +42,7 @@ const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
   const [error, setError] = useState<string | null>(null);
-  const [toastText, setToastText] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ text: string; action?: ToastAction } | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
   // The working copy and a commit are never selected together.
   const [wipSelected, setWipSelected] = useState(false);
@@ -88,11 +91,16 @@ export default function App() {
 
   // A short notice, distinct from the error banner; the newest one replaces the last.
   const toastTimer = useRef<ReturnType<typeof setTimeout>>();
-  const toast = useCallback((text: string) => {
+  const toast = useCallback((text: string, action?: ToastAction) => {
     clearTimeout(toastTimer.current);
-    setToastText(text);
-    toastTimer.current = setTimeout(() => setToastText(null), TOAST_MS);
+    setToastMsg({ text, action });
+    toastTimer.current = setTimeout(() => setToastMsg(null), action ? ACTION_TOAST_MS : TOAST_MS);
   }, []);
+  const runToastAction = (action: ToastAction) => {
+    clearTimeout(toastTimer.current);
+    setToastMsg(null);
+    action.run();
+  };
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
   // A second launch (single instance) changed the tabs from the Rust side.
@@ -228,6 +236,7 @@ export default function App() {
         onAdd={() => void onAdd()}
         onContextMenu={onTabMenu}
       />
+      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} />}
       {error && (
         <div className="banner" role="alert">
           <span>{error}</span>
@@ -308,9 +317,14 @@ export default function App() {
           <p className="empty">Open a repository with +</p>
         )}
       </main>
-      {toastText && (
+      {toastMsg && (
         <div className="toast" role="status">
-          {toastText}
+          <span>{toastMsg.text}</span>
+          {toastMsg.action && (
+            <button className="toast-action" onClick={() => runToastAction(toastMsg.action!)}>
+              {toastMsg.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

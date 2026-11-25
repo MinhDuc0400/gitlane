@@ -97,6 +97,7 @@ pub fn run() {
         cache: Mutex::new(TabCache::default()),
         sessions,
         ops: Mutex::new(HashMap::new()),
+        no_autofetch: commands::autofetch_disabled(std::env::var("GITLANE_NO_AUTOFETCH").ok().as_deref()),
       }));
       // Resolve the login-shell env off the main thread so the window never waits on it.
       std::thread::spawn(|| {

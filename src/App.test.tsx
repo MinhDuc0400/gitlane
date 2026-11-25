@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { TabsView, WorkingStatus } from "./types";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), ask: vi.fn() }));
 const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
 const subscribers: Record<string, Set<(e?: { payload: unknown }) => void>> = {};
 vi.mock("@tauri-apps/api/event", () => ({
@@ -84,6 +84,7 @@ const lastPane = () => graphPaneProps[graphPaneProps.length - 1];
 
 import App from "./App";
 import * as api from "./api";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { showContextMenu } from "./menu";
 
 const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
@@ -453,4 +454,41 @@ test("the wip label is singular for one change", async () => {
   render(<App />);
   await screen.findByTestId("graph-pane");
   await vi.waitFor(() => expect(lastPane().wip?.label).toBe("1 change"));
+});
+
+test("a rejected push toasts a Force push… action that stays 8 s and confirms first", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.runOp).mockReset().mockRejectedValue(" ! [rejected]        main -> main (non-fast-forward)");
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  const flush = () => act(async () => {});
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    await flush();
+    await flush();
+    expect(screen.getByRole("status")).toHaveTextContent("Push was rejected.");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByRole("status")).toHaveTextContent("Push was rejected.");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("status")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    await flush();
+    await flush();
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    vi.mocked(api.runOp).mockResolvedValueOnce({ message: "Pushed main", restore: null, open_path: null, skipped: false });
+    fireEvent.click(screen.getByRole("button", { name: "Force push…" }));
+    await flush();
+    await flush();
+    expect(ask).toHaveBeenCalledWith(
+      "Force push main? This overwrites origin/main on the remote if nobody else pushed since your last fetch.",
+      expect.objectContaining({ okLabel: "Force push" }),
+    );
+    expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Push", force: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Pushed main");
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -1,5 +1,6 @@
 //! Repository operations the UI can request, as one serializable `Op` type.
 
+use crate::remote::{self, PullMode};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::wip::{self, PatchAction};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,10 @@ pub enum Op {
     DiscardAll,
     Patch { action: PatchAction, path: String, hunk: u32, lines: Option<Vec<u32>>, hash: String },
     Commit { message: String, amend: bool },
+    /// `background`: started by auto-fetch, not the user (skipped instead of failing when busy).
+    Fetch { background: bool },
+    Pull { mode: PullMode },
+    Push { force: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +60,8 @@ impl Op {
             | Op::DiscardAll
             | Op::Patch { .. }
             | Op::Commit { .. } => OpClass::Local,
+            Op::Fetch { .. } | Op::Push { .. } => OpClass::Remote,
+            Op::Pull { .. } => OpClass::Both,
         }
     }
 }
@@ -82,7 +89,34 @@ fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
+/// Runs `op`. A failed remote op (one that talks to a remote) whose error looks like an
+/// authentication problem gets the terminal hint appended (`remote::auth_hint`).
 pub fn run_op(
+    runner: &GitRunner,
+    root: &Path,
+    op: &Op,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    let res = dispatch(runner, root, op, cancel, on_line);
+    if op.class() == OpClass::Local {
+        return res;
+    }
+    res.map_err(with_auth_hint)
+}
+
+/// Git's error plus a blank line and the hint, when the hint applies; anything else unchanged.
+fn with_auth_hint(e: GitError) -> GitError {
+    match e {
+        GitError::Failed { code, stderr, args } => match remote::auth_hint(&stderr) {
+            Some(hint) => GitError::Failed { code, stderr: format!("{}\n\n{hint}", stderr.trim_end()), args },
+            None => GitError::Failed { code, stderr, args },
+        },
+        other => other,
+    }
+}
+
+fn dispatch(
     runner: &GitRunner,
     root: &Path,
     op: &Op,
@@ -107,6 +141,12 @@ pub fn run_op(
             let after = head_sha(runner, root)?;
             let restore = RestorePoint { label: "amend".into(), before, after, branch, mode: ResetMode::Soft };
             return Ok(OpResult { restore: Some(restore), ..OpResult::default() });
+        }
+        Op::Fetch { .. } => remote::fetch(runner, root, cancel, on_line)?,
+        Op::Pull { mode } => remote::pull(runner, root, *mode, cancel, on_line)?,
+        Op::Push { force } => {
+            let message = remote::push(runner, root, *force, cancel, on_line)?;
+            return Ok(OpResult { message: Some(message), ..OpResult::default() });
         }
     }
     Ok(OpResult::default())
@@ -167,6 +207,38 @@ mod tests {
         ] {
             assert_eq!(op.class(), OpClass::Local);
         }
+        let op: Op = serde_json::from_str(r#"{"kind":"Fetch","background":true}"#).unwrap();
+        assert_eq!(op, Op::Fetch { background: true });
+        assert_eq!(op.class(), OpClass::Remote);
+        let op: Op = serde_json::from_str(r#"{"kind":"Pull","mode":"FfOnly"}"#).unwrap();
+        assert_eq!(op, Op::Pull { mode: PullMode::FfOnly });
+        assert_eq!(op.class(), OpClass::Both);
+        let op: Op = serde_json::from_str(r#"{"kind":"Push","force":true}"#).unwrap();
+        assert_eq!(op, Op::Push { force: true });
+        assert_eq!(op.class(), OpClass::Remote);
+    }
+
+    #[test]
+    fn remote_op_errors_get_the_auth_hint() {
+        let hint = remote::auth_hint("permission denied (publickey").unwrap();
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.git(&["remote", "add", "origin", "ssh://example.invalid/x"]);
+        r.git(&["config", "core.sshCommand", "echo 'git@x: Permission denied (publickey).' >&2; exit 255 #"]);
+        for op in [Op::Fetch { background: false }, Op::Pull { mode: PullMode::Default }, Op::Push { force: false }] {
+            let e = run(&r, &op).unwrap_err().to_string();
+            assert!(e.contains("Permission denied (publickey)"), "{op:?}: {e}");
+            assert!(e.ends_with(&format!("\n\n{hint}")), "{op:?}: {e}");
+        }
+        // Not an auth problem: git's error alone.
+        r.git(&["remote", "set-url", "origin", "/nonexistent/x"]);
+        let e = run(&r, &Op::Fetch { background: false }).unwrap_err().to_string();
+        assert!(!e.contains(hint), "{e}");
+        // A cancel stays exactly "Cancelled".
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let e = run_op(&rn(), r.path(), &Op::Fetch { background: false }, &cancel, &mut |_| {}).unwrap_err();
+        assert_eq!(e.to_string(), "Cancelled");
     }
 
     #[test]

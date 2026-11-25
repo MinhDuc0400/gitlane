@@ -10,6 +10,7 @@ pub mod layout;
 pub mod ops;
 pub mod patch;
 pub mod refs;
+pub mod remote;
 pub mod repo;
 pub mod runner;
 pub mod status;

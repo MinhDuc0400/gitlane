@@ -231,6 +231,9 @@ export type WorkingDiff = FileDiff & { hash: string | null };
 
 export type PatchAction = "Stage" | "Unstage" | "Discard";
 
+/** `Default` follows the repo's own config (`pull.rebase`, `pull.ff`). */
+export type PullMode = "Default" | "Merge" | "Rebase" | "FfOnly";
+
 export type Op =
   | { kind: "StageFiles"; paths: string[] }
   | { kind: "UnstageFiles"; paths: string[] }
@@ -239,7 +242,11 @@ export type Op =
   | { kind: "DiscardFiles"; paths: string[] }
   | { kind: "DiscardAll" }
   | { kind: "Patch"; action: PatchAction; path: string; hunk: number; lines: number[] | null; hash: string }
-  | { kind: "Commit"; message: string; amend: boolean };
+  | { kind: "Commit"; message: string; amend: boolean }
+  /** `background`: auto-fetch (skipped, not failed, while another remote op runs). */
+  | { kind: "Fetch"; background: boolean }
+  | { kind: "Pull"; mode: PullMode }
+  | { kind: "Push"; force: boolean };
 
 export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
 

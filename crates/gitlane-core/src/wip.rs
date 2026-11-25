@@ -39,7 +39,7 @@ fn check_repo_paths(paths: &[String]) -> Result<(), GitError> {
 }
 
 /// An error of our own, shown like git's (Display = the message).
-fn plain_error(msg: impl Into<String>) -> GitError {
+pub(crate) fn plain_error(msg: impl Into<String>) -> GitError {
     GitError::Failed { code: None, stderr: msg.into(), args: Vec::new() }
 }
 

@@ -1,4 +1,4 @@
-use crate::session::{FindResult, GraphSummary, RowsPage, Sessions};
+use crate::session::{FindResult, GraphSummary, RowsPage, Sessions, BUSY};
 use crate::state::{apply_cli_once, apply_open, open_info, rekey, restore_failed, TabCache, TabsView};
 use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
@@ -36,6 +36,13 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Cancel handles of the running ops, by the UI's op id. A leaf lock.
     pub ops: Mutex<HashMap<u64, CancelToken>>,
+    /// `GITLANE_NO_AUTOFETCH=1` at launch (see `autofetch_disabled`): background fetches never run.
+    pub no_autofetch: bool,
+}
+
+/// Whether the `GITLANE_NO_AUTOFETCH` value turns auto-fetch off (only `"1"` does).
+pub fn autofetch_disabled(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// Payload of the `op-output` event: one line of a running op's output.
@@ -128,6 +135,9 @@ impl AppState {
     /// Runs `op` inside `Sessions::write_op` (op lock, watcher suppressed, one refresh after),
     /// cancellable through `cancel_op(op_id)` meanwhile. A cancelled op fails with
     /// `GitError::Cancelled`'s message, `"Cancelled"`.
+    ///
+    /// A background fetch is skipped (`OpResult { skipped: true, .. }`) rather than run when
+    /// auto-fetch is disabled, and rather than failed when another op holds the lock.
     pub fn run_op(
         &self,
         runner: &GitRunner,
@@ -136,12 +146,21 @@ impl AppState {
         op: &Op,
         on_line: &mut dyn FnMut(StreamLine),
     ) -> Result<OpResult, String> {
+        let background = matches!(op, Op::Fetch { background: true });
+        let skipped = || OpResult { skipped: true, ..OpResult::default() };
+        if background && self.no_autofetch {
+            return Ok(skipped());
+        }
         let cancel = CancelToken::new();
         self.ops.lock().unwrap().insert(op_id, cancel.clone());
         let _registered = Registered { ops: &self.ops, id: op_id };
-        self.sessions.write_op(root, &|p| self.is_open(p), op.class(), || {
+        let res = self.sessions.write_op(root, &|p| self.is_open(p), op.class(), || {
             ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
-        })
+        });
+        match res {
+            Err(e) if background && e == BUSY => Ok(skipped()),
+            other => other,
+        }
     }
 
     /// Cancels the running op `op_id`; false when no such op is running.
@@ -446,6 +465,10 @@ mod tests {
     }
 
     fn state(dir: &Path, open: &[PathBuf]) -> Arc<AppState> {
+        state_with(dir, open, false)
+    }
+
+    fn state_with(dir: &Path, open: &[PathBuf], no_autofetch: bool) -> Arc<AppState> {
         Arc::new(AppState {
             saved: Mutex::new(SavedTabs { paths: open.to_vec(), active: Some(0) }),
             file: dir.join("tabs.json"),
@@ -453,6 +476,7 @@ mod tests {
             cache: Mutex::new(TabCache::default()),
             sessions: Sessions::new(dir.join("view-state.json"), Arc::new(|_| {})),
             ops: Mutex::new(HashMap::new()),
+            no_autofetch,
         })
     }
 
@@ -505,5 +529,71 @@ mod tests {
         let res = st.run_op(&test_runner(), &root, 1, &Op::StageAll, &mut |_| {});
         assert_eq!(res, Err(format!("repository is not open: {}", root.display())));
         assert!(st.ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn autofetch_disabled_only_by_1() {
+        assert!(autofetch_disabled(Some("1")));
+        for v in [None, Some("0"), Some(""), Some("true"), Some("yes")] {
+            assert!(!autofetch_disabled(v), "{v:?}");
+        }
+    }
+
+    fn fetch_op(background: bool) -> Op {
+        Op::Fetch { background }
+    }
+
+    /// A repo whose fetches fail at once (origin is a missing path): (repo, canonical root).
+    fn repo_with_missing_remote() -> (TestRepo, PathBuf) {
+        let repo = TestRepo::new();
+        repo.commit("base", &[("a", "1")]);
+        repo.git(&["remote", "add", "origin", "/nonexistent/gitlane-test-remote"]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        (repo, root)
+    }
+
+    #[test]
+    fn no_autofetch_skips_background_fetch_without_running_git() {
+        let (_repo, root) = repo_with_missing_remote();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with(dir.path(), std::slice::from_ref(&root), true);
+        let res = st.run_op(&test_runner(), &root, 1, &fetch_op(true), &mut |_| {}).unwrap();
+        assert!(res.skipped);
+        // A manual fetch still runs (and fails on the missing remote).
+        let e = st.run_op(&test_runner(), &root, 2, &fetch_op(false), &mut |_| {}).unwrap_err();
+        assert!(e.contains("gitlane-test-remote"), "{e}");
+        // Auto-fetch on: the background fetch runs too.
+        let st = state_with(dir.path(), std::slice::from_ref(&root), false);
+        assert!(st.run_op(&test_runner(), &root, 3, &fetch_op(true), &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn background_fetch_is_skipped_while_a_remote_op_runs() {
+        let repo = TestRepo::new();
+        repo.commit("base", &[("a", "1")]);
+        repo.git(&["remote", "add", "origin", "ssh://example.invalid/x"]);
+        repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
+        // Else git first probes the command with `-G` (output discarded) to detect the variant.
+        repo.git(&["config", "ssh.variant", "ssh"]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), std::slice::from_ref(&root));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = {
+            let (st, root) = (st.clone(), root.clone());
+            std::thread::spawn(move || {
+                st.run_op(&test_runner(), &root, 1, &fetch_op(false), &mut |l| {
+                    let _ = tx.send(l);
+                })
+            })
+        };
+        let first = rx.recv_timeout(Duration::from_secs(10)).expect("fetch did not start");
+        assert_eq!(first, StreamLine::Stderr("hung".into()));
+        let res = st.run_op(&test_runner(), &root, 2, &fetch_op(true), &mut |_| {}).unwrap();
+        assert!(res.skipped);
+        let e = st.run_op(&test_runner(), &root, 3, &fetch_op(false), &mut |_| {}).unwrap_err();
+        assert_eq!(e, BUSY);
+        assert!(st.cancel_op(1));
+        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
     }
 }

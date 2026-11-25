@@ -1,0 +1,174 @@
+import { useCallback, useState } from "react";
+import { confirmAction } from "../dialogs/confirm";
+import { showContextMenu, type MenuEntry } from "../menu";
+import type { OpOutcome, RunOp } from "../ops/useOps";
+import type { PullMode, WorkingStatus } from "../types";
+import { useAutoFetch } from "./useAutoFetch";
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+export type ToastFn = (text: string, action?: ToastAction) => void;
+
+const FETCH_KEY = "gitlane.fetch.minutes";
+const PULL_KEY = "gitlane.pull.mode";
+
+const FETCH_CHOICES: { minutes: number; label: string }[] = [
+  { minutes: 0, label: "Auto-fetch: Off" },
+  { minutes: 1, label: "Every minute" },
+  { minutes: 5, label: "Every 5 minutes" },
+  { minutes: 15, label: "Every 15 minutes" },
+];
+const DEFAULT_MINUTES = 1;
+
+const PULL_CHOICES: { mode: PullMode; label: string }[] = [
+  { mode: "Default", label: "Pull (repo default)" },
+  { mode: "Merge", label: "Pull (merge)" },
+  { mode: "Rebase", label: "Pull (rebase)" },
+  { mode: "FfOnly", label: "Pull (fast-forward only)" },
+];
+
+function read(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function write(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable: the choice just is not remembered */
+  }
+}
+
+function storedMinutes(): number {
+  const v = read(FETCH_KEY);
+  return FETCH_CHOICES.find((c) => String(c.minutes) === v)?.minutes ?? DEFAULT_MINUTES;
+}
+
+function storedPullMode(): PullMode {
+  const v = read(PULL_KEY);
+  return PULL_CHOICES.find((c) => c.mode === v)?.mode ?? "Default";
+}
+
+const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+
+interface Props {
+  root: string;
+  status: WorkingStatus | null;
+  ops: { run: RunOp };
+  toast: ToastFn;
+}
+
+/** Fetch / Pull / Push, each with a ▾ menu, plus auto-fetch. */
+export function Toolbar({ root, status, ops, toast }: Props) {
+  const [minutes, setMinutes] = useState(storedMinutes);
+  const [pullMode, setPullMode] = useState(storedPullMode);
+  const { run } = ops;
+
+  const backgroundFetch = useCallback(
+    () => run({ kind: "Fetch", background: true }, { background: true, quietError: true }),
+    [run],
+  );
+  const { lastError } = useAutoFetch(root, minutes, backgroundFetch);
+
+  const done = (out: OpOutcome) => {
+    if (out.ok && out.result.message) toast(out.result.message);
+  };
+
+  const fetch = async () => done(await run({ kind: "Fetch", background: false }, { stream: true, label: "Fetch" }));
+
+  const pull = async (mode: PullMode) => done(await run({ kind: "Pull", mode }, { stream: true, label: "Pull" }));
+
+  const push = async (force: boolean): Promise<void> => {
+    const out = await run({ kind: "Push", force }, { stream: true, label: force ? "Force push" : "Push" });
+    done(out);
+    if (out.ok || out.cancelled) return;
+    if (out.error.includes("[rejected]") && out.error.includes("non-fast-forward")) {
+      toast("Push was rejected.", { label: "Force push…", run: () => void forcePush() });
+    } else if (out.error.includes("fetch first")) {
+      toast("The remote has commits you don't have. Pull first.");
+    }
+  };
+
+  // The one force-push confirmation (menu item and the rejected-push toast both use it).
+  const forcePush = async () => {
+    const branch = status?.branch ?? "this branch";
+    const upstream = status?.upstream ?? "its upstream";
+    const yes = await confirmAction(
+      `Force push ${branch}? This overwrites ${upstream} on the remote if nobody else pushed since your last fetch.`,
+      "Force push",
+    );
+    if (yes) await push(true);
+  };
+
+  const menu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
+
+  const fetchMenu = () =>
+    menu(
+      FETCH_CHOICES.map((c) => ({
+        label: c.minutes === minutes ? `✓ ${c.label}` : c.label,
+        action: () => {
+          write(FETCH_KEY, String(c.minutes));
+          setMinutes(c.minutes);
+        },
+      })),
+    );
+
+  const pullMenu = () =>
+    menu(
+      PULL_CHOICES.map((c) => ({
+        label: c.label,
+        action: () => {
+          write(PULL_KEY, c.mode);
+          setPullMode(c.mode);
+          void pull(c.mode);
+        },
+      })),
+    );
+
+  const pushMenu = () => menu([{ label: "Force push (with lease)…", action: () => void forcePush() }]);
+
+  const ahead = status?.ahead ?? 0;
+  const behind = status?.behind ?? 0;
+
+  return (
+    <div className="toolbar" role="toolbar" aria-label="Remote">
+      <div className="tool">
+        <button
+          className="tool-main"
+          title={lastError ? `Background fetch failed:\n${lastError}` : undefined}
+          onClick={() => void fetch()}
+        >
+          Fetch
+          {lastError && <span className="fetch-error" aria-hidden="true" />}
+        </button>
+        <button className="tool-more" aria-label="Fetch options" onClick={fetchMenu}>
+          ▾
+        </button>
+      </div>
+      <div className="tool">
+        <button className="tool-main" onClick={() => void pull(pullMode)}>
+          Pull
+          {behind > 0 && <span className="badge">↓{behind}</span>}
+        </button>
+        <button className="tool-more" aria-label="Pull options" onClick={pullMenu}>
+          ▾
+        </button>
+      </div>
+      <div className="tool">
+        <button className="tool-main" onClick={() => void push(false)}>
+          Push
+          {ahead > 0 && <span className="badge">↑{ahead}</span>}
+        </button>
+        <button className="tool-more" aria-label="Push options" onClick={pushMenu}>
+          ▾
+        </button>
+      </div>
+    </div>
+  );
+}
