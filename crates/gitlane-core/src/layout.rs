@@ -27,7 +27,8 @@ impl Layout {
     /// `parents_of(row, out)` pushes the parent ROWS of `row` in commit parent order.
     /// Precondition: every parent row > row. Parents outside the view are not pushed.
     ///
-    /// Panics if more than 65,535 lanes (or colours) are needed at once.
+    /// Panics if more than 65,535 lanes are open at once. Colours are palette indices and
+    /// wrap around at 65,536.
     pub fn compute(n: usize, parents_of: &mut dyn FnMut(usize, &mut Vec<usize>)) -> Layout {
         let mut nodes: Vec<(u16, u16)> = Vec::with_capacity(n);
         let mut seg_offsets: Vec<u32> = Vec::with_capacity(n + 1);
@@ -35,13 +36,14 @@ impl Layout {
         let mut width = 0usize;
         // lanes[i] = Some((row this lane expects next, colour))
         let mut lanes: Vec<Option<(usize, u16)>> = Vec::new();
-        let mut next_color: u32 = 0;
+        let mut next_color: u16 = 0;
         let mut parents: Vec<usize> = Vec::new();
         let mut hits: Vec<usize> = Vec::new();
 
-        let take_color = |next_color: &mut u32| -> u16 {
-            let c = u16::try_from(*next_color).expect("graph needs more than 65,535 colours");
-            *next_color += 1;
+        // Colours are palette indices: the counter wraps instead of panicking.
+        let take_color = |next_color: &mut u16| -> u16 {
+            let c = *next_color;
+            *next_color = c.wrapping_add(1);
             c
         };
         let first_free = |lanes: &mut Vec<Option<(usize, u16)>>| -> usize {
@@ -230,6 +232,15 @@ mod tests {
             assert!(l.segments(r).iter().all(|s| s.color != 2));
         }
         assert_eq!(l.width(), 2);
+    }
+
+    #[test]
+    fn colour_counter_wraps_without_panic() {
+        let l = Layout::compute(70_000, &mut |_, _| {});
+        assert_eq!(l.node(65_535), (0, 65_535));
+        assert_eq!(l.node(65_536), (0, 0));
+        assert_eq!(l.node(69_999), (0, (69_999u32 % 65_536) as u16));
+        assert_eq!(l.width(), 1);
     }
 
     #[test]
