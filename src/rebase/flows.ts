@@ -1,6 +1,7 @@
 import { rebasePlan } from "../api";
 import type { CommitMenuCtx } from "../graph/commitMenu";
 import type { CommitDetails, GraphRow, Op, RewriteInfo, TodoItem, WorkingStatus } from "../types";
+import { noteText } from "../ops/useOps";
 import type { OpenRebaseEditor } from "./RebaseEditor";
 
 export type Confirm = (message: string, okLabel: string) => Promise<boolean>;
@@ -28,8 +29,8 @@ export async function askAutostash(status: WorkingStatus | null, confirm: Confir
 type Ctx = Pick<RewriteCtx, "status" | "run" | "confirm" | "toast">;
 
 async function runRewrite(ctx: Ctx, op: Op, label: string) {
-  const out = await ctx.run(op, { stream: true, label });
-  if (out.ok && out.result.message) ctx.toast(out.result.message);
+  const text = noteText(await ctx.run(op, { stream: true, label }));
+  if (text) ctx.toast(text);
 }
 
 export async function editMessageFlow(row: GraphRow, ctx: RewriteCtx): Promise<void> {

@@ -1,6 +1,6 @@
 import type { Prompt } from "../dialogs/InputDialog";
 import type { MenuEntry } from "../menu";
-import type { OpOutcome, RunOp, RunOpts } from "../ops/useOps";
+import { noteText, type OpOutcome, type RunOp, type RunOpts } from "../ops/useOps";
 import { dropFlow, editMessageFlow, interactiveFlow, moveFlow, rebaseOntoFlow, type RewriteCtx } from "../rebase/flows";
 import type { OpenRebaseEditor } from "../rebase/RebaseEditor";
 import { createBranchFlow } from "../sidebar/refMenus";
@@ -54,7 +54,8 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx & CommitMenuRewrite
 
   const runNote = async (op: Op, opts?: RunOpts): Promise<OpOutcome> => {
     const out = await ctx.run(op, opts);
-    if (out.ok && out.result.message) ctx.toast(out.result.message);
+    const text = noteText(out);
+    if (text) ctx.toast(text);
     return out;
   };
   const reset = (mode: ResetMode): (() => void) => () => void runNote({ kind: "Reset", sha: row.sha, mode });

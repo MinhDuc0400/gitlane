@@ -273,3 +273,16 @@ test("rebase onto this commit runs RebaseOnto with the sha", async () => {
     expect(ctx.run).toHaveBeenCalledWith({ kind: "RebaseOnto", onto: row.sha, autostash: false }, { stream: true, label: "Rebase onto" }),
   );
 });
+
+test("a result's message is toasted unless it carries a restore point (the tracked run toasts that)", async () => {
+  vi.mocked(ctx.run).mockResolvedValueOnce({ ok: true, result: { message: "Reset.", restore: point, open_path: null, skipped: false } });
+  find(commitMenu(row, ctx), "Reset main to this commit").items![0].action!();
+  await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledTimes(1));
+  await Promise.resolve();
+  expect(ctx.toast).not.toHaveBeenCalled();
+
+  ctx.restore = { ...point, after: "h" };
+  vi.mocked(ctx.run).mockResolvedValueOnce({ ok: true, result: { message: "Restored.", restore: null, open_path: null, skipped: false } });
+  find(commitMenu(row, ctx), "Restore previous state (Reset main)").action!();
+  await vi.waitFor(() => expect(ctx.toast).toHaveBeenCalledWith("Restored."));
+});

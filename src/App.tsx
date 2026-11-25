@@ -31,7 +31,7 @@ import { usePrompt } from "./dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "./menu";
 import { useRebaseEditor } from "./rebase/RebaseEditor";
 import { OpPanel } from "./ops/OpPanel";
-import { useOps, type RunOp } from "./ops/useOps";
+import { noteText, useOps, type RunOp } from "./ops/useOps";
 import { dropMenu } from "./sidebar/dropMenu";
 import { SidePanel } from "./sidebar/SidePanel";
 import {
@@ -47,7 +47,7 @@ import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { FileChange, GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
+import type { FileChange, GraphFilter, GraphRow, GraphSummary, Op, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -168,7 +168,8 @@ export default function App() {
       const { restore, open_path } = out.result;
       if (restore && root !== null && op.kind !== "Restore") {
         setRestorePoints((m) => ({ ...m, [root]: restore }));
-        toast(`${restore.label} done.`, {
+        // The one toast for this result: callers skip their own when there is a restore point.
+        toast(out.result.message ?? `${restore.label} done.`, {
           label: "Restore previous state",
           run: () => void rawRun({ kind: "Restore", point: restore }, { stream: false }),
         });
@@ -179,6 +180,12 @@ export default function App() {
     [rawRun, root, toast, run],
   );
   const ops = { ...rawOps, run: trackedRun };
+  // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
+  // restore point, which trackedRun shows) or any other message git's step returned.
+  const step = async (op: Op, label: string) => {
+    const text = noteText(await ops.run(op, { stream: true, label }));
+    if (text) toast(text);
+  };
 
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
   // side panel. The graph follows the same event itself; other tabs are current on activation.
@@ -388,8 +395,8 @@ export default function App() {
           op={wipStatus.operation}
           conflicted={wipStatus.conflicted.length}
           busy={ops.busy}
-          onContinue={() => void ops.run({ kind: "Continue" }, { stream: true, label: "Continue" })}
-          onSkip={() => void ops.run({ kind: "Skip" }, { stream: true, label: "Skip" })}
+          onContinue={() => void step({ kind: "Continue" }, "Continue")}
+          onSkip={() => void step({ kind: "Skip" }, "Skip")}
           onAbort={() => void ops.run({ kind: "Abort" }, { stream: false })}
         />
       )}

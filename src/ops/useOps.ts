@@ -24,6 +24,13 @@ export interface RunOpts {
 
 export type RunOp = (op: Op, opts?: RunOpts) => Promise<OpOutcome>;
 
+/**
+ * The message a caller should toast for `out`, if any. A result with a restore point gets its
+ * toast (message plus the Restore action) from the app's tracked run, so callers leave it alone.
+ */
+export const noteText = (out: OpOutcome): string | null =>
+  out.ok && out.result.message && !out.result.restore ? out.result.message : null;
+
 export interface OpPanelState {
   label: string;
   lines: { text: string; stderr: boolean }[];

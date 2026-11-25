@@ -553,6 +553,50 @@ test("a result with a restore point toasts an action that runs Restore { point }
   expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point });
 });
 
+test("a rewrite flow's message and its restore point share one toast", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  const point = { label: "move commit", before: "b1", after: "a1", branch: "refs/heads/main", mode: "Keep" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ message: "Moved fffffff up.", restore: point }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  const items = await lastPane().rowMenu!(row);
+  items.find((i) => i.label === "Move commit up")!.action!();
+  await flushAll();
+  await flushAll();
+  expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), {
+    kind: "EditCommit", sha: row.sha, edit: { type: "MoveUp" }, autostash: false,
+  });
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent("Moved fffffff up.");
+  expect(screen.getByRole("button", { name: "Restore previous state" })).toBeInTheDocument();
+});
+
+test("the banner's Continue shows a finished rebase's message with Restore, and a plain message alone", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(
+    wipStatus({ operation: { kind: "Rebase", step: 1, total: 2, head_name: "main" } }),
+  );
+  const point = { label: "interactive rebase", before: "b1", after: "a1", branch: "refs/heads/main", mode: "Keep" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ message: "Rebased main.", restore: point }));
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+  await flushAll();
+  await flushAll();
+  expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Continue" });
+  expect(screen.getByRole("status")).toHaveTextContent("Rebased main.");
+  expect(screen.getByRole("button", { name: "Restore previous state" })).toBeInTheDocument();
+
+  // A message without a restore point (a rebase Gitlane did not start) is shown too.
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({ message: "Stash conflicted." }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await flushAll();
+  await flushAll();
+  expect(screen.getByRole("status")).toHaveTextContent("Stash conflicted.");
+  expect(screen.queryByRole("button", { name: "Restore previous state" })).toBeNull();
+});
+
 test("right-clicking a row asks for its rewrite info and offers the rewrite items", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
   vi.mocked(api.rewriteInfo).mockReset().mockResolvedValue({

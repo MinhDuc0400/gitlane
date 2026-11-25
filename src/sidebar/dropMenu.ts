@@ -1,4 +1,5 @@
 import type { MenuEntry } from "../menu";
+import { noteText } from "../ops/useOps";
 import { rebaseOntoFlow } from "../rebase/flows";
 import type { WorkingStatus } from "../types";
 import type { RefMenuCtx } from "./refMenus";
@@ -24,8 +25,9 @@ export function dropMenu(
         enabled: !busy,
         action: () =>
           void (async () => {
-            const out = await ctx.run({ kind: "Merge", name: source.name }, { stream: true, label: "Merge" });
-            if (out.ok && out.result.message) ctx.toast(out.result.message);
+            const op = { kind: "Merge", name: source.name } as const;
+            const text = noteText(await ctx.run(op, { stream: true, label: "Merge" }));
+            if (text) ctx.toast(text);
           })(),
       },
     ];

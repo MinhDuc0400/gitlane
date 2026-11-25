@@ -7,7 +7,7 @@ import type { RebasePlan, RewriteInfo, WipFile, WorkingStatus } from "../types";
 vi.mock("../api", () => ({ rebasePlan: vi.fn() }));
 
 import * as api from "../api";
-import { askAutostash, dropFlow, editMessageFlow, interactiveFlow, moveFlow, type RewriteCtx } from "./flows";
+import { askAutostash, dropFlow, editMessageFlow, interactiveFlow, moveFlow, rebaseOntoFlow, type RewriteCtx } from "./flows";
 
 const row = fakeRow(0xabcdef, { summary: "Fix thing" });
 const ok: OpOutcome = { ok: true, result: { message: "Done.", restore: null, open_path: null, skipped: false } };
@@ -151,4 +151,12 @@ test("interactive_with_drops_confirms", async () => {
 
   await interactiveFlow(row, ctx);
   expect(ctx.run).toHaveBeenCalledTimes(1);
+});
+
+test("a result with a restore point leaves its toast to the tracked run", async () => {
+  const point = { label: "move commit", before: "b", after: "a", branch: "refs/heads/main", mode: "Keep" as const };
+  vi.mocked(ctx.run).mockResolvedValue({ ok: true, result: { message: "Moved.", restore: point, open_path: null, skipped: false } });
+  await moveFlow(row, "MoveUp", ctx);
+  expect(ctx.run).toHaveBeenCalled();
+  expect(ctx.toast).not.toHaveBeenCalled();
 });

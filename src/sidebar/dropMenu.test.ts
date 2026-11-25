@@ -70,3 +70,14 @@ test("an operation in progress disables the actions", () => {
   expect(dropMenu(feature, main, "main", c)[0].enabled).toBe(false);
   expect(dropMenu(main, remote, "main", c)[0].enabled).toBe(false);
 });
+
+test("a merge with a restore point leaves its toast to the tracked run", async () => {
+  const { c, run, toast } = ctx();
+  const point = { label: "merge of feature", before: "b", after: "a", branch: "refs/heads/main", mode: "Keep" };
+  run.mockResolvedValue({ ok: true, result: { message: "Merged.", restore: point } });
+  dropMenu(feature, main, "main", c)[0].action!();
+  await vi.waitFor(() => expect(run).toHaveBeenCalled());
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(toast).not.toHaveBeenCalled();
+});
