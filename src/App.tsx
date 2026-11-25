@@ -437,7 +437,9 @@ export default function App() {
                   source={diffSource}
                   onClose={() => setDiff(null)}
                   run={diffSource.kind === "wip" ? ops.run : undefined}
-                  reloadKey={wipVersion}
+                  // A commit diff never changes: reloading it on every working-status refresh
+                  // (each background fetch) would refetch a possibly huge diff for nothing.
+                  reloadKey={diffSource.kind === "wip" ? wipVersion : undefined}
                   initialForce={diff.initialForce}
                   onLoaded={onPerfDiffLoaded}
                 />

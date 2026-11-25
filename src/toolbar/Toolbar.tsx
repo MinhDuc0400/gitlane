@@ -113,7 +113,7 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
     const branch = status?.branch ?? "this branch";
     const upstream = status?.upstream ?? "its upstream";
     const yes = await confirmAction(
-      `Force push ${branch}? This overwrites ${upstream} on the remote if nobody else pushed since your last fetch.`,
+      `Force push ${branch}? This overwrites ${upstream} on the remote. It is refused if the remote has commits you haven't integrated.`,
       "Force push",
     );
     if (yes) await push(true);

@@ -36,20 +36,36 @@ test("conflicts add the resolve hint", () => {
 
 test("no Skip for a merge, Skip for the others", () => {
   const { rerender } = render(<OperationBanner op={op({})} conflicted={0} busy={false} {...handlers()} />);
-  expect(screen.queryByRole("button", { name: "Skip" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Skip…" })).toBeNull();
   rerender(<OperationBanner op={op({ kind: "Rebase" })} conflicted={0} busy={false} {...handlers()} />);
-  expect(screen.getByRole("button", { name: "Skip" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Skip…" })).toBeInTheDocument();
 });
 
-test("Continue and Skip call back; buttons are disabled while busy", () => {
+test("Continue calls back; buttons are disabled while busy", () => {
   const h = handlers();
   const { rerender } = render(<OperationBanner op={op({ kind: "Revert" })} conflicted={0} busy={false} {...h} />);
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-  fireEvent.click(screen.getByRole("button", { name: "Skip" }));
   expect(h.onContinue).toHaveBeenCalledTimes(1);
-  expect(h.onSkip).toHaveBeenCalledTimes(1);
   rerender(<OperationBanner op={op({ kind: "Revert" })} conflicted={0} busy {...h} />);
-  for (const name of ["Continue", "Skip", "Abort…"]) expect(screen.getByRole("button", { name })).toBeDisabled();
+  for (const name of ["Continue", "Skip…", "Abort…"]) expect(screen.getByRole("button", { name })).toBeDisabled();
+});
+
+test("Skip confirms first: declining skips nothing, accepting skips", async () => {
+  const h = handlers();
+  render(<OperationBanner op={op({ kind: "Rebase" })} conflicted={0} busy={false} {...h} />);
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  fireEvent.click(screen.getByRole("button", { name: "Skip…" }));
+  await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+  expect(ask).toHaveBeenCalledWith(
+    "Skip this commit? Its changes and any conflict resolution you made are discarded.",
+    expect.objectContaining({ okLabel: "Skip" }),
+  );
+  await Promise.resolve();
+  expect(h.onSkip).not.toHaveBeenCalled();
+
+  vi.mocked(ask).mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "Skip…" }));
+  await vi.waitFor(() => expect(h.onSkip).toHaveBeenCalledTimes(1));
 });
 
 test("Abort confirms with the operation's label and aborts only when confirmed", async () => {

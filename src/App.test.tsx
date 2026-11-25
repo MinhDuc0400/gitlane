@@ -258,6 +258,23 @@ test("opening a working-copy file shows its diff with the WIP source and ops", a
   expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
 });
 
+test("only a working-copy diff reloads on working-status changes; a commit diff gets no reloadKey", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onSelect("a".repeat(40)));
+  act(() => detailsProps[detailsProps.length - 1].onOpenFile({ path: "x" }, 2));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  expect(diffProps[diffProps.length - 1].reloadKey).toBeUndefined();
+  fireEvent.click(screen.getByTestId("diff")); // onClose
+
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  const file = { path: "x.ts", old_path: null, status: "Modified" };
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile(file, false));
+  expect(typeof diffProps[diffProps.length - 1].reloadKey).toBe("number");
+});
+
 test("the graph's shortcuts are off while a diff covers it", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
   render(<App />);
@@ -489,7 +506,7 @@ test("a rejected push toasts a Force push… action that stays 8 s and confirms 
     await flush();
     await flush();
     expect(ask).toHaveBeenCalledWith(
-      "Force push main? This overwrites origin/main on the remote if nobody else pushed since your last fetch.",
+      "Force push main? This overwrites origin/main on the remote. It is refused if the remote has commits you haven't integrated.",
       expect.objectContaining({ okLabel: "Force push" }),
     );
     expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Push", force: true });

@@ -91,7 +91,7 @@ test("a non-fast-forward rejection offers a confirmed force push", async () => {
   vi.mocked(confirmAction).mockResolvedValueOnce(true);
   await act(async () => action.run());
   expect(confirmAction).toHaveBeenCalledWith(
-    "Force push feature? This overwrites origin/feature on the remote if nobody else pushed since your last fetch.",
+    "Force push feature? This overwrites origin/feature on the remote. It is refused if the remote has commits you haven't integrated.",
     "Force push",
   );
   expect(run).toHaveBeenLastCalledWith({ kind: "Push", force: true }, expect.objectContaining({ stream: true }));
@@ -104,7 +104,7 @@ test("the Push menu's force push uses the same confirm", async () => {
   vi.mocked(confirmAction).mockResolvedValueOnce(true);
   await pick(items, "Force push (with lease)…");
   expect(confirmAction).toHaveBeenCalledWith(
-    "Force push main? This overwrites origin/main on the remote if nobody else pushed since your last fetch.",
+    "Force push main? This overwrites origin/main on the remote. It is refused if the remote has commits you haven't integrated.",
     "Force push",
   );
   expect(run).toHaveBeenCalledWith({ kind: "Push", force: true }, expect.objectContaining({ stream: true }));

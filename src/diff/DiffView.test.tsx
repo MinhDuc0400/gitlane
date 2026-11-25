@@ -280,6 +280,21 @@ test("a hunk with a no-newline line ignores gutter clicks but still stages whole
   expect(gutter("new two")).toHaveAttribute("title", "This hunk changes the end of the file; stage the whole hunk");
 });
 
+test("a new or deleted file ignores gutter clicks but still stages whole hunks", async () => {
+  for (const status of ["Added", "Untracked", "Deleted"] as const) {
+    vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
+    wipView({ file: { ...wipFile, status } });
+    await screen.findByText("new one");
+    fireEvent.click(gutter("new one"));
+    expect(screen.queryByRole("button", { name: "Stage 1 line" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
+    expect(gutter("new one")).toHaveAttribute("title", "Stage the whole hunk for a new or deleted file");
+    expect(gutter("new one")).not.toHaveClass("pick");
+    expect(gutter("keep")).not.toHaveAttribute("title");
+    cleanup();
+  }
+});
+
 test("failed_action_reloads_diff: a failed op still reloads and clears the selection", async () => {
   vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
   const run = vi.fn().mockResolvedValue({ ok: false, error: "stale", cancelled: false });

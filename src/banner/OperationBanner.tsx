@@ -25,6 +25,11 @@ export function OperationBanner({ op, conflicted, busy, onContinue, onSkip, onAb
   const abort = async () => {
     if (await confirmAction(`Abort the ${OPERATION_LABEL[op.kind]}? Its changes so far are undone.`, "Abort")) onAbort();
   };
+  // --skip drops the current commit and whatever conflict resolution was staged for it.
+  const skip = async () => {
+    if (await confirmAction("Skip this commit? Its changes and any conflict resolution you made are discarded.", "Skip"))
+      onSkip();
+  };
   return (
     <div className="op-banner" role="region" aria-label="Operation in progress">
       <div className="op-banner-text">
@@ -41,8 +46,8 @@ export function OperationBanner({ op, conflicted, busy, onContinue, onSkip, onAb
           Continue
         </button>
         {op.kind !== "Merge" && (
-          <button disabled={busy} onClick={onSkip}>
-            Skip
+          <button disabled={busy} onClick={() => void skip()}>
+            Skip…
           </button>
         )}
         <button disabled={busy} onClick={() => void abort()}>
