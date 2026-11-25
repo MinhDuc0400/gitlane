@@ -19,6 +19,11 @@ function RebaseEditor({ plan, onDone }: { plan: RebasePlan; onDone: (todo: TodoI
   const [over, setOver] = useState<number | null>(null);
   const refocus = useRef<string | null>(null);
   const els = useRef(new Map<string, HTMLLIElement>());
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // Take focus on open so Esc and Alt+arrows work without a click first.
+    dialog.current?.querySelector<HTMLElement>(".rebase-row")?.focus();
+  }, []);
   useEffect(() => {
     if (refocus.current) els.current.get(refocus.current)?.focus();
     refocus.current = null;
@@ -46,12 +51,13 @@ function RebaseEditor({ plan, onDone }: { plan: RebasePlan; onDone: (todo: TodoI
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onDone(null)}>
       <div
+        ref={dialog}
         className="modal rebase-modal"
         role="dialog"
         aria-modal="true"
         aria-label={`Interactive rebase of ${plan.branch}`}
         onKeyDown={(e) => {
-          if (e.key === "Escape") {
+          if (e.key === "Escape" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             onDone(null);
           }
@@ -116,7 +122,7 @@ function RebaseEditor({ plan, onDone }: { plan: RebasePlan; onDone: (todo: TodoI
                 <span className="rebase-sha">{r.sha.slice(0, 7)}</span>
                 <span className="rebase-summary">{r.summary}</span>
               </div>
-              {r.action === "Reword" && msgBox(r, i, "Message", r.edited ?? r.message)}
+              {r.action === "Reword" && !hasSquash(rows, i) && msgBox(r, i, "Message", r.edited ?? r.message)}
               {(r.action === "Pick" || r.action === "Reword") && hasSquash(rows, i) &&
                 msgBox(r, i, "Combined message", r.edited ?? groupMessage(rows, i))}
             </li>

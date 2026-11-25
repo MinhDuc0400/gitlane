@@ -113,3 +113,27 @@ test("a second open cancels the first", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(await second!).toBeNull();
 });
+
+test("a Reword head with a squash shows only the combined box", () => {
+  open();
+  fireEvent.change(action("b"), { target: { value: "Squash" } });
+  fireEvent.change(action("a"), { target: { value: "Reword" } });
+  expect(screen.queryByLabelText("Message")).toBeNull();
+  const box = screen.getByLabelText("Combined message") as HTMLTextAreaElement;
+  expect(box.value).toBe("A msg\n\nB msg");
+  expect(document.querySelectorAll(`[id="rebase-msg-${"a".repeat(40)}"]`).length).toBe(1);
+});
+
+test("the dialog takes focus on open, so Esc works without clicking first", async () => {
+  const result = open();
+  expect(document.activeElement).toBe(items()[0]);
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  expect(await result).toBeNull();
+});
+
+test("Esc during an IME composition does not cancel", () => {
+  open();
+  fireEvent.keyDown(document.activeElement!, { key: "Escape", isComposing: true });
+  fireEvent.keyDown(document.activeElement!, { key: "Escape", keyCode: 229 });
+  expect(screen.getByRole("dialog")).toBeTruthy();
+});
