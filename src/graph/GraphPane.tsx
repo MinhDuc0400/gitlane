@@ -26,6 +26,8 @@ interface Props {
   pushed?: { root: string; summary: GraphSummary } | null;
   /** The graph's filter after every summary the pane applies, so the parent can mirror it. */
   onFilterChange?: (filter: GraphFilter) => void;
+  /** The working-copy row pinned above the list; absent when there is no working copy to show. */
+  wip?: { label: string; selected: boolean; onSelect: () => void } | null;
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -37,7 +39,7 @@ export function formatTime(unix: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange }: Props) {
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -436,6 +438,25 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
         />
       )}
       {filtered && summary.len > 0 && <FilterChip filter={summary.filter} onClear={clearFilter} />}
+      {wip && (
+        <div
+          className={`wip-row-pinned${wip.selected ? " selected" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-pressed={wip.selected}
+          onClick={wip.onSelect}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              wip.onSelect();
+            }
+          }}
+        >
+          <span className="wip-node" aria-hidden="true" />
+          <span className="pill wip">WIP</span>
+          <span className="wip-label">{wip.label}</span>
+        </div>
+      )}
       <div className="graph-viewport">
         <div
           ref={scrollRef}

@@ -548,3 +548,36 @@ test("an_older_summary_never_replaces_a_newer_one", async () => {
   expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${5 * 24}px` });
   expect(screen.getByText("commit 4")).toBeInTheDocument();
 });
+
+test("wip_row_shows_label_and_selects", async () => {
+  serve(10);
+  const onSelect = vi.fn();
+  const { rerender } = render(
+    <GraphPane
+      root={ROOT}
+      selectedSha={null}
+      onSelect={() => {}}
+      jumpTo={null}
+      onJumpMissing={() => {}}
+      wip={{ label: "3 changes", selected: false, onSelect }}
+    />,
+  );
+  await screen.findByText("commit 0");
+  const row = screen.getByRole("button", { name: /3 changes/ });
+  expect(row).toHaveTextContent("WIP");
+  expect(row).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(row);
+  expect(onSelect).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <GraphPane
+      root={ROOT}
+      selectedSha={null}
+      onSelect={() => {}}
+      jumpTo={null}
+      onJumpMissing={() => {}}
+      wip={{ label: "Working copy clean", selected: true, onSelect }}
+    />,
+  );
+  expect(screen.getByRole("button", { name: /Working copy clean/ })).toHaveAttribute("aria-pressed", "true");
+});

@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
-import type { TabsView } from "./types";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { TabsView, WorkingStatus } from "./types";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
+const subscribers: Record<string, Set<(e?: { payload: unknown }) => void>> = {};
 vi.mock("@tauri-apps/api/event", () => ({
+  // Several components listen to the same event: `listeners[name]` fans out to all of them.
   listen: vi.fn(async (name: string, cb: (e?: { payload: unknown }) => void) => {
-    listeners[name] = cb;
+    const set = (subscribers[name] ??= new Set());
+    set.add(cb);
+    listeners[name] = (e) => set.forEach((f) => f(e));
     return () => {
-      delete listeners[name];
+      set.delete(cb);
+      if (set.size === 0) delete listeners[name];
     };
   }),
 }));
@@ -25,6 +30,7 @@ vi.mock("./api", () => ({
   sidePanel: vi.fn(),
   runOp: vi.fn(),
   opCancel: vi.fn(),
+  workingStatus: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({
@@ -32,6 +38,9 @@ vi.mock("./details/CommitDetails", () => ({
     detailsProps.push(props);
     return <div data-testid="details" />;
   },
+}));
+vi.mock("./wip/WipPanel", () => ({
+  WipPanel: (props: { root: string }) => <div data-testid="wip-panel">{props.root}</div>,
 }));
 vi.mock("./diff/DiffView", () => ({
   DiffView: (props: { onClose: () => void }) => <button data-testid="diff" onClick={props.onClose} />,
@@ -55,7 +64,7 @@ vi.mock("./sidebar/SidePanel", () => ({
 }));
 const lastSide = () => sideProps[sideProps.length - 1];
 
-const graphPaneProps: { root: string; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
+const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -69,6 +78,20 @@ import App from "./App";
 import * as api from "./api";
 import { showContextMenu } from "./menu";
 
+const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
+  head: "h",
+  branch: "main",
+  upstream: null,
+  ahead: 0,
+  behind: 0,
+  staged: [],
+  unstaged: [],
+  conflicted: [],
+  operation: null,
+  ...over,
+});
+
+beforeEach(() => vi.mocked(api.workingStatus).mockResolvedValue(wipStatus()));
 afterEach(cleanup);
 
 const one = (name: string): TabsView => ({
@@ -355,4 +378,35 @@ test("watcher_refresh_keeps_error_banner", async () => {
   vi.mocked(api.refreshTab).mockRejectedValueOnce("watch failed");
   await emitRefs();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("wip_selection_swaps_details", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(
+    wipStatus({ unstaged: [{ path: "a", old_path: null, status: "Modified" }], conflicted: [{ path: "c", old_path: null, status: "Conflicted" }] }),
+  );
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("2 changes"));
+  expect(lastPane().wip?.selected).toBe(false);
+
+  act(() => lastPane().onSelect("a".repeat(40)));
+  expect(screen.getByTestId("details")).toBeInTheDocument();
+  expect(screen.queryByTestId("wip-panel")).toBeNull();
+
+  act(() => lastPane().wip!.onSelect());
+  expect(screen.getByTestId("wip-panel")).toHaveTextContent("/r");
+  expect(screen.queryByTestId("details")).toBeNull();
+  expect(lastPane().wip?.selected).toBe(true);
+
+  act(() => lastPane().onSelect("b".repeat(40)));
+  expect(screen.getByTestId("details")).toBeInTheDocument();
+  expect(screen.queryByTestId("wip-panel")).toBeNull();
+});
+
+test("a clean working copy says so", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("Working copy clean"));
 });

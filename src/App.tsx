@@ -22,6 +22,8 @@ import { OpPanel } from "./ops/OpPanel";
 import { useOps } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
+import { WipPanel } from "./wip/WipPanel";
+import { useWorkingStatus } from "./wip/useWorkingStatus";
 import type { FileChange, GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
 import "./App.css";
 
@@ -36,6 +38,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [toastText, setToastText] = useState<string | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
+  // The working copy and a commit are never selected together.
+  const [wipSelected, setWipSelected] = useState(false);
   // Set by the panels of later tasks (branch list, details) to reveal a commit in the graph.
   const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
 
@@ -143,6 +147,7 @@ export default function App() {
   // Selection and pending jumps belong to one repo.
   useEffect(() => {
     setSelectedSha(null);
+    setWipSelected(false);
     setJumpTo(null);
     setFilter(NO_FILTER);
     setPushed(null);
@@ -172,6 +177,22 @@ export default function App() {
       toast(message(e));
     }
   };
+
+  // `null` from the graph (its commit is gone) must not drop a working-copy selection.
+  const selectCommit = useCallback((sha: string | null) => {
+    setSelectedSha(sha);
+    if (sha !== null) setWipSelected(false);
+  }, []);
+  const selectWip = useCallback(() => {
+    setSelectedSha(null);
+    setWipSelected(true);
+  }, []);
+
+  const { status: wipStatus } = useWorkingStatus(root, toast);
+  const wipCount = wipStatus ? wipStatus.staged.length + wipStatus.unstaged.length + wipStatus.conflicted.length : 0;
+  const wip = wipStatus
+    ? { label: wipCount > 0 ? `${wipCount} changes` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
+    : null;
 
   const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);
 
@@ -212,7 +233,7 @@ export default function App() {
                 data={sideData}
                 filter={filter}
                 onJump={jump}
-                onShowCommit={setSelectedSha}
+                onShowCommit={selectCommit}
                 onSetFilter={(f) => void setGraphFilter(f)}
                 onOpenRepo={(p) => void run(() => openRepoTab(p))}
               />
@@ -223,7 +244,8 @@ export default function App() {
                 <GraphPane
                   root={root}
                   selectedSha={selectedSha}
-                  onSelect={setSelectedSha}
+                  onSelect={selectCommit}
+                  wip={wip}
                   jumpTo={jumpTo}
                   onJumpMissing={() =>
                     toast(isFiltered(filter) ? "Commit is hidden by the current filter" : "Commit is not in the graph")
@@ -245,6 +267,16 @@ export default function App() {
               {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
             </div>
             <aside className="details-panel" aria-label="Details">
+              {wipSelected && wipStatus && (
+                <WipPanel
+                  key={root}
+                  root={root}
+                  status={wipStatus}
+                  ops={ops}
+                  onOpenFile={() => {} /* the diff arrives with Task 7 */}
+                  onError={toast}
+                />
+              )}
               {selectedSha && (
                 <CommitDetails
                   key={`${root}:${selectedSha}`}
