@@ -4,7 +4,8 @@ use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult, ResetMode, RestorePoint};
 use gitlane_core::rebase::{
-    rebase_plan, CommitEdit, RebaseAction, RebasePlan, TodoItem, DIRTY, HEAD_MOVED, NEWEST, OLDEST,
+    rebase_plan, CommitEdit, RebaseAction, RebasePlan, TodoItem, ALL_DROPPED_ROOT, DETACHED, DIRTY, HEAD_MOVED,
+    MERGE_IN_RANGE, NEWEST, NO_HELPER, OLDEST,
 };
 use gitlane_core::runner::{CancelToken, GitError, GitRunner};
 use gitlane_core::status::{git_dir, operation, OperationKind};
@@ -12,11 +13,14 @@ use gitlane_core::testutil::TestRepo;
 use RebaseAction::*;
 
 fn rn() -> GitRunner {
+    no_helper().with_editor_helper(Some(env!("CARGO_BIN_EXE_gitlane-editor").into()))
+}
+
+fn no_helper() -> GitRunner {
     let mut env: Env = std::env::vars().collect();
     env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
     env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
     GitRunner::new(find_git(&env).expect("git"), env)
-        .with_editor_helper(Some(env!("CARGO_BIN_EXE_gitlane-editor").into()))
 }
 
 fn run(r: &TestRepo, op: Op) -> Result<OpResult, GitError> {
@@ -378,4 +382,254 @@ fn hostile_rebase_config() {
     assert_eq!(files(&r, "HEAD"), "a\nb\nfa\nr\n");
     assert_eq!(res.restore.unwrap().before, c);
     assert!(!marker(&r));
+}
+
+#[test]
+fn dropping_every_commit_from_the_root_is_refused() {
+    let r = TestRepo::new();
+    let s = commits(&r, &["A", "B"]);
+    let p = plan(&r, None);
+    let todo = vec![item(&s[0], Drop, None), item(&s[1], Drop, None)];
+    assert_eq!(err(&r, rebase(&p, todo, false)), ALL_DROPPED_ROOT);
+    assert_eq!(r.head(), s[1]);
+    assert!(!marker(&r));
+    assert!(!rebasing(&r));
+    // Dropping all but one from the root is fine.
+    let todo = vec![item(&s[0], Drop, None), item(&s[1], Pick, None)];
+    run(&r, rebase(&p, todo, false)).unwrap();
+    assert_eq!(subjects(&r), ["B"]);
+
+    // The lone root commit: edit_commit(Drop) is refused the same way.
+    let r = TestRepo::new();
+    let a = r.commit("A", &[("a", "1\n")]);
+    assert_eq!(err(&r, edit(&a, CommitEdit::Drop)), ALL_DROPPED_ROOT);
+    assert_eq!(r.head(), a);
+    assert!(!marker(&r));
+}
+
+#[test]
+fn moved_list_names_only_the_branches_the_rebase_moves() {
+    let (r, s) = conflict_repo();
+    r.git(&["config", "rebase.updateRefs", "true"]);
+    r.git(&["branch", "f", &s[3]]);
+    r.git(&["branch", "other", &s[0]]);
+    let p = plan(&r, Some(&s[0]));
+    run(&r, rebase(&p, conflicting_todo(&s), false)).unwrap_err();
+    assert!(rebasing(&r));
+    // Moved by something else while the rebase is stopped: not the rebase's doing.
+    r.git(&["branch", "-f", "other", &s[1]]);
+    r.write(&[("f", "3\n")]);
+    r.git(&["add", "f"]);
+    let res = run(&r, Op::Continue).unwrap();
+    assert!(!rebasing(&r));
+    assert_eq!(res.message.as_deref(), Some("Rebased main. Also moved f (rebase.updateRefs)."));
+    assert_eq!(r.git(&["log", "-1", "--format=%s", "refs/heads/f"]), "R2\n");
+}
+
+#[test]
+fn continue_without_the_helper_is_refused() {
+    let (r, s) = conflict_repo();
+    let p = plan(&r, Some(&s[0]));
+    run(&r, rebase(&p, conflicting_todo(&s), false)).unwrap_err();
+    r.write(&[("f", "3\n")]);
+    r.git(&["add", "f"]);
+    for op in [Op::Continue, Op::Skip] {
+        let e = run_op(&no_helper(), r.path(), &op, &CancelToken::new(), &mut |_| {}).unwrap_err();
+        assert_eq!(e.to_string(), NO_HELPER, "{op:?}");
+        assert!(rebasing(&r));
+        assert!(marker(&r));
+    }
+    // With the helper it finishes with the prepared messages.
+    run(&r, Op::Continue).unwrap();
+    assert_eq!(subjects(&r), ["EH", "R2", "C", "A"]);
+}
+
+fn onto(name: &str) -> Op {
+    Op::RebaseOnto { onto: name.into(), autostash: false }
+}
+
+/// main: base, M1; feature (checked out): base, F1, F2.
+fn feature_repo() -> (TestRepo, String, Vec<String>) {
+    let r = TestRepo::new();
+    let base = r.commit("base", &[("f", "1\n")]);
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    let f = commits(&r, &["F1", "F2"]);
+    r.git(&["checkout", "-q", "main"]);
+    r.commit("M1", &[("m", "m\n")]);
+    r.git(&["checkout", "-q", "feature"]);
+    assert_eq!(r.git(&["merge-base", "main", "feature"]).trim(), base);
+    (r, base, f)
+}
+
+#[test]
+fn rebase_onto_branch_and_sha() {
+    let (r, _base, f) = feature_repo();
+    let main = r.git(&["rev-parse", "main"]).trim().to_string();
+    let res = run(&r, onto("main")).unwrap();
+    assert_eq!(subjects(&r), ["F2", "F1", "M1", "base"]);
+    assert_eq!(r.git(&["rev-parse", "HEAD~2"]).trim(), main);
+    assert_eq!(r.git(&["symbolic-ref", "HEAD"]), "refs/heads/feature\n");
+    assert_eq!(res.message.as_deref(), Some("Rebased feature onto main."));
+    let feature = Some("refs/heads/feature".to_string());
+    assert_eq!(
+        res.restore,
+        Some(RestorePoint {
+            label: "rebase onto main".into(),
+            before: f[1].clone(),
+            after: r.head(),
+            branch: feature.clone(),
+            mode: ResetMode::Keep,
+        })
+    );
+    assert!(!marker(&r));
+    run(&r, Op::Restore { point: res.restore.unwrap() }).unwrap();
+    assert_eq!(r.head(), f[1]);
+
+    // By sha: shown as sha7.
+    let res = run(&r, onto(&main)).unwrap();
+    assert_eq!(subjects(&r), ["F2", "F1", "M1", "base"]);
+    assert_eq!(res.message, Some(format!("Rebased feature onto {}.", &main[..7])));
+    let rp = res.restore.unwrap();
+    assert_eq!(rp.label, format!("rebase onto {}", &main[..7]));
+    assert_eq!((rp.before.as_str(), rp.branch), (f[1].as_str(), feature));
+}
+
+#[test]
+fn rebase_onto_refuses_merges_and_bad_names() {
+    let (r, _base, f) = feature_repo();
+    r.git(&["checkout", "-q", "-b", "side", "main"]);
+    r.commit("S", &[("s", "s\n")]);
+    r.git(&["checkout", "-q", "feature"]);
+    r.merge("side", "merge side");
+    let head = r.head();
+    assert_eq!(err(&r, onto("main")), MERGE_IN_RANGE);
+    assert_eq!(err(&r, onto("-x")), "No commit or branch named -x.");
+    assert_eq!(err(&r, onto("nope")), "No commit or branch named nope.");
+    assert_eq!(err(&r, onto("")), "No commit or branch named .");
+    assert_eq!(r.head(), head);
+    assert!(!marker(&r));
+
+    // Dirty without autostash; detached.
+    r.git(&["reset", "-q", "--hard", &f[1]]);
+    r.write(&[("f", "dirty\n")]);
+    assert_eq!(err(&r, onto("main")), DIRTY);
+    let res = run(&r, Op::RebaseOnto { onto: "main".into(), autostash: true }).unwrap();
+    assert_eq!(subjects(&r), ["F2", "F1", "M1", "base"]);
+    assert!(res.restore.is_some());
+    assert_eq!(r.git(&["status", "--porcelain"]), " M f\n");
+    r.git(&["checkout", "-q", "."]);
+    r.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(err(&r, onto("main")), DETACHED);
+    assert!(!marker(&r));
+}
+
+#[test]
+fn rebase_onto_conflict_continue_restores() {
+    let r = TestRepo::new();
+    r.commit("base", &[("f", "1\n")]);
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    let ours = r.commit("ours", &[("f", "ours\n")]);
+    r.commit("later", &[("g", "g\n")]);
+    let orig = r.head();
+    r.git(&["checkout", "-q", "main"]);
+    r.commit("theirs", &[("f", "theirs\n")]);
+    r.git(&["checkout", "-q", "feature"]);
+    let e = err(&r, onto("main"));
+    assert!(e.contains("CONFLICT"), "{e}");
+    assert!(rebasing(&r));
+    assert!(marker(&r));
+    assert_ne!(ours, r.head());
+
+    r.write(&[("f", "both\n")]);
+    r.git(&["add", "f"]);
+    // A plain rebase supplies no messages: it continues without the helper.
+    let res = run_op(&no_helper(), r.path(), &Op::Continue, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert!(!rebasing(&r));
+    assert!(!marker(&r));
+    assert_eq!(subjects(&r), ["later", "ours", "theirs", "base"]);
+    assert_eq!(res.message.as_deref(), Some("Rebased feature onto main."));
+    let rp = res.restore.unwrap();
+    assert_eq!(rp.label, "rebase onto main");
+    assert_eq!((rp.before.as_str(), rp.after.as_str()), (orig.as_str(), r.head().as_str()));
+    assert_eq!((rp.branch.as_deref(), rp.mode), (Some("refs/heads/feature"), ResetMode::Keep));
+}
+
+#[test]
+fn rebase_onto_reports_update_refs() {
+    let (r, _base, f) = feature_repo();
+    r.git(&["config", "rebase.updateRefs", "true"]);
+    r.git(&["branch", "part", &f[0]]);
+    // Not in main..HEAD: never a target, even though it moves meanwhile.
+    r.git(&["branch", "elsewhere", "main"]);
+    let res = run(&r, onto("main")).unwrap();
+    assert_eq!(res.message.as_deref(), Some("Rebased feature onto main. Also moved part (rebase.updateRefs)."));
+    assert_eq!(r.git(&["rev-parse", "part"]), r.git(&["rev-parse", "HEAD~1"]));
+}
+
+/// origin has main (base, M) and side (base, S); the clone is on main with origin/side fetched.
+fn merge_repos() -> (TestRepo, TestRepo) {
+    let origin = TestRepo::bare();
+    let c = TestRepo::clone_of(&origin);
+    c.commit("base", &[("f", "1\n")]);
+    c.git(&["push", "-q", "origin", "main"]);
+    c.git(&["checkout", "-q", "-b", "side"]);
+    c.commit("S", &[("s", "s\n")]);
+    c.git(&["push", "-q", "origin", "side"]);
+    c.git(&["checkout", "-q", "main"]);
+    c.commit("M", &[("m", "m\n")]);
+    (origin, c)
+}
+
+#[test]
+fn merge_local_and_remote() {
+    let (_origin, c) = merge_repos();
+    let before = c.head();
+    let res = run(&c, Op::Merge { name: "side".into() }).unwrap();
+    assert_eq!(subjects(&c)[0], "Merge branch 'side'");
+    assert_eq!(c.git(&["rev-list", "--parents", "-n1", "HEAD"]).split_whitespace().count(), 3);
+    assert_eq!(
+        res.restore,
+        Some(RestorePoint {
+            label: "merge of side".into(),
+            before: before.clone(),
+            after: c.head(),
+            branch: main_ref(),
+            mode: ResetMode::Keep,
+        })
+    );
+    run(&c, Op::Restore { point: res.restore.unwrap() }).unwrap();
+    assert_eq!(c.head(), before);
+
+    // A remote-tracking branch, with the local one gone.
+    c.git(&["branch", "-q", "-D", "side"]);
+    let res = run(&c, Op::Merge { name: "origin/side".into() }).unwrap();
+    assert_eq!(subjects(&c)[0], "Merge remote-tracking branch 'origin/side'");
+    assert_eq!(res.restore.unwrap().label, "merge of origin/side");
+    c.git(&["reset", "-q", "--hard", &before]);
+
+    for bad in ["--help", "-", "", "nope", "side", "origin/side^", "HEAD"] {
+        assert_eq!(err(&c, Op::Merge { name: bad.into() }), format!("No branch named {bad}."), "{bad}");
+    }
+    assert_eq!(c.head(), before);
+}
+
+#[test]
+fn merge_conflict_leaves_merge_in_progress() {
+    let r = TestRepo::new();
+    r.commit("base", &[("f", "1\n")]);
+    r.git(&["checkout", "-q", "-b", "side"]);
+    r.commit("S", &[("f", "side\n")]);
+    r.git(&["checkout", "-q", "main"]);
+    let head = r.commit("M", &[("f", "main\n")]);
+    let e = err(&r, Op::Merge { name: "side".into() });
+    assert!(e.contains("CONFLICT"), "{e}");
+    let dir = git_dir(&rn(), r.path()).unwrap();
+    assert_eq!(operation(&dir).map(|o| o.kind), Some(OperationKind::Merge));
+    assert_eq!(r.head(), head);
+    // Another merge (or rebase onto) while it is in progress is refused.
+    assert_eq!(err(&r, Op::Merge { name: "side".into() }), "Finish or abort the merge in progress first.");
+    assert_eq!(err(&r, onto("side")), "Finish or abort the merge in progress first.");
+    run(&r, Op::Abort).unwrap();
+    assert_eq!(operation(&dir), None);
+    assert_eq!(r.head(), head);
 }

@@ -6,7 +6,7 @@ use crate::branch::{check_branch_name, write_cancellable};
 use crate::diff::check_sha;
 use crate::editor::editor_command;
 use crate::ops::{head_ref, head_sha, OpResult, ResetMode, RestorePoint};
-use crate::rebase::Marker;
+use crate::rebase::{Marker, NO_HELPER};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::status::{git_dir, operation, OperationKind};
 use crate::wip::plain_error;
@@ -207,10 +207,12 @@ pub fn step_operation(
         Step::Abort => ("--abort", None),
     };
     let marker = if kind == OperationKind::Rebase { Marker::current(&dir) } else { None };
-    let editor = match (&marker, runner.editor_helper(), step) {
-        (Some(_), Some(helper), Step::Continue | Step::Skip) => {
-            Some(editor_command(helper, "message", &Marker::dir(&dir)))
-        }
+    // A `rebase -i` Gitlane started needs the helper for the messages still to come.
+    let editor = match (&marker, step) {
+        (Some(_), Step::Continue | Step::Skip) if Marker::interactive(&dir) => match runner.editor_helper() {
+            Some(helper) => Some(editor_command(helper, "message", &Marker::dir(&dir))),
+            None => return Err(plain_error(NO_HELPER)),
+        },
         _ => None,
     };
     let env: Vec<(&str, &str)> = editor.iter().map(|e| ("GIT_EDITOR", e.as_str())).collect();
@@ -223,7 +225,7 @@ pub fn step_operation(
         return res.map(|()| OpResult::default());
     }
     match res {
-        Ok(()) if step != Step::Abort => marker.finish(runner, root, &dir),
+        Ok(()) if step != Step::Abort => Ok(marker.finish(runner, root, &dir)),
         other => {
             Marker::remove(&dir);
             other.map(|()| OpResult::default())

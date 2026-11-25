@@ -74,6 +74,10 @@ pub enum Op {
     Rebase { base: Option<String>, head: String, todo: Vec<TodoItem>, autostash: bool },
     /// Edit message / drop / move one commit on the first-parent path.
     EditCommit { sha: String, edit: CommitEdit, autostash: bool },
+    /// Rebase the checked-out branch onto `onto`: a sha or a local / remote-tracking branch name.
+    RebaseOnto { onto: String, autostash: bool },
+    /// `git merge --no-edit <name>`: a local or remote-tracking branch name.
+    Merge { name: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +120,9 @@ impl Op {
             | Op::Abort
             | Op::Restore { .. }
             | Op::Rebase { .. }
-            | Op::EditCommit { .. } => OpClass::Local,
+            | Op::EditCommit { .. }
+            | Op::RebaseOnto { .. }
+            | Op::Merge { .. } => OpClass::Local,
             Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
@@ -148,7 +154,7 @@ pub(crate) fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitErr
 
 /// Runs `f` and returns a restore point that undoes it with `git reset --<mode> <before>`.
 /// None when HEAD was unborn (there is nothing to go back to).
-fn with_restore(
+pub(crate) fn with_restore(
     runner: &GitRunner,
     root: &Path,
     label: String,
@@ -279,6 +285,10 @@ fn dispatch(
         Op::EditCommit { sha, edit, autostash } => {
             return rebase::edit_commit(runner, root, sha, edit, *autostash, cancel, on_line);
         }
+        Op::RebaseOnto { onto, autostash } => {
+            return rebase::rebase_onto(runner, root, onto, *autostash, cancel, on_line);
+        }
+        Op::Merge { name } => return rebase::merge(runner, root, name, cancel, on_line),
     }
     Ok(OpResult::default())
 }
@@ -357,6 +367,16 @@ mod tests {
         let op: Op = serde_json::from_str(json).unwrap();
         let edit = CommitEdit::Reword { message: "m".into() };
         assert_eq!(op, Op::EditCommit { sha: "abcd".into(), edit, autostash: true });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"RebaseOnto","onto":"origin/main","autostash":true}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::RebaseOnto { onto: "origin/main".into(), autostash: true });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"Merge","name":"origin/side"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::Merge { name: "origin/side".into() });
         assert_eq!(serde_json::to_string(&op).unwrap(), json);
         assert_eq!(op.class(), OpClass::Local);
     }

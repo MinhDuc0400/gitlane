@@ -17,6 +17,8 @@ pub enum PullMode {
 /// Shown under git's error when it could not authenticate (prompts are off).
 const AUTH_HINT: &str = "Git could not authenticate. Run the same command once in Terminal (it can ask for your passphrase or password), then try again.";
 
+pub const FORCE_IF_INCLUDES_HINT: &str = "The remote branch has commits your local branch never included, so the force push was refused. Look at them in the graph; pull or rebase onto it to include them, then push again.";
+
 /// Lower-case pieces of git/ssh errors that mean "could not authenticate".
 const AUTH_PATTERNS: &[&str] = &[
     "permission denied (publickey",
@@ -91,8 +93,8 @@ pub fn push_remote(runner: &GitRunner, root: &Path) -> Result<String, GitError> 
 }
 
 /// Pushes the current branch (`--force-with-lease --force-if-includes` when `force`); returns
-/// the toast text. `--force-if-includes` matters because background fetch moves the
-/// remote-tracking ref the bare lease checks: without it, a colleague's push that we fetched
+/// the toast text. When `--force-if-includes` refuses, git's error gets
+/// [`FORCE_IF_INCLUDES_HINT`]. It matters because background fetch moves the remote-tracking ref the bare lease checks: without it, a colleague's push that we fetched
 /// but never integrated would be overwritten.
 /// A branch without upstream is pushed with `-u` to `push_remote`. A forced push with an
 /// upstream names its refspec (`<branch.X.remote> refs/heads/X:<branch.X.merge>`).
@@ -123,13 +125,24 @@ pub fn push(
             refspec = format!("{full}:{merge}");
             args.extend([remote.as_str(), refspec.as_str()]);
         }
-        run_long(runner, root, &args, cancel, on_line)?;
+        run_long(runner, root, &args, cancel, on_line).map_err(|e| with_force_hint(force, e))?;
         return Ok(format!("Pushed {branch}"));
     }
     let remote = push_remote(runner, root)?;
     args.extend(["-u", &remote, &branch]);
-    run_long(runner, root, &args, cancel, on_line)?;
+    run_long(runner, root, &args, cancel, on_line).map_err(|e| with_force_hint(force, e))?;
     Ok(format!("Pushed {branch} to {remote} and set it as upstream"))
+}
+
+/// A forced push that `--force-if-includes` refused: git's error, a blank line and
+/// [`FORCE_IF_INCLUDES_HINT`]. Anything else unchanged.
+fn with_force_hint(force: bool, e: GitError) -> GitError {
+    match e {
+        GitError::Failed { code, stderr, args } if force && stderr.contains("remote ref updated since checkout") => {
+            GitError::Failed { code, stderr: format!("{}\n\n{FORCE_IF_INCLUDES_HINT}", stderr.trim_end()), args }
+        }
+        other => other,
+    }
 }
 
 /// The terminal hint when `stderr` looks like an authentication failure.
@@ -368,6 +381,28 @@ mod tests {
         let e = do_push(&ours, true).unwrap_err().to_string();
         assert!(e.contains("[rejected]") && e.contains("remote ref updated since checkout"), "{e}");
         assert_eq!(remote_head(&origin, "main"), theirs);
+    }
+
+    #[test]
+    fn force_push_if_includes_hint() {
+        let origin = TestRepo::bare();
+        let a = TestRepo::clone_of(&origin);
+        a.commit("base", &[("f", "1\n")]);
+        a.commit("tip", &[("f", "2\n")]);
+        do_push(&a, false).unwrap();
+        let b = TestRepo::clone_of(&origin);
+        b.commit("theirs", &[("t", "1\n")]);
+        do_push(&b, false).unwrap();
+        let theirs = b.head();
+        do_fetch(&a).unwrap();
+        a.git(&["commit", "-q", "--amend", "-m", "tip amended"]);
+        let e = do_push(&a, true).unwrap_err().to_string();
+        assert!(e.contains("remote ref updated since checkout"), "{e}");
+        assert!(e.ends_with(&format!("\n\n{FORCE_IF_INCLUDES_HINT}")), "{e}");
+        assert_eq!(remote_head(&origin, "main"), theirs);
+        // Other push failures get no hint.
+        let e = do_push(&a, false).unwrap_err().to_string();
+        assert!(!e.contains(FORCE_IF_INCLUDES_HINT), "{e}");
     }
 
     #[test]

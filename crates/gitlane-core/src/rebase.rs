@@ -4,7 +4,7 @@
 use crate::diff::check_sha;
 use crate::editor::editor_command;
 use crate::history::{self, short};
-use crate::ops::{head_ref, head_sha, OpResult, ResetMode, RestorePoint};
+use crate::ops::{head_ref, head_sha, with_restore, OpResult, ResetMode, RestorePoint};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::status::{git_dir, operation, OperationKind};
 use crate::wip::plain_error;
@@ -30,6 +30,8 @@ pub const EMPTY_MSG: &str = "A commit message can't be empty.";
 pub const REWORD_MSG: &str = "Reword needs a commit message.";
 pub const SQUASH_MSG: &str = "A squash needs the combined commit message.";
 pub const NO_HELPER: &str = "The message helper is unavailable; nothing was changed.";
+pub const ALL_DROPPED_ROOT: &str =
+    "Dropping every commit from the root would leave the branch with no commits; nothing was changed.";
 
 /// `NOT_ON_PATH` for the short branch name.
 pub fn not_on_path(branch: &str) -> String {
@@ -407,11 +409,12 @@ pub fn edit_items(commits: &[PlanCommit], sha: &str, edit: &CommitEdit) -> Resul
     Ok(items)
 }
 
-/// Branches git's `rebase.updateRefs` would move: empty unless the setting is true.
+/// Branches git's `rebase.updateRefs` would move for a rebase of `shas`: local branches, not
+/// checked out in any worktree, pointing at one of them; empty unless the setting is true.
 pub(crate) fn update_ref_targets(
     runner: &GitRunner,
     root: &Path,
-    commits: &[PlanCommit],
+    shas: &[&str],
 ) -> Result<Vec<(String, String)>, GitError> {
     let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
     let cfg = runner.run_with(root, &["config", "--type=bool", "--get", "rebase.updateRefs"], Access::Read, &ro, None)?;
@@ -428,7 +431,7 @@ pub(crate) fn update_ref_targets(
         .filter_map(|l| {
             let mut f = l.split('\0');
             let (name, sha, wt) = (f.next()?, f.next()?, f.next().unwrap_or(""));
-            (wt.is_empty() && commits.iter().any(|c| c.sha == sha)).then(|| (name.to_string(), sha.to_string()))
+            (wt.is_empty() && shas.contains(&sha)).then(|| (name.to_string(), sha.to_string()))
         })
         .collect())
 }
@@ -443,8 +446,8 @@ pub struct RebaseRequest {
 
 /// What a rebase Gitlane started needs after git stops: `<git dir>/gitlane-rebase/` holds
 /// `orig-head`, `branch` (full ref), `label`, `message` (the result text), `refs` (the
-/// `refs/heads` snapshot before the rebase), and for `rebase -i` the `todo` and `msg/<sha>`
-/// files the editor helper reads.
+/// branches the rebase is expected to move through `rebase.updateRefs`, with their shas
+/// before it), and for `rebase -i` the `todo` and `msg/<sha>` files the editor helper reads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Marker {
     pub(crate) orig_head: String,
@@ -487,7 +490,7 @@ impl Marker {
         Ok(())
     }
 
-    /// None when there is no marker or it is incomplete. A missing `refs` file is an empty snapshot.
+    /// None when there is no marker or it is incomplete. A missing `refs` file is an empty list.
     pub(crate) fn read(git_dir: &Path) -> Option<Marker> {
         let dir = Self::dir(git_dir);
         let line = |name: &str| -> Option<String> {
@@ -539,12 +542,24 @@ impl Marker {
         }
     }
 
+    /// Written with a todo (`rebase -i`): later rewords and squashes need the message helper.
+    pub(crate) fn interactive(git_dir: &Path) -> bool {
+        Self::dir(git_dir).join("todo").exists()
+    }
+
     /// The rebase finished: removes the marker and returns the result message (plus the
-    /// branches `rebase.updateRefs` moved) and a restore point unless HEAD is unchanged.
-    pub(crate) fn finish(&self, runner: &GitRunner, root: &Path, git_dir: &Path) -> Result<OpResult, GitError> {
+    /// expected branches `rebase.updateRefs` moved) and a restore point unless HEAD is
+    /// unchanged. Never an error: if the result can't be read, the bare message is returned.
+    pub(crate) fn finish(&self, runner: &GitRunner, root: &Path, git_dir: &Path) -> OpResult {
         Self::remove(git_dir);
-        let after_refs = branch_snapshot(runner, root)?;
-        let head = head_sha(runner, root)?;
+        let after = branch_snapshot(runner, root).and_then(|refs| Ok((refs, head_sha(runner, root)?)));
+        let (after_refs, head) = match after {
+            Ok(after) => after,
+            Err(e) => {
+                log::warn!("the {} finished, but reading its result failed: {e}", self.label);
+                return OpResult { message: Some(self.message.clone()), ..OpResult::default() };
+            }
+        };
         let mut message = self.message.clone();
         let moved = moved_branches(&self.refs, &after_refs, &self.branch);
         if !moved.is_empty() {
@@ -557,7 +572,7 @@ impl Marker {
             branch: Some(self.branch.clone()),
             mode: ResetMode::Keep,
         });
-        Ok(OpResult { message: Some(message), restore, ..OpResult::default() })
+        OpResult { message: Some(message), restore, ..OpResult::default() }
     }
 }
 
@@ -586,6 +601,56 @@ fn tracked_changes(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
     Ok(!read(runner, root, &["status", "--porcelain=v2", "--untracked-files=no"])?.trim().is_empty())
 }
 
+/// `IN_PROGRESS` when a merge, rebase, cherry-pick or revert is in progress.
+fn refuse_in_progress(git_dir: &Path) -> Result<(), GitError> {
+    match operation(git_dir) {
+        Some(op) => Err(plain_error(IN_PROGRESS.replace("{operation}", history::command(op.kind)))),
+        None => Ok(()),
+    }
+}
+
+/// The checks every rebase makes before anything changes: HEAD is on a branch, no operation is
+/// in progress, and tracked changes only with `autostash`. Returns (branch ref, HEAD sha; empty
+/// on an unborn branch).
+fn preflight(runner: &GitRunner, root: &Path, autostash: bool) -> Result<(String, String), GitError> {
+    let Some(branch_ref) = head_ref(runner, root)? else {
+        return Err(plain_error(DETACHED));
+    };
+    refuse_in_progress(&git_dir(runner, root)?)?;
+    if !autostash && tracked_changes(runner, root)? {
+        return Err(plain_error(DIRTY));
+    }
+    Ok((branch_ref, head_sha(runner, root)?))
+}
+
+/// Runs `git <args>` for the rebase `marker` (already written) describes. One that stops keeps
+/// the marker for continue / abort, one that finishes returns its result, and one that fails
+/// without stopping removes the marker.
+#[allow(clippy::too_many_arguments)]
+fn run_marked(
+    runner: &GitRunner,
+    root: &Path,
+    git_dir: &Path,
+    marker: &Marker,
+    args: &[&str],
+    env: &[(&str, &str)],
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    let res = history::write_streamed(runner, root, args, Some(cancel), env, on_line);
+    if operation(git_dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
+        // Stopped (conflict, empty commit, cancel): the marker stays for continue / abort.
+        return res.map(|()| OpResult::default());
+    }
+    match res {
+        Ok(()) => Ok(marker.finish(runner, root, git_dir)),
+        Err(e) => {
+            Marker::remove(git_dir);
+            Err(e)
+        }
+    }
+}
+
 /// Interactive rebase with the todo the user built; label `interactive rebase`.
 pub fn run_rebase(
     runner: &GitRunner,
@@ -608,36 +673,33 @@ fn rewrite(
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
-    let Some(branch_ref) = head_ref(runner, root)? else {
-        return Err(plain_error(DETACHED));
-    };
-    let git_dir = git_dir(runner, root)?;
-    if let Some(op) = operation(&git_dir) {
-        return Err(plain_error(IN_PROGRESS.replace("{operation}", history::command(op.kind))));
-    }
+    let (branch_ref, head) = preflight(runner, root, req.autostash)?;
     check(&req.head)?;
-    if head_sha(runner, root)? != req.head {
+    if head != req.head {
         return Err(plain_error(HEAD_MOVED));
     }
     let plan = rebase_plan(runner, root, req.base.as_deref())?;
     if plan.head != req.head {
         return Err(plain_error(HEAD_MOVED));
     }
-    let targets = update_ref_targets(runner, root, &plan.commits)?;
+    let shas: Vec<&str> = plan.commits.iter().map(|c| c.sha.as_str()).collect();
+    let targets = update_ref_targets(runner, root, &shas)?;
     let todo = build_todo(&plan.commits, &req.todo, &targets)?;
-    if !req.autostash && tracked_changes(runner, root)? {
-        return Err(plain_error(DIRTY));
+    // git would replace the branch with one empty, parentless commit.
+    if plan.base.is_none() && req.todo.iter().all(|i| i.action == RebaseAction::Drop) {
+        return Err(plain_error(ALL_DROPPED_ROOT));
     }
     let Some(helper) = runner.editor_helper() else {
         return Err(plain_error(NO_HELPER));
     };
 
+    let git_dir = git_dir(runner, root)?;
     let marker = Marker {
         orig_head: plan.head.clone(),
         branch: branch_ref,
         label: label.to_string(),
         message: message.unwrap_or_else(|| format!("Rebased {}.", plan.branch)),
-        refs: branch_snapshot(runner, root)?,
+        refs: targets,
     };
     marker.write(&git_dir, Some(&todo))?;
     let dir = Marker::dir(&git_dir);
@@ -649,19 +711,7 @@ fn rewrite(
         args.push("--autostash");
     }
     args.push(plan.base.as_deref().unwrap_or("--root"));
-    let res = history::write_streamed(runner, root, &args, Some(cancel), &env, on_line);
-
-    if operation(&git_dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
-        // Stopped (conflict, empty commit, cancel): the marker stays for continue / abort.
-        return res.map(|()| OpResult::default());
-    }
-    match res {
-        Ok(()) => marker.finish(runner, root, &git_dir),
-        Err(e) => {
-            Marker::remove(&git_dir);
-            Err(e)
-        }
-    }
+    run_marked(runner, root, &git_dir, &marker, &args, &env, cancel, on_line)
 }
 
 /// Edit message / drop / move one commit: an interactive rebase from its parent (from its
@@ -702,6 +752,111 @@ pub fn edit_commit(
     };
     let req = RebaseRequest { base: plan.base, head: plan.head, todo, autostash };
     rewrite(runner, root, &req, label, Some(message), cancel, on_line)
+}
+
+/// A full sha is shown as sha7; anything else as given.
+fn display_rev(rev: &str) -> &str {
+    let full = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    if full {
+        short(rev)
+    } else {
+        rev
+    }
+}
+
+/// Rebases the checked-out branch onto `onto` (a sha or a local / remote-tracking branch name)
+/// with plain `git rebase`, which writes its own `update-ref`s. Label `rebase onto {onto}`.
+pub fn rebase_onto(
+    runner: &GitRunner,
+    root: &Path,
+    onto: &str,
+    autostash: bool,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    let (branch_ref, head) = preflight(runner, root, autostash)?;
+    let not_found = || plain_error(format!("No commit or branch named {onto}."));
+    if onto.is_empty() || onto.starts_with('-') {
+        return Err(not_found());
+    }
+    let spec = format!("{onto}^{{commit}}");
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let onto_sha = match runner.run_with(
+        root,
+        &["rev-parse", "--verify", "-q", "--end-of-options", &spec],
+        Access::Read,
+        &ro,
+        None,
+    ) {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        Err(GitError::Failed { .. }) => String::new(),
+        Err(e) => return Err(e),
+    };
+    if onto_sha.is_empty() {
+        return Err(not_found());
+    }
+    if head.is_empty() {
+        return Err(plain_error(NO_CHILDREN));
+    }
+
+    // The commits git will replay; plain `git rebase` would flatten a merge among them.
+    let range = format!("{onto_sha}..{head}");
+    let listed = read(runner, root, &["rev-list", "--parents", &range, "--"])?;
+    let mut shas = Vec::new();
+    for line in listed.lines() {
+        let mut f = line.split_whitespace();
+        let Some(sha) = f.next() else { continue };
+        if f.count() >= 2 {
+            return Err(plain_error(MERGE_IN_RANGE));
+        }
+        shas.push(sha);
+    }
+    let targets = update_ref_targets(runner, root, &shas)?;
+
+    let git_dir = git_dir(runner, root)?;
+    let shown = display_rev(onto);
+    let marker = Marker {
+        orig_head: head,
+        message: format!("Rebased {} onto {shown}.", short_branch(&branch_ref)),
+        branch: branch_ref,
+        label: format!("rebase onto {shown}"),
+        refs: targets,
+    };
+    marker.write(&git_dir, None)?;
+    // `--merge`: the backend Gitlane's marker and continue / abort expect, whatever
+    // `rebase.backend` says.
+    let mut args = vec!["rebase", "--merge"];
+    if autostash {
+        args.push("--autostash");
+    }
+    args.push(&onto_sha);
+    run_marked(runner, root, &git_dir, &marker, &args, &[], cancel, on_line)
+}
+
+/// `git merge --no-edit <name>` (the repo's config decides fast-forward); `name` must be a
+/// local or remote-tracking branch. Label `merge of {name}`. A conflict leaves the merge in
+/// progress and returns git's error.
+pub fn merge(
+    runner: &GitRunner,
+    root: &Path,
+    name: &str,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    refuse_in_progress(&git_dir(runner, root)?)?;
+    let local = format!("refs/heads/{name}");
+    let remote = format!("refs/remotes/{name}");
+    let exists = !name.is_empty()
+        && !name.starts_with('-')
+        && read(runner, root, &["for-each-ref", "--format=%(refname)", &local, &remote])?
+            .lines()
+            .any(|r| r == local || r == remote);
+    if !exists {
+        return Err(plain_error(format!("No branch named {name}.")));
+    }
+    with_restore(runner, root, format!("merge of {name}"), ResetMode::Keep, || {
+        history::write_streamed(runner, root, &["merge", "--no-edit", name], Some(cancel), &[], on_line)
+    })
 }
 
 #[cfg(test)]
@@ -1004,6 +1159,26 @@ mod tests {
     }
 
     #[test]
+    fn finish_never_fails_after_the_rebase_finished() {
+        let (r, [a, _b, _c, d]) = linear();
+        let gd = r.path().join(".git");
+        let m = Marker {
+            orig_head: a,
+            branch: "refs/heads/main".into(),
+            label: "interactive rebase".into(),
+            message: "Rebased main.".into(),
+            refs: vec![("refs/heads/f".into(), d)],
+        };
+        m.write(&gd, None).unwrap();
+        // Every read fails: git can't even start.
+        let bin = crate::git_bin::GitBinary { path: "/nonexistent/git".into(), version: (2, 51, 0) };
+        let broken = GitRunner::new(bin, Env::new());
+        let res = m.finish(&broken, r.path(), &gd);
+        assert_eq!(res, OpResult { message: Some("Rebased main.".into()), ..OpResult::default() });
+        assert!(!Marker::dir(&gd).exists());
+    }
+
+    #[test]
     fn update_ref_targets_respects_config_and_worktrees() {
         let (r, [_a, b, c, _d]) = linear();
         r.git(&["branch", "at-b", &b]);
@@ -1013,10 +1188,11 @@ mod tests {
         r.git(&["worktree", "add", wt_path.to_str().unwrap(), "at-c"]);
         let p = plan(&r, None).unwrap();
 
-        assert!(update_ref_targets(&rn(), r.path(), &p.commits).unwrap().is_empty());
+        let shas: Vec<&str> = p.commits.iter().map(|c| c.sha.as_str()).collect();
+        assert!(update_ref_targets(&rn(), r.path(), &shas).unwrap().is_empty());
 
         r.git(&["config", "rebase.updateRefs", "true"]);
-        let got = update_ref_targets(&rn(), r.path(), &p.commits).unwrap();
+        let got = update_ref_targets(&rn(), r.path(), &shas).unwrap();
         assert_eq!(got, [("refs/heads/at-b".to_string(), b)]);
     }
 }
