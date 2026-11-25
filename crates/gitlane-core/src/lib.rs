@@ -3,8 +3,9 @@
 pub mod env;
 pub mod git_bin;
 pub mod index;
+pub mod layout;
+pub mod repo;
 pub mod runner;
+pub mod tabs;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
-pub mod repo;
-pub mod tabs;
