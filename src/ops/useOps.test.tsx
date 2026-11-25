@@ -160,7 +160,7 @@ test("failed stream op keeps the panel open until closed", async () => {
 test("cancel_calls_opCancel_with_current_id", async () => {
   const d = deferred<OpResult>();
   runOp.mockResolvedValueOnce(OK).mockReturnValueOnce(d.promise);
-  const { hook } = setup();
+  const { hook, onError } = setup();
   act(() => {
     void hook.result.current.run({ kind: "StageAll" });
   });
@@ -176,6 +176,9 @@ test("cancel_calls_opCancel_with_current_id", async () => {
   d.reject("Cancelled");
   await flush();
   expect(await outcome).toEqual({ ok: false, error: "Cancelled", cancelled: true });
+  // The user asked for it: no error banner, the panel says so.
+  expect(onError).not.toHaveBeenCalled();
+  expect(hook.result.current.panel).toMatchObject({ running: false, error: "Cancelled" });
   // Nothing running: cancel is a no-op.
   opCancel.mockClear();
   act(() => hook.result.current.cancel());

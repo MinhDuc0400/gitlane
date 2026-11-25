@@ -957,6 +957,24 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_lower_stash_emits_refs_event() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        for n in ["2", "3"] {
+            repo.write(&[("a", n)]);
+            repo.git(&["stash", "push", "-m", n]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let _sess = s.get_or_open(&root, ANY).unwrap();
+        warm_up(&rx);
+        repo.git(&["stash", "drop", "stash@{1}"]);
+        // The side panel reloads on refs events only; it lists stashes.
+        next_event(&rx, Duration::from_secs(3), |e| e.refs).expect("no refs event for the dropped stash");
+    }
+
+    #[test]
     fn watcher_refresh_skips_rebuild_when_refs_unchanged() {
         let (repo, _dir, _s, rx, root, sess) = watched_repo();
         let head = root.join(".git/HEAD");

@@ -6,14 +6,16 @@ import type { Op, OpOutputEvent, OpResult } from "../types";
 /**
  * How an op ended. `cancelled` is true exactly when the error is `"Cancelled"`, the Display of
  * the backend's `GitError::Cancelled` (an op stopped through `cancel()`); callers can rely on
- * it to skip reporting a failure the user asked for.
+ * it to skip reporting a failure the user asked for (`useOps` itself never passes a cancel
+ * to `onError`).
  */
 export type OpOutcome = { ok: true; result: OpResult } | { ok: false; error: string; cancelled: boolean };
 
 export interface RunOpts {
   /** Show the output panel (titled `label`) with the op's streamed output. */
   stream?: boolean;
-  /** Do not report a failure through `onError` (the caller shows it its own way). */
+  /** Do not report a failure through `onError` (the caller shows it its own way). A cancelled
+   * op is never reported there. */
   quietError?: boolean;
   /** Run now, outside the queue, without the panel (e.g. a background fetch). */
   background?: boolean;
@@ -109,9 +111,11 @@ export function useOps(root: string | null, onError: (message: string) => void) 
           return { ok: true, result };
         } catch (e) {
           const error = message(e);
+          const cancelled = error === CANCELLED;
           if (mine()) setPanel((p) => p && { ...p, running: false, error });
-          if (!opts.quietError) onErrorRef.current(error);
-          return { ok: false, error, cancelled: error === CANCELLED };
+          // A cancel is what the user asked for: the panel says "Cancelled", no banner.
+          if (!cancelled && !opts.quietError) onErrorRef.current(error);
+          return { ok: false, error, cancelled };
         } finally {
           if (running.current === id) running.current = null;
         }

@@ -211,9 +211,11 @@ pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitE
     Ok(data)
 }
 
-/// A hash of every ref and of HEAD (what it names and the commit it resolves to): equal
-/// fingerprints mean the commit graph needs no rebuild. Staging, the working copy and the
-/// object store do not change it.
+/// A hash of every ref, of HEAD (what it names and the commit it resolves to), of the stash
+/// list and of the linked worktrees: equal fingerprints mean neither the commit graph nor the
+/// side panel needs a reload. Staging, the working copy and the object store do not change it.
+/// (Dropping a stash other than the newest only rewrites the stash reflog, and a linked
+/// worktree's HEAD is no ref here, so the ref listing alone would miss both.)
 pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError> {
     let refs = runner.run(root, &["for-each-ref", "--format=%(refname)%00%(objectname)"], Access::Read)?;
     // Exit 1 (with `-q`): HEAD does not resolve yet (unborn branch).
@@ -226,8 +228,10 @@ pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError
     } else {
         runner.run(root, &["rev-parse", "--symbolic-full-name", "HEAD"], Access::Read)?
     };
+    let stashes = runner.run(root, &["stash", "list", "--format=%H"], Access::Read)?;
+    let worktrees = runner.run(root, &["worktree", "list", "--porcelain", "-z"], Access::Read)?;
     let mut h = DefaultHasher::new();
-    for part in [&refs.stdout, &name.stdout, &sha.stdout] {
+    for part in [&refs.stdout, &name.stdout, &sha.stdout, &stashes.stdout, &worktrees.stdout] {
         h.write_usize(part.len());
         h.write(part);
     }
@@ -412,6 +416,44 @@ mod tests {
         r.write(&[("a", "2")]);
         r.git(&["add", "a"]);
         assert_eq!(fp(), on_x, "staging changes no ref");
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_lower_stash_is_dropped() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1\n")]);
+        for n in ["2", "3", "4"] {
+            r.write(&[("a", n)]);
+            r.git(&["stash", "push", "-m", n]);
+        }
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        let before = fp();
+        // Only the stash reflog changes; refs/stash still names the same commit.
+        r.git(&["stash", "drop", "stash@{1}"]);
+        assert_ne!(fp(), before);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_linked_worktrees() {
+        let r = TestRepo::new_in("repo");
+        r.commit("base", &[("a", "1")]);
+        r.branch("other");
+        r.git(&["worktree", "add", "../wt", "-b", "wtb"]);
+        let wt = r.path().parent().unwrap().join("wt");
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        let before = fp();
+        let out = std::process::Command::new("git")
+            .args(["checkout", "-q", "other"])
+            .current_dir(&wt)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let switched = fp();
+        assert_ne!(switched, before, "linked worktree switched branch");
+        r.git(&["worktree", "remove", "../wt"]);
+        assert_ne!(fp(), switched, "linked worktree removed");
     }
 
     /// Manual check: `cargo test -p gitlane-core team_repo_side_panel -- --ignored --nocapture`.
