@@ -127,7 +127,7 @@ PEAK TOTAL 282.3 MiB
 
 ## Phase 2
 
-Date: 2026-11-25. Git sha: 49b9352 (the perf hook and script changes; the measured binary is the release build of exactly that commit, `pnpm tauri build --no-bundle`, executable `target/release/gitlane`, no bundle). Settle 60 s for idle runs; peak runs have no settle and are timed by the app's `diff_open` / `diff_closed` lines. Every run uses a fresh `GITLANE_DATA_DIR` and `GITLANE_NO_AUTOFETCH=1` (the script sets both), so nothing was ever fetched into `~/code/team-repo`. Sizes are MiB, per-process footprint with the process's peak in brackets. Raw script output for every run is in `.superpowers/sdd/2026-11-25-phase-2-everyday-changes/task-13-report.md`.
+Date: 2026-11-25. Git sha: 49b9352 (the perf hook and script changes; the measured binary is the release build of exactly that commit, `pnpm tauri build --no-bundle`, executable `target/release/gitlane`, no bundle). Settle 60 s for idle runs; peak runs have no settle and are timed by the app's `diff_open` / `diff_closed` lines. Every run uses a fresh `GITLANE_DATA_DIR` and `GITLANE_NO_AUTOFETCH=1` (the script sets both), so nothing was ever fetched into `~/code/team-repo`. Sizes are MiB, per-process footprint with the process's peak in brackets. Raw script output for every run is in [`measurements-phase2-raw.txt`](measurements-phase2-raw.txt). Because of `GITLANE_NO_AUTOFETCH=1`, every idle number here is without background fetch: the default configuration (a fetch plus a refresh every minute) is unmeasured.
 
 Peak diff: commit `2639c0785016039ff723dcc5d94c6a7bed94e534` ("add account verify event action."), the largest `package-lock.json` change of team-repo's last 30 commits (+22,214 / -51 lines). The app opens it 5 s after the repo shows (forced past the size cap), reports `diff_open` once the diff data has loaded, and closes it 30 s later. The 5 s timer starts when the repo appears, not at the graph's first paint (the first paint follows within about 0.5 s).
 
@@ -185,17 +185,18 @@ Question: the first launch after the build measured TOTAL 359.6 MiB (WebContent 
 | cycle 2, cleared | 120 s | 208.9 (250.6) | 81.8 (88.9) | 28.9 | **326.1** | 376.5 | 201 |
 
 Findings:
-- It is **not tied to the first launch or to cleared caches**: the warm-up (first launch of the batch, no clear) was normal (131.9) and a cache-cleared launch was normal too (125.4). Across all 11 team-repo idle launches in this phase, 6 were normal (about 125-132) and 5 were high (182-360); 2 of the 11 exceeded 300 MiB (359.6 and 326.1).
+- It is **not tied to the first launch or to cleared caches**: the warm-up (first launch of the batch, no clear) was normal (131.9) and a cache-cleared launch was normal too (125.4). Across all 10 completed team-repo idle launches in this phase (359.6, 124.6, 212.5, 182.0, 125.4, 326.1, warm-up 131.9, 203.7, 130.1, 131.9), 5 were normal (about 125-132) and 5 were high (182-360); 2 of 10 exceeded 300 MiB (359.6 and 326.1).
 - The growth is in WebContent (82 -> 128-240 MiB, with a one-off peak of 1154.8) and GPU (10-15 -> 20-84 MiB). The gitlane process and Networking stay flat.
 - It does **not drop back by 120 s**: the 326.1 sample was taken at 120 s and still had WebContent 208.9 and GPU 81.8.
 - In two of the high runs (203.7 and 212.5) the app printed a **second `first_paint` line** (about 100 ms), meaning the graph was opened a second time during the settle. The other high runs had a single line, so this is not the whole story.
-- Not root-caused. Phase 1's runs (nine launches, all 125-149 MiB) never showed it, so it is probably new in Phase 2 (extra refreshes from the watcher / working-status path are the first suspect). The three measured runs of each kind all met the targets, but the idle target is **not met reliably**: about 1 launch in 5 exceeds 300 MiB.
+- Not root-caused. Phase 1's runs (nine launches, all 125-149 MiB) never showed it, so it is probably new in Phase 2 (extra refreshes from the watcher / working-status path are the first suspect). The three measured runs of each kind all met the targets, but the idle target is **not met reliably**: about half of the launches are high, and 2 of 10 exceeded 300 MiB.
+- **Open.** The owner chose not to investigate the high idle memory further in Phase 2; it remains an open issue.
 
 ### Target check
 
 | target | result |
 |---|---|
-| idle TOTAL <= 300 MiB, team-repo, every measured run | PASS in the three measured runs (worst 203.7); **intermittently exceeded in other launches** (359.6, 326.1), see investigation |
+| idle TOTAL <= 300 MiB, team-repo, every measured run | PASS (measured) / FAIL (intermittent): worst 203.7 in the three measured runs; exceeded in 2 of 10 launches (359.6, 326.1), see investigation |
 | idle TOTAL <= 300 MiB, synthetic-100k | PASS, worst 145.8 |
 | first paint < 500 ms on team-repo / < 1 s on 100k | PASS, worst 231 ms (measured runs) / 526 ms |
 | sample A (diff open) <= 450 MiB | PASS, worst 156.4 |
@@ -207,7 +208,7 @@ Findings:
 Run on a **throwaway clone** of team-repo with a local bare remote (never `~/code/team-repo`):
 `git clone --bare ~/code/team-repo /tmp/team-repo-remote.git; git clone ~/code/team-repo /tmp/team-repo-work; git -C /tmp/team-repo-work remote set-url origin /tmp/team-repo-remote.git`; launch with a fresh `GITLANE_DATA_DIR` and open only `/tmp/team-repo-work`. Check each result against `git` in a terminal.
 
-Known issue to look at first: **intermittent high idle memory** (see the first-launch investigation: about 1 launch in 5 sits at 180-360 MiB with WebContent and GPU grown, sometimes with a second `first_paint`). Watch Activity Monitor on a few fresh launches and say whether you see it.
+Known issue to look at first: **intermittent high idle memory** (see the first-launch investigation: about half of launches sit at 180-360 MiB with WebContent and GPU grown, sometimes with a second `first_paint`). Watch Activity Monitor on a few fresh launches and say whether you see it.
 
 Working copy and staging
 - [ ] Edit a file in an editor: the WIP row label updates within about 1 s ("1 change", singular).
