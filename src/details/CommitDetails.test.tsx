@@ -102,10 +102,10 @@ test("file context menu offers open, reveal and copy path", async () => {
   await waitFor(() => expect(showContextMenu).toHaveBeenCalled());
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Open in editor", "Reveal in Finder", "Copy path"]);
-  items[0].action();
+  items[0].action!();
   expect(api.openInEditor).toHaveBeenCalledWith("/r/src/a.ts");
-  items[1].action();
+  items[1].action!();
   await waitFor(() => expect(onError).toHaveBeenCalledWith("File not found: /r/src/a.ts"));
-  items[2].action();
+  items[2].action!();
   expect(writeText).toHaveBeenCalledWith("/r/src/a.ts");
 });

@@ -124,3 +124,126 @@ PEAK TOTAL 282.3 MiB
 | first paint < 1 s on 100k | PASS, worst 437 ms |
 | idle TOTAL <= 300 MiB | PASS, worst 149.0 MiB |
 | <= 1/3 of GitKraken | pending a like-for-like GitKraken run (indicative: 149.0 / 1193 = 12.5%) |
+
+## Phase 2
+
+Date: 2026-11-25. Git sha: 49b9352 (the perf hook and script changes; the measured binary is the release build of exactly that commit, `pnpm tauri build --no-bundle`, executable `target/release/gitlane`, no bundle). Settle 60 s for idle runs; peak runs have no settle and are timed by the app's `diff_open` / `diff_closed` lines. Every run uses a fresh `GITLANE_DATA_DIR` and `GITLANE_NO_AUTOFETCH=1` (the script sets both), so nothing was ever fetched into `~/code/team-repo`. Sizes are MiB, per-process footprint with the process's peak in brackets. Raw script output for every run is in [`measurements-phase2-raw.txt`](measurements-phase2-raw.txt). Because of `GITLANE_NO_AUTOFETCH=1`, every idle number here is without background fetch: the default configuration (a fetch plus a refresh every minute) is unmeasured.
+
+Peak diff: commit `2639c0785016039ff723dcc5d94c6a7bed94e534` ("add account verify event action."), the largest `package-lock.json` change of team-repo's last 30 commits (+22,214 / -51 lines). The app opens it 5 s after the repo shows (forced past the size cap), reports `diff_open` once the diff data has loaded, and closes it 30 s later. The 5 s timer starts when the repo appears, not at the graph's first paint (the first paint follows within about 0.5 s).
+
+### Idle: Gitlane on `~/code/team-repo`
+
+| run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint |
+|---|---|---|---|---|---|---|---|
+| warm-up / first launch after build | 83.2 (125.0) | 26.6 (28.5) | 15.3 (77.3) | 6.8 (8.1) | 131.9 | 238.9 | 214 ms |
+| 1 | 134.1 (371.8) | 27.6 (30.1) | 35.6 (96.0) | 6.4 (8.0) | **203.7** | 505.9 | 206 ms, then 99 ms (second line) |
+| 2 | 82.8 (129.9) | 25.9 (29.0) | 15.3 (80.3) | 6.2 (7.7) | **130.1** | 247.0 | 231 ms |
+| 3 | 82.8 (129.7) | 27.5 (29.9) | 15.1 (77.9) | 6.5 (7.3) | **131.9** | 244.8 | 200 ms |
+
+The warm-up row is the first launch of the measured batch and is kept separate; the targets apply to runs 1-3.
+
+### Idle: Gitlane on `synthetic-100k`
+
+| run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint |
+|---|---|---|---|---|---|---|---|
+| 1 | 80.9 (132.4) | 41.6 (53.5) | 16.6 (81.3) | 6.8 (8.2) | **145.8** | 275.4 | 526 ms |
+| 2 | 80.8 (109.8) | 40.6 (54.2) | 16.2 (82.0) | 6.7 (7.9) | **144.3** | 253.8 | 503 ms |
+| 3 | 80.2 (147.1) | 41.1 (56.8) | 16.5 (84.3) | 6.5 (7.4) | **144.3** | 295.6 | 502 ms |
+
+(Phase 1's last fix gave 360-437 ms here; this is about 100 ms slower, still under the 1 s target. Not investigated.)
+
+### Peak: team-repo with the `package-lock.json` diff open
+
+Sample A is 20 s after `diff_open`; sample B is 60 s after `diff_closed`.
+
+| run | sample | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL |
+|---|---|---|---|---|---|---|---|
+| 1 | A | 103.0 (184.3) | 26.6 (36.3) | 9.8 (87.3) | 6.6 (8.0) | **146.0** | 315.8 |
+| 1 | B | 101.5 (184.3) | 26.6 (36.3) | 12.2 (87.3) | 6.6 (8.0) | **146.9** | 315.8 |
+| 2 | A | 105.1 (180.7) | 26.5 (36.2) | 16.7 (82.5) | 6.8 (8.5) | **155.0** | 307.8 |
+| 2 | B | 101.4 (180.7) | 26.5 (36.2) | 17.0 (82.5) | 6.7 (8.5) | **151.7** | 307.8 |
+| 3 | A | 100.6 (171.1) | 35.4 (38.0) | 14.5 (83.0) | 5.9 (7.6) | **156.4** | 299.7 |
+| 3 | B | 99.9 (171.1) | 35.5 (38.0) | 16.7 (83.0) | 6.6 (7.6) | **158.8** | 299.7 |
+
+`diff_open` (time from opening the diff to its data being loaded): 64, 68 and 59 ms; first_paint 270, 212 and 204 ms; `diff_closed` was reported in every run. Opening the 22k-line diff costs only about 20 MiB in WebContent (the diff view is virtualized). The check measures memory, not what is drawn; whether the diff looks right is on the owner checklist.
+
+### GitKraken (read-only)
+
+`node scripts/measure-memory.mjs gitkraken` while GitKraken was already running (9 processes): TOTAL **1323.3 MiB**, PEAK TOTAL 2213.7 MiB (largest: a Renderer at 823.6). Which repos it had open could not be seen, so this is **like-for-like unverified (owner to confirm only team-repo open)**. Against it, Gitlane's worst measured team-repo idle run (203.7) is 15.4% and its worst peak sample (158.8) is 12.0%.
+
+### First-launch investigation (intermittent high idle memory)
+
+Question: the first launch after the build measured TOTAL 359.6 MiB (WebContent 240.0, GPU 84.0). Does it reproduce after clearing the app's own caches (`~/Library/Caches/dev.gitlane.app`, `~/Library/Caches/gitlane`, `~/Library/WebKit/dev.gitlane.app`, `~/Library/WebKit/gitlane`; only those four were deleted), and does it drop by 120 s? Each launch: team-repo, caches cleared first.
+
+| launch | settle | WebContent | GPU | gitlane | TOTAL | PEAK TOTAL | first_paint lines |
+|---|---|---|---|---|---|---|---|
+| first after build (no cache clear) | 60 s | 240.0 (240.1) | 84.0 (96.5) | 28.9 | **359.6** | 374.9 | 279 |
+| same binary, next launch | 60 s | 81.8 (153.1) | 9.8 (81.9) | 26.1 | 124.6 | 271.5 | 241 |
+| cycle 1, cleared | 60 s | 148.8 (239.2) | 27.7 (88.3) | 29.4 | 212.5 | 365.0 | 212, then 102 |
+| cycle 1, cleared | 120 s | 128.2 (**1154.8**) | 19.2 (101.1) | 28.1 | 182.0 | 1292.4 | 194 |
+| cycle 2, cleared | 60 s | 82.1 (138.0) | 9.9 (85.4) | 27.1 | 125.4 | 261.1 | 259 |
+| cycle 2, cleared | 120 s | 208.9 (250.6) | 81.8 (88.9) | 28.9 | **326.1** | 376.5 | 201 |
+
+Findings:
+- It is **not tied to the first launch or to cleared caches**: the warm-up (first launch of the batch, no clear) was normal (131.9) and a cache-cleared launch was normal too (125.4). Across all 10 completed team-repo idle launches in this phase (359.6, 124.6, 212.5, 182.0, 125.4, 326.1, warm-up 131.9, 203.7, 130.1, 131.9), 5 were normal (about 125-132) and 5 were high (182-360); 2 of 10 exceeded 300 MiB (359.6 and 326.1).
+- The growth is in WebContent (82 -> 128-240 MiB, with a one-off peak of 1154.8) and GPU (10-15 -> 20-84 MiB). The gitlane process and Networking stay flat.
+- It does **not drop back by 120 s**: the 326.1 sample was taken at 120 s and still had WebContent 208.9 and GPU 81.8.
+- In two of the high runs (203.7 and 212.5) the app printed a **second `first_paint` line** (about 100 ms), meaning the graph was opened a second time during the settle. The other high runs had a single line, so this is not the whole story.
+- Not root-caused. Phase 1's runs (nine launches, all 125-149 MiB) never showed it, so it is probably new in Phase 2 (extra refreshes from the watcher / working-status path are the first suspect). The three measured runs of each kind all met the targets, but the idle target is **not met reliably**: about half of the launches are high, and 2 of 10 exceeded 300 MiB.
+- **Open.** The owner chose not to investigate the high idle memory further in Phase 2; it remains an open issue.
+
+### Target check
+
+| target | result |
+|---|---|
+| idle TOTAL <= 300 MiB, team-repo, every measured run | PASS (measured) / FAIL (intermittent): worst 203.7 in the three measured runs; exceeded in 2 of 10 launches (359.6, 326.1), see investigation |
+| idle TOTAL <= 300 MiB, synthetic-100k | PASS, worst 145.8 |
+| first paint < 500 ms on team-repo / < 1 s on 100k | PASS, worst 231 ms (measured runs) / 526 ms |
+| sample A (diff open) <= 450 MiB | PASS, worst 156.4 |
+| sample B (60 s after close) <= 300 MiB | PASS, worst 158.8 |
+| <= 1/3 of GitKraken | PASS on paper (worst 15.4%), like-for-like unverified |
+
+## Phase 2: owner checks (real app)
+
+Run on a **throwaway clone** of team-repo with a local bare remote (never `~/code/team-repo`):
+`git clone --bare ~/code/team-repo /tmp/team-repo-remote.git; git clone ~/code/team-repo /tmp/team-repo-work; git -C /tmp/team-repo-work remote set-url origin /tmp/team-repo-remote.git`; launch with a fresh `GITLANE_DATA_DIR` and open only `/tmp/team-repo-work`. Check each result against `git` in a terminal.
+
+Known issue to look at first: **intermittent high idle memory** (see the first-launch investigation: about half of launches sit at 180-360 MiB with WebContent and GPU grown, sometimes with a second `first_paint`). Watch Activity Monitor on a few fresh launches and say whether you see it.
+
+Working copy and staging
+- [ ] Edit a file in an editor: the WIP row label updates within about 1 s ("1 change", singular).
+- [ ] Stage and unstage whole files; discard a file and Discard all (each confirms).
+- [ ] Open a file with three hunks. Stage hunk 2, then compare `git diff --cached`. Click two gutters and shift-click a range, Stage N lines, compare `git diff --cached`. On the Staged side select one line and Unstage 1 line. Discard hunk confirms (Cancel leaves the file).
+- [ ] Edit the file in an editor between showing the diff and clicking Stage: git's stale error shows in the banner and the diff reloads.
+- [ ] Split mode with a 300-character line scrolls horizontally. With a diff open, Cmd+F does nothing to the graph; after closing the diff, Cmd+F opens the find bar.
+- [ ] Open the `package-lock.json` diff of the peak commit from the details panel (Load anyway): scrolling is smooth and the memory stays near the numbers above.
+
+Commit, amend, hooks
+- [ ] Commit with a `pre-commit` hook that prints and sleeps 5 s: output streams into the panel while the graph still scrolls; Cancel works.
+- [ ] Amend a commit (message and content).
+
+Remotes
+- [ ] Push a new branch: the toast says it was pushed to origin and set as upstream.
+- [ ] Commit in the bare remote from a second clone, Fetch, then Pull in each mode (repo default, merge, rebase, fast-forward only) on diverged history; check the graph each time.
+- [ ] Push while the remote is ahead: "Pull first" toast. After an amend, push again: "Push was rejected" with Force push..., the confirm, then it succeeds (also through the menu's Force push with lease).
+- [ ] Auto-fetch: leave the app idle for 2 minutes: background fetches appear in the log with no panel, and the scroll position and selection stay put. Switch Auto-fetch to Off and the fetches stop. With origin pointed at a missing path the Fetch button shows a red dot with the error; restoring the path clears it after the next fetch.
+- [ ] Fetch with `core.sshCommand="sleep 30 #"` on an ssh URL, then Cancel: "Cancelled" within about 1 s and no banner.
+- [ ] A passphrase-protected key without an agent: the error shows git's message plus the terminal hint.
+- [ ] Launch with `GITLANE_NO_AUTOFETCH=1`: no background fetches, a manual Fetch still works.
+
+Branches, stashes, tags
+- [ ] Checkout, create, rename, delete branches. Delete an unmerged branch: first confirm, then the "not fully merged" second confirm. Delete a remote branch confirms.
+- [ ] Double-click a remote branch: a tracking branch is created and checked out; double-click another whose local branch exists: the existing one is reused.
+- [ ] Right-click menus on every row kind; the Branch prompt works with Esc, Enter and a Vietnamese IME (Enter while composing does not submit).
+- [ ] Stash with an untracked file, then Pop: the file returns; Pop is disabled with no stash. Stash drop confirms.
+- [ ] Create and delete tags (delete confirms).
+- [ ] Solo/Hide, including double-clicking them: never checks anything out.
+
+Commit menu and restore
+- [ ] Each commit-menu item: checkout, create branch here, cherry-pick, revert, reset soft/mixed/hard, create patch (save dialog), Copy SHA.
+- [ ] Reset hard two commits back (confirms), then "Restore previous state" from the toast and from the commit menu. Cherry-pick a commit, then restore.
+- [ ] In a terminal, start `git rebase -i` that stops on a conflict: the banner shows the step counts. Resolve in an editor and press Continue; start another and press Abort (confirms).
+
+Phase 1 checks still pending (from the carry-forward file)
+- [ ] On team-repo and the 100k repo: lanes at merges, smooth end-to-end scroll, Cmd+F, native menus, clipboard copy, console free of CSP errors, details and diffs (unified/split, ignore whitespace, merge parent, Load anyway), Esc keeps the scroll position, solo/hide, a live refresh keeps your place.
+- [ ] Like-for-like GitKraken memory: only team-repo open in GitKraken, settled 60 s, then `node scripts/measure-memory.mjs gitkraken`. Gitlane's worst measured idle is 203.7 MiB, so GitKraken must be at least about 611 MiB for the one-third target.

@@ -19,6 +19,7 @@ const data: SidePanelData = {
   ],
   tags: [{ name: "v1", full: "refs/tags/v1", sha: "e5" }],
   stashes: [{ index: 0, name: "stash@{0}", sha: "f6", message: "WIP on main" }],
+  errors: [],
   worktrees: [
     { path: "/repo", branch: "main", sha: "a1", is_current: true, locked: false, prunable: false },
     { path: "/wt", branch: "wtb", sha: "a1", is_current: false, locked: false, prunable: false },
@@ -26,17 +27,23 @@ const data: SidePanelData = {
 };
 const none: GraphFilter = { solo: [], hidden: [] };
 
-function setup(filter: GraphFilter = none) {
+function setup(filter: GraphFilter = none, panelData: SidePanelData | null = data, panelError: string | null = null) {
   const props = {
     root: "/repo",
-    data,
     filter,
     onJump: vi.fn(),
     onShowCommit: vi.fn(),
     onSetFilter: vi.fn(),
     onOpenRepo: vi.fn(),
+    onLocalMenu: vi.fn(),
+    onRemoteMenu: vi.fn(),
+    onTagMenu: vi.fn(),
+    onStashMenu: vi.fn(),
+    onLocalOpen: vi.fn(),
+    onRemoteOpen: vi.fn(),
+    onRetry: vi.fn(),
   };
-  render(<SidePanel {...props} />);
+  render(<SidePanel {...props} data={panelData} error={panelError} />);
   return props;
 }
 
@@ -70,7 +77,40 @@ test("Solo and Hide toggle filter membership", () => {
   fireEvent.click(screen.getByRole("button", { name: "Solo main" }));
   expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: ["refs/heads/main"], hidden: [] });
   fireEvent.click(screen.getByRole("button", { name: "Hide v1" }));
-  expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: [], hidden: ["refs/tags/v1"] });
+  // The filter prop has not changed yet, but the second click builds on the first.
+  expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: ["refs/heads/main"], hidden: ["refs/tags/v1"] });
+});
+
+test("two rapid clicks before the filter prop updates both take effect", () => {
+  const p = setup();
+  fireEvent.click(screen.getByRole("button", { name: "Solo main" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide old" }));
+  expect(p.onSetFilter).toHaveBeenNthCalledWith(1, { solo: ["refs/heads/main"], hidden: [] });
+  expect(p.onSetFilter).toHaveBeenNthCalledWith(2, { solo: ["refs/heads/main"], hidden: ["refs/heads/old"] });
+});
+
+test("a new filter prop replaces what earlier clicks assumed", () => {
+  const props = {
+    root: "/repo",
+    data,
+    error: null,
+    onRetry: vi.fn(),
+    onJump: vi.fn(),
+    onShowCommit: vi.fn(),
+    onSetFilter: vi.fn(),
+    onOpenRepo: vi.fn(),
+    onLocalMenu: vi.fn(),
+    onRemoteMenu: vi.fn(),
+    onTagMenu: vi.fn(),
+    onStashMenu: vi.fn(),
+    onLocalOpen: vi.fn(),
+    onRemoteOpen: vi.fn(),
+  };
+  const { rerender } = render(<SidePanel {...props} filter={none} />);
+  fireEvent.click(screen.getByRole("button", { name: "Solo main" }));
+  rerender(<SidePanel {...props} filter={{ solo: [], hidden: ["refs/tags/v1"] }} />);
+  fireEvent.click(screen.getByRole("button", { name: "Solo old" }));
+  expect(props.onSetFilter).toHaveBeenLastCalledWith({ solo: ["refs/heads/old"], hidden: ["refs/tags/v1"] });
 });
 
 test("an active Solo or Hide is marked and a second click removes it", () => {
@@ -112,4 +152,54 @@ test("the checked-out branch is marked", () => {
   setup();
   const row = screen.getByText("main", { selector: ".sp-name" }).closest(".sp-row") as HTMLElement;
   expect(within(row).getByLabelText("Checked out")).toBeTruthy();
+});
+
+test("double-click a remote branch opens it; right-click rows ask for their menus", () => {
+  const p = setup();
+  fireEvent.doubleClick(screen.getByText("origin/other"));
+  expect(p.onRemoteOpen).toHaveBeenCalledWith(data.remote[2]);
+  fireEvent.doubleClick(screen.getByText("feature/x"));
+  expect(p.onLocalOpen).toHaveBeenCalledWith(data.local[1]);
+
+  fireEvent.contextMenu(screen.getByText("feature/x"));
+  expect(p.onLocalMenu).toHaveBeenCalledWith(data.local[1]);
+  fireEvent.contextMenu(screen.getByText("origin/other"));
+  expect(p.onRemoteMenu).toHaveBeenCalledWith(data.remote[2]);
+  fireEvent.contextMenu(screen.getByText("v1"));
+  expect(p.onTagMenu).toHaveBeenCalledWith(data.tags[0]);
+  fireEvent.contextMenu(screen.getByText("stash@{0}"));
+  expect(p.onStashMenu).toHaveBeenCalledWith(data.stashes[0]);
+});
+
+test("a failed load shows the error with Retry instead of Loading", () => {
+  const p = setup(none, null, "git exploded");
+  expect(screen.queryByText("Loading…")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain("git exploded");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(p.onRetry).toHaveBeenCalledTimes(1);
+});
+
+test("sections that failed to load are reported next to the ones that did", () => {
+  setup(none, { ...data, stashes: [], errors: ["Stashes: fatal: bad object"] });
+  expect(screen.getByRole("alert").textContent).toContain("Stashes: fatal: bad object");
+  expect(section(/^Local \(3\)/)).toBeTruthy();
+});
+
+test("double-clicking Solo or Hide never opens the branch", () => {
+  const p = setup();
+  for (const name of ["Solo feature/x", "Hide feature/x", "Solo origin/other", "Hide origin/other"]) {
+    fireEvent.doubleClick(screen.getByRole("button", { name }));
+  }
+  expect(p.onLocalOpen).not.toHaveBeenCalled();
+  expect(p.onRemoteOpen).not.toHaveBeenCalled();
+});
+
+test("after a failed filter change the next click builds on the applied filter", async () => {
+  const p = setup();
+  p.onSetFilter.mockResolvedValueOnce(false);
+  fireEvent.click(screen.getByRole("button", { name: "Solo main" }));
+  await Promise.resolve();
+  await Promise.resolve();
+  fireEvent.click(screen.getByRole("button", { name: "Hide old" }));
+  expect(p.onSetFilter).toHaveBeenLastCalledWith({ solo: [], hidden: ["refs/heads/old"] });
 });

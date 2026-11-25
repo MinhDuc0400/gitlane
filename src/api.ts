@@ -6,9 +6,13 @@ import type {
   FindResult,
   GraphFilter,
   GraphSummary,
+  Op,
+  OpResult,
   RowsPage,
   SidePanelData,
   TabsView,
+  WorkingDiff,
+  WorkingStatus,
 } from "./types";
 
 export const getTabs = () => invoke<TabsView>("get_tabs");
@@ -28,6 +32,8 @@ export const graphRowOf = (root: string, sha: string) =>
   invoke<number | null>("graph_row_of", { root, sha });
 export const sidePanel = (root: string) => invoke<SidePanelData>("side_panel", { root });
 export const reportPerf = (name: string, ms: number) => invoke<void>("report_perf", { name, ms });
+/** `[sha, path]` from `GITLANE_PERF_DIFF` (set by the memory script), else null. */
+export const perfDiffTarget = () => invoke<[string, string] | null>("perf_diff_target");
 
 export const commitDetails = (root: string, sha: string) =>
   invoke<CommitDetails>("commit_details", { root, sha });
@@ -45,3 +51,21 @@ export const fileDiff = (
 ) => invoke<FileDiff>("file_diff", { root, sha, parent, path, oldPath, ignoreWhitespace, force });
 export const openInEditor = (path: string) => invoke<void>("open_in_editor", { path });
 export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });
+/** Writes the commit's patch (`git format-patch`) to `dest`, an absolute file path. */
+export const createPatch = (root: string, sha: string, dest: string) =>
+  invoke<void>("create_patch", { root, sha, dest });
+
+/** Every write to a repo. `opId` names the op for `opCancel` and its `op-output` events. */
+export const runOp = (root: string, opId: number, op: Op) => invoke<OpResult>("run_op", { root, opId, op });
+/** False when no op with this id is running. */
+export const opCancel = (opId: number) => invoke<boolean>("op_cancel", { opId });
+export const workingStatus = (root: string) => invoke<WorkingStatus>("working_status", { root });
+export const workingDiff = (
+  root: string,
+  path: string,
+  oldPath: string | null,
+  staged: boolean,
+  untracked: boolean,
+  ignoreWhitespace: boolean,
+  force: boolean,
+) => invoke<WorkingDiff>("working_diff", { root, path, oldPath, staged, untracked, ignoreWhitespace, force });

@@ -180,4 +180,126 @@ export interface SidePanelData {
   tags: TagRef[];
   stashes: StashEntry[];
   worktrees: Worktree[];
+  /** One message per section that failed to load (that section is empty). */
+  errors: string[];
+}
+
+// ---- Working copy (Phase 2) ----
+
+export type WipStatus =
+  | "Added"
+  | "Modified"
+  | "Deleted"
+  | "Renamed"
+  | "Copied"
+  | "TypeChanged"
+  | "Untracked"
+  | "Conflicted";
+
+export interface WipFile {
+  path: string;
+  old_path: string | null;
+  status: WipStatus;
+}
+
+export type OperationKind = "Merge" | "Rebase" | "CherryPick" | "Revert";
+
+/** A merge, rebase, cherry-pick or revert in progress. */
+export interface Operation {
+  kind: OperationKind;
+  step: number | null;
+  total: number | null;
+  head_name: string | null;
+}
+
+export interface WorkingStatus {
+  /** HEAD sha; null on an unborn branch. */
+  head: string | null;
+  /** Short branch name; null when detached. */
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  staged: WipFile[];
+  unstaged: WipFile[];
+  conflicted: WipFile[];
+  operation: Operation | null;
+}
+
+/** A working-copy or staged diff; `hash` identifies the exact patch for hunk/line actions. */
+export type WorkingDiff = FileDiff & { hash: string | null };
+
+// ---- Ops (every write goes through `run_op`) ----
+
+export type PatchAction = "Stage" | "Unstage" | "Discard";
+
+/** `Default` follows the repo's own config (`pull.rebase`, `pull.ff`). */
+export type PullMode = "Default" | "Merge" | "Rebase" | "FfOnly";
+
+export type Op =
+  | { kind: "StageFiles"; paths: string[] }
+  | { kind: "UnstageFiles"; paths: string[] }
+  | { kind: "StageAll" }
+  | { kind: "UnstageAll" }
+  | { kind: "DiscardFiles"; paths: string[] }
+  | { kind: "DiscardAll" }
+  | { kind: "Patch"; action: PatchAction; path: string; hunk: number; lines: number[] | null; hash: string }
+  | { kind: "Commit"; message: string; amend: boolean }
+  /** `background`: auto-fetch (skipped, not failed, while another remote op runs). */
+  | { kind: "Fetch"; background: boolean }
+  | { kind: "Pull"; mode: PullMode }
+  | { kind: "Push"; force: boolean }
+  | { kind: "Checkout"; name: string }
+  /** `name` is the remote-tracking name, e.g. `origin/feature/x`. */
+  | { kind: "CheckoutRemote"; remote: string; name: string }
+  /** `start` must be a commit sha. */
+  | { kind: "CreateBranch"; name: string; start: string | null; checkout: boolean }
+  | { kind: "RenameBranch"; old: string; new: string }
+  | { kind: "DeleteBranch"; name: string; force: boolean }
+  | { kind: "SetUpstream"; branch: string; upstream: string | null }
+  | { kind: "DeleteRemoteBranch"; remote: string; branch: string }
+  | { kind: "StashSave"; message: string | null }
+  | { kind: "StashApply"; sha: string }
+  | { kind: "StashPop"; sha: string }
+  | { kind: "StashDrop"; sha: string }
+  | { kind: "CreateTag"; name: string; sha: string; message: string | null }
+  | { kind: "DeleteTag"; name: string }
+  | { kind: "CheckoutDetached"; sha: string }
+  /** `path`: absolute, missing or an empty dir; a new `branch`, or detached when null. */
+  | { kind: "CreateWorktree"; path: string; sha: string; branch: string | null }
+  | { kind: "CherryPick"; sha: string }
+  | { kind: "Revert"; sha: string }
+  /** `Keep` is refused (restore only). */
+  | { kind: "Reset"; sha: string; mode: ResetMode }
+  /** Continue / skip / abort the merge, rebase, cherry-pick or revert in progress. */
+  | { kind: "Continue" }
+  | { kind: "Skip" }
+  | { kind: "Abort" }
+  | { kind: "Restore"; point: RestorePoint };
+
+export type ResetMode = "Soft" | "Mixed" | "Hard" | "Keep";
+
+/** Enough to undo an op that moved a ref: `git reset --<mode> <before>` on `branch`. */
+export interface RestorePoint {
+  label: string;
+  before: string;
+  after: string;
+  /** Full ref name; null when HEAD was detached. */
+  branch: string | null;
+  mode: ResetMode;
+}
+
+export interface OpResult {
+  message: string | null;
+  restore: RestorePoint | null;
+  open_path: string | null;
+  skipped: boolean;
+}
+
+/** Backend event `op-output`: one line of a running op's output. */
+export interface OpOutputEvent {
+  root: string;
+  op_id: number;
+  line: string;
+  stderr: boolean;
 }

@@ -6,6 +6,7 @@ use commands::{AppState, RUNNER};
 use gitlane_core::tabs::load_tabs;
 use session::{RepoChangedEvent, Sessions};
 use state::{cli_path, TabCache};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::{Emitter, Manager};
@@ -62,9 +63,15 @@ pub fn run() {
       commands::commit_details,
       commands::commit_files,
       commands::file_diff,
+      commands::create_patch,
       commands::open_in_editor,
       commands::reveal_in_finder,
-      commands::report_perf
+      commands::run_op,
+      commands::op_cancel,
+      commands::working_status,
+      commands::working_diff,
+      commands::report_perf,
+      commands::perf_diff_target
     ])
     .setup(|app| {
       let data_dir = match std::env::var_os("GITLANE_DATA_DIR") {
@@ -91,6 +98,9 @@ pub fn run() {
         cli: Mutex::new(cli),
         cache: Mutex::new(TabCache::default()),
         sessions,
+        ops: Mutex::new(HashMap::new()),
+        background: Mutex::new(HashMap::new()),
+        no_autofetch: commands::autofetch_disabled(std::env::var("GITLANE_NO_AUTOFETCH").ok().as_deref()),
       }));
       // Resolve the login-shell env off the main thread so the window never waits on it.
       std::thread::spawn(|| {

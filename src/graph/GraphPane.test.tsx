@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { GraphFilter, GraphSummary } from "../types";
+import type { MenuEntry } from "../menu";
+import type { GraphFilter, GraphRow, GraphSummary } from "../types";
 import { fakePage, fakeRow } from "./testRows";
 
 vi.mock("../api", () => ({
@@ -116,7 +117,8 @@ function serve(len: number, filter = noFilter) {
 type Jump = { sha: string; nonce: number } | null;
 
 /** Holds the selection like App does, so ↑/↓ see the updated `selectedSha`. */
-function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {} }: {
+function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {}, rowMenu }: {
+  rowMenu?: (row: GraphRow) => MenuEntry[];
   onSelect: (sha: string | null) => void;
   jumpTo?: Jump;
   onJumpMissing?: (sha: string) => void;
@@ -132,6 +134,7 @@ function Harness({ onSelect, jumpTo = null, onJumpMissing = () => {} }: {
       }}
       jumpTo={jumpTo}
       onJumpMissing={onJumpMissing}
+      rowMenu={rowMenu}
     />
   );
 }
@@ -216,6 +219,26 @@ test("find_shows_k_of_n_and_enter_selects_the_next_match", async () => {
 
   fireEvent.keyDown(input, { key: "Escape" });
   expect(screen.queryByRole("searchbox")).toBeNull();
+});
+
+test("find_reruns_after_refresh", async () => {
+  serve(100);
+  vi.mocked(api.graphFind).mockResolvedValueOnce({ generation: 1, rows: [3, 40, 70] });
+  render(<Harness onSelect={() => {}} />);
+  await screen.findByText("commit 0");
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Find commits" }), { target: { value: "fix" } });
+  expect(await screen.findByText("1 of 3")).toBeInTheDocument();
+
+  vi.mocked(api.graphOpen).mockResolvedValue(summary(101, noFilter, 2));
+  vi.mocked(api.graphRows).mockImplementation(async (_r, start, count) => shiftedPage(2, start, count, 101, 1));
+  vi.mocked(api.graphRowOf).mockResolvedValue(null);
+  vi.mocked(api.graphFind).mockResolvedValueOnce({ generation: 2, rows: [4, 41] });
+  await repoChanged({ root: ROOT, generation: 2, refs: true, worktree: false });
+
+  await waitFor(() => expect(api.graphFind).toHaveBeenCalledTimes(2));
+  expect(api.graphFind).toHaveBeenLastCalledWith(ROOT, "fix");
+  expect(await screen.findByText("1 of 2")).toBeInTheDocument();
 });
 
 test("find_without_matches_says_so", async () => {
@@ -306,8 +329,18 @@ test("right_click_offers_copy_commit_sha", async () => {
   expect(showContextMenu).toHaveBeenCalledTimes(1);
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Copy commit SHA"]);
-  items[0].action();
+  items[0].action!();
   expect(writeText).toHaveBeenCalledWith(fakeRow(1).sha);
+});
+
+test("rowMenu_is_used_on_right_click", async () => {
+  serve(10);
+  const rowMenu = vi.fn((row: GraphRow): MenuEntry[] => [{ label: `menu for ${row.summary}`, action: () => {} }]);
+  render(<Harness onSelect={() => {}} rowMenu={rowMenu} />);
+  await screen.findByText("commit 1");
+  fireEvent.contextMenu(option(1));
+  expect(rowMenu).toHaveBeenCalledWith(expect.objectContaining({ sha: fakeRow(1).sha }));
+  expect(vi.mocked(showContextMenu).mock.calls[0][0].map((i) => i.label)).toEqual(["menu for commit 1"]);
 });
 
 test("jump_to_scrolls_and_selects", async () => {
@@ -527,4 +560,49 @@ test("an_older_summary_never_replaces_a_newer_one", async () => {
   await act(async () => late.resolve(summary(1000, noFilter, 1)));
   expect(screen.getByRole("listbox").querySelector(".graph-spacer")).toHaveStyle({ height: `${5 * 24}px` });
   expect(screen.getByText("commit 4")).toBeInTheDocument();
+});
+
+test("wip_row_shows_label_and_selects", async () => {
+  serve(10);
+  const onSelect = vi.fn();
+  const { rerender } = render(
+    <GraphPane
+      root={ROOT}
+      selectedSha={null}
+      onSelect={() => {}}
+      jumpTo={null}
+      onJumpMissing={() => {}}
+      wip={{ label: "3 changes", selected: false, onSelect }}
+    />,
+  );
+  await screen.findByText("commit 0");
+  const row = screen.getByRole("button", { name: /3 changes/ });
+  expect(row).toHaveTextContent("WIP");
+  expect(row).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(row);
+  expect(onSelect).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <GraphPane
+      root={ROOT}
+      selectedSha={null}
+      onSelect={() => {}}
+      jumpTo={null}
+      onJumpMissing={() => {}}
+      wip={{ label: "Working copy clean", selected: true, onSelect }}
+    />,
+  );
+  expect(screen.getByRole("button", { name: /Working copy clean/ })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("⌘F does not open the find bar while the graph is covered (shortcuts off) and works again after", async () => {
+  serve(1000);
+  const props = { root: ROOT, selectedSha: null, onSelect: () => {}, jumpTo: null, onJumpMissing: () => {} };
+  const view = render(<GraphPane {...props} shortcuts={false} />);
+  await screen.findByText("commit 0");
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  expect(screen.queryByRole("searchbox", { name: "Find commits" })).toBeNull();
+  view.rerender(<GraphPane {...props} shortcuts />);
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+  expect(screen.getByRole("searchbox", { name: "Find commits" })).toBeInTheDocument();
 });

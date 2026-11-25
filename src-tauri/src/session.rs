@@ -2,14 +2,19 @@
 //! current by a file watcher.
 
 use gitlane_core::index::{CommitIndex, Oid};
+use gitlane_core::ops::OpClass;
+use gitlane_core::refs::refs_fingerprint;
 use gitlane_core::runner::{Access, GitRunner};
 use gitlane_core::view::{GraphFilter, GraphView};
 use gitlane_core::watch::{watch_repo, Changes, RepoWatcher};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError, Weak};
+
+/// `write_op`'s error when the op's lock is taken by another op on the same repo.
+pub const BUSY: &str = "Another operation is still running in this repository.";
 
 pub struct GraphState {
     pub index: Arc<CommitIndex>,
@@ -56,6 +61,17 @@ pub struct RepoSession {
     refresh: Mutex<Refresh>,
     /// Stops (and joins its thread) when taken by `close` or dropped with the session.
     watcher: Mutex<Option<RepoWatcher>>,
+    /// Ops running now; while it is non-zero the watcher's callbacks are dropped (the op's
+    /// own refresh covers them).
+    busy: AtomicUsize,
+    /// Held by a running local op (index, working copy, local refs)...
+    local: Mutex<()>,
+    /// ...and by a running remote op (fetch, push), so a fetch does not block staging.
+    remote: Mutex<()>,
+    /// `refs_fingerprint` the graph was last built from; `None` when unknown (rebuild). Held
+    /// across a whole refresh (fingerprint, rebuild, emit), so refreshes from the watcher and
+    /// from ops run one at a time and emit in generation order.
+    fingerprint: Mutex<Option<u64>>,
 }
 
 impl RepoSession {
@@ -83,6 +99,7 @@ impl RepoSession {
 }
 
 type EventFn = Arc<dyn Fn(RepoChangedEvent) + Send + Sync>;
+type RunnerFn = fn() -> Option<&'static GitRunner>;
 
 /// Payload of the `repo-changed` event.
 #[derive(Serialize, Clone, Debug)]
@@ -121,9 +138,13 @@ impl Refresh {
 
 /// Watcher callback (on the watcher's thread). Holds only a `Weak`, so a late event never keeps
 /// a closed session alive or brings it back.
-fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, c: Changes) {
+fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, runner: Option<RunnerFn>, c: Changes) {
     let Some(session) = weak.upgrade() else { return };
     if session.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    // Our own op is writing: its refresh afterwards picks this change up.
+    if session.busy.load(Ordering::SeqCst) > 0 {
         return;
     }
     if c.refs {
@@ -131,7 +152,7 @@ fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, c: Changes) {
             let (s, on_event) = (session.clone(), on_event.clone());
             let spawned = std::thread::Builder::new()
                 .name("gitlane-refresh".into())
-                .spawn(move || refresh(s, on_event));
+                .spawn(move || refresh(s, on_event, runner.and_then(|f| f())));
             if let Err(e) = spawned {
                 log::warn!("could not refresh {}: {e}", session.root.display());
                 *session.refresh.lock().unwrap() = Refresh::default();
@@ -143,32 +164,100 @@ fn on_change(weak: &Weak<RepoSession>, on_event: &EventFn, c: Changes) {
     }
 }
 
-/// Rebuilds until no more changes are queued. A failed rebuild (e.g. the repo was deleted)
-/// keeps the old state and emits nothing.
-fn refresh(session: Arc<RepoSession>, on_event: EventFn) {
+/// Refreshes until no more changes are queued.
+fn refresh(session: Arc<RepoSession>, on_event: EventFn, runner: Option<&GitRunner>) {
     loop {
         // Own statement: the guard is dropped before the rebuild and the emit, so the watcher
         // can queue more changes meanwhile (and `close` never waits on a rebuild here).
         let next = session.refresh.lock().unwrap().next();
         let Some(c) = next else { break };
-        if session.closed.load(Ordering::SeqCst) {
-            continue;
+        refresh_once(&session, runner, &on_event, c);
+    }
+}
+
+/// One refresh after `c`: rebuilds the graph (and emits `refs: true`) only when the refs
+/// fingerprint changed; otherwise keeps the generation and emits `refs: false` if `c` says the
+/// working copy changed. Without a runner (unit tests) it always rebuilds. A failed rebuild
+/// (e.g. the repo was deleted) keeps the old state and emits nothing.
+fn refresh_once(session: &RepoSession, runner: Option<&GitRunner>, on_event: &EventFn, c: Changes) {
+    let mut stored = session.fingerprint.lock().unwrap_or_else(PoisonError::into_inner);
+    if session.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    let now = match runner.map(|r| refs_fingerprint(r, &session.root)) {
+        Some(Ok(fp)) => Some(fp),
+        Some(Err(e)) => {
+            log::warn!("could not read the refs of {}: {e}", session.root.display());
+            None
         }
+        None => None,
+    };
+    let event = if now.is_none() || now != *stored {
         match session.rebuild() {
-            Ok(g) if !session.closed.load(Ordering::SeqCst) => on_event(RepoChangedEvent {
-                root: session.root.clone(),
-                generation: g.generation,
-                refs: true,
-                worktree: c.worktree,
-            }),
-            Ok(_) => {}
-            Err(e) => log::warn!("could not refresh {}: {e}", session.root.display()),
+            Ok(g) => {
+                *stored = now;
+                Some(RepoChangedEvent { root: session.root.clone(), generation: g.generation, refs: true, worktree: c.worktree })
+            }
+            Err(e) => {
+                *stored = None;
+                log::warn!("could not refresh {}: {e}", session.root.display());
+                None
+            }
         }
+    } else if c.worktree {
+        let generation = session.graph.read().unwrap().generation;
+        Some(RepoChangedEvent { root: session.root.clone(), generation, refs: false, worktree: true })
+    } else {
+        None
+    };
+    if let Some(event) = event
+        && !session.closed.load(Ordering::SeqCst)
+    {
+        // Still under `fingerprint`: events leave in generation order.
+        on_event(event);
+    }
+}
+
+/// Counts an op in `RepoSession::busy` for as long as it lives (even if the op panics).
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    fn enter(n: &'a AtomicUsize) -> Busy<'a> {
+        n.fetch_add(1, Ordering::SeqCst);
+        Busy(n)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An op lock, or `BUSY` when another op holds it. A lock poisoned by a panicking op is free.
+fn try_op_lock(lock: &Mutex<()>) -> Result<MutexGuard<'_, ()>, String> {
+    match lock.try_lock() {
+        Ok(g) => Ok(g),
+        Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(BUSY.to_string()),
     }
 }
 
 type Slot = Mutex<Option<Arc<RepoSession>>>;
 
+/// Lock order (a lock may only be taken while holding locks listed before it):
+///
+/// 1. `slot` (one root's build) → `slots` (the map) → `AppState.saved` (in `is_open`).
+/// 2. `remote` → `local` (op locks; only ever `try_lock`ed, so no op waits on another) →
+///    `fingerprint` (a refresh) → `update` (set_filter / rebuild) → `graph` (briefly) →
+///    `AppState.cache` (the event callback, called under `fingerprint`).
+/// 3. `refresh` (the watcher's queue), `watcher`, `filters_lock`, `AppState.ops` and
+///    `AppState.background` (auto-fetch cancel tokens) are leaves.
+///
+/// Git runs under `slot` (the first build), under the op locks (the op itself) and under
+/// `fingerprint` (fingerprint + index load). Of these, only `fingerprint` is ever waited for,
+/// and only by another refresh of the same repo; `slots`, `saved`, `refresh`, `cache`, `ops`
+/// and `background` are never held across a git call that a lock waiter needs.
 pub struct Sessions {
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
     filters_file: PathBuf,
@@ -176,7 +265,7 @@ pub struct Sessions {
     filters_lock: Mutex<()>,
     on_event: EventFn,
     /// Set by `watching`: the runner for the watcher's git calls, once git has been found.
-    runner: Option<fn() -> Option<&'static GitRunner>>,
+    runner: Option<RunnerFn>,
     #[cfg(test)]
     pub builds: std::sync::atomic::AtomicUsize,
 }
@@ -220,7 +309,7 @@ impl Sessions {
     }
 
     /// Watch every repo opened from now on for outside changes (git run through `runner`).
-    pub fn watching(mut self, runner: fn() -> Option<&'static GitRunner>) -> Sessions {
+    pub fn watching(mut self, runner: RunnerFn) -> Sessions {
         self.runner = Some(runner);
         self
     }
@@ -239,8 +328,8 @@ impl Sessions {
         };
         // The common dir may be printed relative to the working directory (the root).
         let (git_dir, common_dir) = (PathBuf::from(git_dir), root.join(common_dir));
-        let (weak, on_event) = (Arc::downgrade(session), self.on_event.clone());
-        watch_repo(runner, root, &git_dir, &common_dir, Box::new(move |c| on_change(&weak, &on_event, c)))
+        let (weak, on_event, runner_fn) = (Arc::downgrade(session), self.on_event.clone(), self.runner);
+        watch_repo(runner, root, &git_dir, &common_dir, Box::new(move |c| on_change(&weak, &on_event, runner_fn, c)))
     }
 
     /// Builds the session once per root, even under concurrent calls. The global map lock is
@@ -278,7 +367,11 @@ impl Sessions {
                     Ok(session)
                 }
                 Err(e) => {
-                    self.slots.lock().unwrap().remove(root);
+                    // Only our own slot: a close and a new open may have replaced it meanwhile.
+                    let mut slots = self.slots.lock().unwrap();
+                    if slots.get(root).is_some_and(|c| Arc::ptr_eq(c, &slot)) {
+                        slots.remove(root);
+                    }
                     Err(e)
                 }
             };
@@ -288,6 +381,9 @@ impl Sessions {
     fn build(&self, root: &Path) -> Result<Arc<RepoSession>, String> {
         #[cfg(test)]
         self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let runner = self.runner.and_then(|f| f());
+        // Before the index, so a ref that moves meanwhile reads as a change later.
+        let fingerprint = runner.and_then(|r| refs_fingerprint(r, root).ok());
         // First open of this session: warm the pack files (rebuilds don't).
         let index = Arc::new(CommitIndex::load_with(root, true).map_err(|e| e.to_string())?);
         let filter = {
@@ -302,8 +398,12 @@ impl Sessions {
             closed: AtomicBool::new(false),
             refresh: Mutex::new(Refresh::default()),
             watcher: Mutex::new(None),
+            busy: AtomicUsize::new(0),
+            local: Mutex::new(()),
+            remote: Mutex::new(()),
+            fingerprint: Mutex::new(fingerprint),
         });
-        if let Some(runner) = self.runner.and_then(|f| f()) {
+        if let Some(runner) = runner {
             match self.watch(runner, &session) {
                 Ok(w) => *session.watcher.lock().unwrap() = Some(w),
                 Err(e) => log::warn!("not watching {} for changes: {e}", root.display()),
@@ -322,6 +422,36 @@ impl Sessions {
         if let Some(session) = session {
             session.close();
         }
+    }
+
+    /// Runs `f` with the session's op lock(s) held (Local: `local`; Remote: `remote`; Both:
+    /// `remote` then `local`; `try_lock`, else `Err(BUSY)`), watcher callbacks dropped
+    /// meanwhile, then (even when `f` failed) one synchronous refresh with
+    /// `Changes { refs: true, worktree: true }` before returning. Only open repos (`is_open`)
+    /// get a session, as in `get_or_open`.
+    ///
+    /// The watcher is live again before that refresh, so an outside change during the refresh
+    /// is not lost; late reports of the op's own writes then find the refs fingerprint
+    /// unchanged and cause no second rebuild.
+    pub fn write_op<T>(
+        &self,
+        root: &Path,
+        is_open: &dyn Fn(&Path) -> bool,
+        class: OpClass,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let session = self.get_or_open(root, is_open)?;
+        let remote = matches!(class, OpClass::Remote | OpClass::Both);
+        let local = matches!(class, OpClass::Local | OpClass::Both);
+        let _remote = remote.then(|| try_op_lock(&session.remote)).transpose()?;
+        let _local = local.then(|| try_op_lock(&session.local)).transpose()?;
+        let result = {
+            let _busy = Busy::enter(&session.busy);
+            f()
+        };
+        let runner = self.runner.and_then(|f| f());
+        refresh_once(&session, runner, &self.on_event, Changes { refs: true, worktree: true });
+        result
     }
 
     /// Rebuilds the view for `filter` (generation + 1) and persists it.
@@ -395,6 +525,8 @@ pub struct FindResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitlane_core::ops::{self, Op};
+    use gitlane_core::runner::CancelToken;
     use gitlane_core::testutil::TestRepo;
     use std::time::{Duration, Instant};
 
@@ -646,6 +778,217 @@ mod tests {
         assert!(next_event(&rx, Duration::from_millis(1500), |_| true).is_none());
         assert_eq!(s.builds.load(Ordering::SeqCst), 1);
         assert!(s.slots.lock().unwrap().is_empty());
+    }
+
+    fn generation(s: &RepoSession) -> u64 {
+        s.graph.read().unwrap().generation
+    }
+
+    /// A watched session on a one-commit repo, warmed up (FSEvents delivering, nothing queued).
+    fn watched_repo() -> (TestRepo, tempfile::TempDir, Arc<Sessions>, std::sync::mpsc::Receiver<RepoChangedEvent>, PathBuf, Arc<RepoSession>) {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let s = Arc::new(s);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let sess = s.get_or_open(&root, ANY).unwrap();
+        warm_up(&rx);
+        (repo, dir, s, rx, root, sess)
+    }
+
+    #[test]
+    fn write_op_suppresses_watcher_and_refreshes_once() {
+        let (repo, _dir, s, rx, root, sess) = watched_repo();
+        let (sha, during) = s
+            .write_op(&root, ANY, OpClass::Local, || {
+                for i in 0..20 {
+                    repo.branch(&format!("b{i}"));
+                }
+                let sha = repo.commit("two", &[("a", "2")]);
+                // Long enough for the watcher to report the burst (300 ms quiet) several times over.
+                std::thread::sleep(Duration::from_secs(1));
+                Ok((sha, rx.try_iter().collect::<Vec<_>>()))
+            })
+            .unwrap();
+        assert!(during.is_empty(), "events while the op ran: {during:?}");
+        let after: Vec<_> = rx.try_iter().collect();
+        let refs: Vec<_> = after.iter().filter(|e| e.refs).collect();
+        assert_eq!(refs.len(), 1, "{after:?}");
+        assert!(refs[0].worktree);
+        let g = sess.graph.read().unwrap().clone();
+        assert_eq!(g.generation, 1);
+        assert_eq!(refs[0].generation, 1);
+        assert_eq!(g.view.rows(&g.index, 0, 1)[0].sha, sha);
+        let late = next_event(&rx, Duration::from_secs(2), |e| e.refs);
+        assert!(late.is_none(), "second refs event: {late:?}");
+        assert_eq!(generation(&sess), 1);
+        assert_eq!(s.builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stage_op_emits_worktree_without_rebuild() {
+        let (repo, _dir, s, rx, root, sess) = watched_repo();
+        repo.write(&[("a", "2")]);
+        next_event(&rx, Duration::from_secs(3), |e| e.worktree).expect("no worktree event for the edit");
+        warm_up(&rx);
+        let runner = test_runner().unwrap();
+        let op = Op::StageFiles { paths: vec!["a".into()] };
+        s.write_op(&root, ANY, op.class(), || {
+            ops::run_op(runner, &root, &op, &CancelToken::new(), &mut |_| {}).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let before: Vec<_> = rx.try_iter().collect();
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert!(!before[0].refs && before[0].worktree, "{:?}", before[0]);
+        assert_eq!(before[0].generation, 0);
+        assert_eq!(generation(&sess), 0);
+        // The watcher may still report the index write, but never as a refs change.
+        let late = next_event(&rx, Duration::from_millis(1500), |e| e.refs);
+        assert!(late.is_none(), "{late:?}");
+        assert_eq!(generation(&sess), 0);
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "a\n");
+    }
+
+    /// Runs a `class` op on another thread that holds its lock(s) until the returned sender
+    /// is dropped (or sent to). Returns once the op is running.
+    fn hold_op(
+        s: &Arc<Sessions>,
+        root: &Path,
+        class: OpClass,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Result<(), String>>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (s, root) = (s.clone(), root.to_path_buf());
+        let t = std::thread::spawn(move || {
+            s.write_op(&root, ANY, class, || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).expect("op did not start");
+        (release_tx, t)
+    }
+
+    #[test]
+    fn second_local_op_is_refused_while_one_runs() {
+        let (_repo, _dir, s, _rx, root, _sess) = watched_repo();
+        let (release, t) = hold_op(&s, &root, OpClass::Local);
+        let ran = AtomicBool::new(false);
+        let second = s.write_op(&root, ANY, OpClass::Local, || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(second, Err(BUSY.to_string()));
+        let both = s.write_op(&root, ANY, OpClass::Both, || Ok(()));
+        assert_eq!(both, Err(BUSY.to_string()));
+        assert!(!ran.load(Ordering::SeqCst));
+        drop(release);
+        assert_eq!(t.join().unwrap(), Ok(()));
+        // Free again once the first op finished.
+        assert_eq!(s.write_op(&root, ANY, OpClass::Local, || Ok(7)), Ok(7));
+    }
+
+    #[test]
+    fn remote_op_does_not_block_local_op() {
+        let (_repo, _dir, s, _rx, root, _sess) = watched_repo();
+        let (release, t) = hold_op(&s, &root, OpClass::Remote);
+        assert_eq!(s.write_op(&root, ANY, OpClass::Local, || Ok(1)), Ok(1));
+        assert_eq!(s.write_op(&root, ANY, OpClass::Remote, || Ok(())), Err(BUSY.to_string()));
+        assert_eq!(s.write_op(&root, ANY, OpClass::Both, || Ok(())), Err(BUSY.to_string()));
+        drop(release);
+        assert_eq!(t.join().unwrap(), Ok(()));
+        // A local op holds back a `Both` op too, and leaves its remote lock free afterwards.
+        let (release, t) = hold_op(&s, &root, OpClass::Local);
+        assert_eq!(s.write_op(&root, ANY, OpClass::Both, || Ok(())), Err(BUSY.to_string()));
+        assert_eq!(s.write_op(&root, ANY, OpClass::Remote, || Ok(2)), Ok(2));
+        drop(release);
+        assert_eq!(t.join().unwrap(), Ok(()));
+        assert_eq!(s.write_op(&root, ANY, OpClass::Both, || Ok(3)), Ok(3));
+    }
+
+    #[test]
+    fn failed_op_still_refreshes() {
+        let (repo, _dir, s, rx, root, sess) = watched_repo();
+        let res: Result<(), String> = s.write_op(&root, ANY, OpClass::Local, || {
+            repo.commit("two", &[("a", "2")]);
+            Err("boom".into())
+        });
+        assert_eq!(res, Err("boom".to_string()));
+        let ev = rx.try_iter().find(|e| e.refs).expect("no refresh after the failed op");
+        assert_eq!(ev.generation, 1);
+        assert_eq!(generation(&sess), 1);
+    }
+
+    #[test]
+    fn write_op_needs_an_open_tab() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let closed: &dyn Fn(&Path) -> bool = &|_| false;
+        let ran = AtomicBool::new(false);
+        let res = s.write_op(&root, closed, OpClass::Local, || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(res, Err(format!("repository is not open: {}", root.display())));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(s.builds.load(Ordering::SeqCst), 0);
+        assert!(s.slots.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn external_change_after_op_is_seen() {
+        let (repo, _dir, s, rx, root, sess) = watched_repo();
+        s.write_op(&root, ANY, OpClass::Local, || {
+            repo.commit("two", &[("a", "2")]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(generation(&sess), 1);
+        std::thread::sleep(Duration::from_millis(500));
+        repo.branch("y");
+        let ev = next_event(&rx, Duration::from_secs(3), |e| e.refs && e.generation > 1)
+            .expect("the outside change was missed");
+        assert_eq!(ev.generation, generation(&sess));
+    }
+
+    #[test]
+    fn dropping_a_lower_stash_emits_refs_event() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a", "1")]);
+        for n in ["2", "3"] {
+            repo.write(&[("a", n)]);
+            repo.git(&["stash", "push", "-m", n]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (s, rx) = watched(&dir.path().join("view-state.json"));
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let _sess = s.get_or_open(&root, ANY).unwrap();
+        warm_up(&rx);
+        repo.git(&["stash", "drop", "stash@{1}"]);
+        // The side panel reloads on refs events only; it lists stashes.
+        next_event(&rx, Duration::from_secs(3), |e| e.refs).expect("no refs event for the dropped stash");
+    }
+
+    #[test]
+    fn watcher_refresh_skips_rebuild_when_refs_unchanged() {
+        let (repo, _dir, _s, rx, root, sess) = watched_repo();
+        let head = root.join(".git/HEAD");
+        let content = std::fs::read(&head).unwrap();
+        std::fs::write(&head, &content).unwrap();
+        let ev = next_event(&rx, Duration::from_millis(1500), |e| e.refs);
+        assert!(ev.is_none(), "{ev:?}");
+        assert_eq!(generation(&sess), 0);
+        // The watcher is alive: a real ref change still rebuilds.
+        repo.branch("z");
+        let ev = next_event(&rx, Duration::from_secs(3), |e| e.refs).expect("no refs event");
+        assert_eq!(ev.generation, 1);
+        assert_eq!(generation(&sess), 1);
     }
 
     #[test]

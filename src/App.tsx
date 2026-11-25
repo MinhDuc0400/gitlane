@@ -1,44 +1,77 @@
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeTab,
+  commitFiles,
+  createPatch,
   getTabs,
   graphSetFilter,
   openInEditor,
   openRepoTab,
+  perfDiffTarget,
   refreshTab,
+  reportPerf,
   revealInFinder,
   setActiveTab,
 } from "./api";
 import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
-import { DiffView } from "./diff/DiffView";
+import { DiffView, type DiffSource } from "./diff/DiffView";
+import { OperationBanner } from "./banner/OperationBanner";
+import { commitMenu, patchFileName } from "./graph/commitMenu";
 import { GraphPane } from "./graph/GraphPane";
 import { isFiltered } from "./graph/FilterChip";
-import { showContextMenu } from "./menu";
+import { confirmAction } from "./dialogs/confirm";
+import { usePrompt } from "./dialogs/InputDialog";
+import { showContextMenu, type MenuEntry } from "./menu";
+import { OpPanel } from "./ops/OpPanel";
+import { useOps, type RunOp } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
+import {
+  checkoutLocal,
+  checkoutRemote,
+  localBranchMenu,
+  remoteBranchMenu,
+  stashMenu,
+  tagMenu,
+  type RefMenuCtx,
+} from "./sidebar/refMenus";
+import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
-import type { FileChange, GraphFilter, GraphSummary, RepoChangedEvent, TabsView, TabView } from "./types";
+import { WipPanel } from "./wip/WipPanel";
+import { useWorkingStatus } from "./wip/useWorkingStatus";
+import type { FileChange, GraphFilter, GraphRow, GraphSummary, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
+/** Perf hook (`GITLANE_PERF_DIFF`): wait this long after the repo shows, then open the diff; close it this long after it loaded. */
+const PERF_OPEN_MS = 5000;
+const PERF_CLOSE_MS = 30000;
+/** A toast with an action button stays longer, so there is time to use it. */
+const ACTION_TOAST_MS = 8000;
 
 const NO_FILTER: GraphFilter = { solo: [], hidden: [] };
+
+const diffKey = (s: DiffSource) =>
+  s.kind === "commit" ? `c:${s.sha}:${s.parent}:${s.file.path}` : `w:${s.staged}:${s.file.path}`;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
   const [error, setError] = useState<string | null>(null);
-  const [toastText, setToastText] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ text: string; action?: ToastAction } | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
+  // The working copy and a commit are never selected together.
+  const [wipSelected, setWipSelected] = useState(false);
   // Set by the panels of later tasks (branch list, details) to reveal a commit in the graph.
   const [jumpTo, setJumpTo] = useState<{ sha: string; nonce: number } | null>(null);
 
   // The file whose diff replaces the graph in the centre area.
-  const [diff, setDiff] = useState<{ sha: string; parent: number | null; file: FileChange } | null>(null);
+  const [diff, setDiff] = useState<{ source: DiffSource; initialForce?: boolean } | null>(null);
 
   // The graph's filter, mirrored here for the side panel; `pushed` hands a new summary back to the graph.
   const [filter, setFilter] = useState<GraphFilter>(NO_FILTER);
@@ -59,17 +92,36 @@ export default function App() {
     }
   }, []);
 
+  // Watcher refreshes have their own sequence: a refresh applies only if no user action
+  // started since it was issued and no newer refresh exists, and it never touches the banner.
+  const refreshSeq = useRef(0);
+  const refresh = useCallback(async (path: string) => {
+    const mine = ++refreshSeq.current;
+    const user = latest.current;
+    try {
+      const next = await refreshTab(path);
+      if (mine === refreshSeq.current && user === latest.current) setView(next);
+    } catch {
+      // Background refresh: the next user action or event shows any persistent problem.
+    }
+  }, []);
+
   useEffect(() => {
     void run(getTabs);
   }, [run]);
 
   // A short notice, distinct from the error banner; the newest one replaces the last.
   const toastTimer = useRef<ReturnType<typeof setTimeout>>();
-  const toast = useCallback((text: string) => {
+  const toast = useCallback((text: string, action?: ToastAction) => {
     clearTimeout(toastTimer.current);
-    setToastText(text);
-    toastTimer.current = setTimeout(() => setToastText(null), TOAST_MS);
+    setToastMsg({ text, action });
+    toastTimer.current = setTimeout(() => setToastMsg(null), action ? ACTION_TOAST_MS : TOAST_MS);
   }, []);
+  const runToastAction = (action: ToastAction) => {
+    clearTimeout(toastTimer.current);
+    setToastMsg(null);
+    action.run();
+  };
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
   // A second launch (single instance) changed the tabs from the Rust side.
@@ -98,6 +150,32 @@ export default function App() {
   const current = view.active !== null ? view.tabs[view.active] : undefined;
   const root = current?.repo?.root ?? null;
 
+  // Every write runs through here, one at a time; failures show git's error in the banner.
+  const rawOps = useOps(root, setError);
+  const rawRun = rawOps.run;
+
+  // The newest restore point per repo; one is valid only while HEAD is still where the op left it
+  // (the commit menu checks that, and core refuses otherwise).
+  const [restorePoints, setRestorePoints] = useState<Record<string, RestorePoint>>({});
+  const trackedRun = useCallback<RunOp>(
+    async (op, opts) => {
+      const out = await rawRun(op, opts);
+      if (!out.ok) return out;
+      const { restore, open_path } = out.result;
+      if (restore && root !== null && op.kind !== "Restore") {
+        setRestorePoints((m) => ({ ...m, [root]: restore }));
+        toast(`${restore.label} done.`, {
+          label: "Restore previous state",
+          run: () => void rawRun({ kind: "Restore", point: restore }, { stream: false }),
+        });
+      }
+      if (open_path) void run(() => openRepoTab(open_path));
+      return out;
+    },
+    [rawRun, root, toast, run],
+  );
+  const ops = { ...rawOps, run: trackedRun };
+
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
   // side panel. The graph follows the same event itself; other tabs are current on activation.
   const [sideReload, setSideReload] = useState(0);
@@ -109,7 +187,7 @@ export default function App() {
     void listen<RepoChangedEvent>("repo-changed", (e) => {
       const { root, path } = active.current;
       if (!e.payload.refs || e.payload.root !== root || path === null) return;
-      void run(() => refreshTab(path));
+      void refresh(path);
       setSideReload((n) => n + 1);
     }).then((un) => {
       if (disposed) un();
@@ -119,11 +197,12 @@ export default function App() {
       disposed = true;
       off?.();
     };
-  }, [run]);
+  }, [refresh]);
 
   // Selection and pending jumps belong to one repo.
   useEffect(() => {
     setSelectedSha(null);
+    setWipSelected(false);
     setJumpTo(null);
     setFilter(NO_FILTER);
     setPushed(null);
@@ -131,6 +210,65 @@ export default function App() {
 
   // A diff belongs to the selected commit.
   useEffect(() => setDiff(null), [root, selectedSha]);
+
+  // Perf hook: with `GITLANE_PERF_DIFF=<sha>:<path>` the first repo shown opens that commit's file
+  // diff (forced past the size cap), reports how long it took to load, and closes it again.
+  // The timer starts when the repo appears; the graph's first paint follows within about 0.5 s.
+  const [perfTarget, setPerfTarget] = useState<{ sha: string; path: string } | null>(null);
+  const [perfFile, setPerfFile] = useState<FileChange | null>(null);
+  const perf = useRef<{ started: boolean; openedAt: number | null; timers: ReturnType<typeof setTimeout>[] }>({
+    started: false,
+    openedAt: null,
+    timers: [],
+  });
+  useEffect(() => {
+    void (async () => {
+      try {
+        const t = await perfDiffTarget();
+        if (t) setPerfTarget({ sha: t[0], path: t[1] });
+      } catch {
+        // no hook
+      }
+    })();
+    const timers = perf.current.timers;
+    return () => timers.forEach(clearTimeout);
+  }, []);
+  useEffect(() => {
+    if (!perfTarget || !root || perf.current.started) return;
+    perf.current.started = true;
+    perf.current.timers.push(
+      setTimeout(async () => {
+        try {
+          const files = await commitFiles(root, perfTarget.sha, null);
+          const file = files.find((f) => f.path === perfTarget.path);
+          if (!file) return;
+          perf.current.openedAt = performance.now();
+          setSelectedSha(perfTarget.sha);
+          setPerfFile(file);
+        } catch {
+          // measurement hook only
+        }
+      }, PERF_OPEN_MS),
+    );
+  }, [perfTarget, root]);
+  // After the selection change cleared any old diff (the effect above), show the file.
+  useEffect(() => {
+    if (!perfTarget || !perfFile || selectedSha !== perfTarget.sha) return;
+    setDiff({ source: { kind: "commit", sha: perfTarget.sha, parent: null, file: perfFile }, initialForce: true });
+    setPerfFile(null);
+  }, [perfTarget, perfFile, selectedSha]);
+  const onPerfDiffLoaded = useCallback(() => {
+    const { openedAt } = perf.current;
+    if (openedAt === null) return;
+    perf.current.openedAt = null;
+    void reportPerf("diff_open", performance.now() - openedAt).catch(() => {});
+    perf.current.timers.push(
+      setTimeout(() => {
+        setDiff(null);
+        void reportPerf("diff_closed", 0).catch(() => {});
+      }, PERF_CLOSE_MS),
+    );
+  }, []);
 
   // The graph only follows `jumpTo`, so moving the selection from outside goes through it.
   const jump = useCallback(
@@ -143,18 +281,75 @@ export default function App() {
     [],
   );
 
-  const setGraphFilter = async (next: GraphFilter) => {
-    if (!root) return;
+  const setGraphFilter = async (next: GraphFilter): Promise<boolean> => {
+    if (!root) return false;
     try {
       const summary = await graphSetFilter(root, next);
       setPushed({ root, summary });
       onGraphFilter(summary.filter);
+      return true;
+    } catch (e) {
+      toast(message(e));
+      return false;
+    }
+  };
+
+  // `null` from the graph (its commit is gone) must not drop a working-copy selection.
+  const selectCommit = useCallback((sha: string | null) => {
+    setSelectedSha(sha);
+    if (sha !== null) setWipSelected(false);
+  }, []);
+  const selectWip = useCallback(() => {
+    setSelectedSha(null);
+    setWipSelected(true);
+  }, []);
+
+  const { status: wipStatus, version: wipVersion } = useWorkingStatus(root, toast);
+  const wipCount = wipStatus ? wipStatus.staged.length + wipStatus.unstaged.length + wipStatus.conflicted.length : 0;
+  const wip = wipStatus
+    ? { label: wipCount > 0 ? `${wipCount} ${wipCount === 1 ? "change" : "changes"}` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
+    : null;
+
+  // A working-copy diff follows its file's current status (staging part of an untracked file makes it tracked).
+  const diffSource = ((): DiffSource | null => {
+    if (!diff) return null;
+    const src = diff.source;
+    if (src.kind !== "wip" || !wipStatus) return src;
+    const file = (src.staged ? wipStatus.staged : wipStatus.unstaged).find((f) => f.path === src.file.path);
+    return file ? { ...src, file } : src;
+  })();
+
+  const side = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`);
+  const { prompt, host: promptHost } = usePrompt();
+  const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
+  const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
+
+  const savePatch = async (sha: string, summary: string) => {
+    if (!root) return;
+    try {
+      const dest = await save({
+        defaultPath: patchFileName(sha, summary),
+        filters: [{ name: "Patch", extensions: ["patch"] }],
+      });
+      if (!dest) return;
+      await createPatch(root, sha, dest);
+      toast("Patch saved.");
     } catch (e) {
       toast(message(e));
     }
   };
-
-  const sideData = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`, toast);
+  const rowMenu = (row: GraphRow) =>
+    commitMenu(row, {
+      root: root ?? "",
+      status: wipStatus,
+      restore: root !== null ? (restorePoints[root] ?? null) : null,
+      run: ops.run,
+      prompt,
+      confirm: confirmAction,
+      toast,
+      savePatch,
+      copy: (text) => void writeText(text).catch((e) => toast(message(e))),
+    });
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
@@ -176,6 +371,17 @@ export default function App() {
         onAdd={() => void onAdd()}
         onContextMenu={onTabMenu}
       />
+      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} stashes={side.data?.stashes ?? []} prompt={prompt} />}
+      {root && wipStatus?.operation && (
+        <OperationBanner
+          op={wipStatus.operation}
+          conflicted={wipStatus.conflicted.length}
+          busy={ops.busy}
+          onContinue={() => void ops.run({ kind: "Continue" }, { stream: true, label: "Continue" })}
+          onSkip={() => void ops.run({ kind: "Skip" }, { stream: true, label: "Skip" })}
+          onAbort={() => void ops.run({ kind: "Abort" }, { stream: false })}
+        />
+      )}
       {error && (
         <div className="banner" role="alert">
           <span>{error}</span>
@@ -190,12 +396,20 @@ export default function App() {
             <aside className="side-panel" aria-label="Side panel">
               <SidePanel
                 root={root}
-                data={sideData}
+                data={side.data}
+                error={side.error}
+                onRetry={side.retry}
                 filter={filter}
                 onJump={jump}
-                onShowCommit={setSelectedSha}
-                onSetFilter={(f) => void setGraphFilter(f)}
+                onShowCommit={selectCommit}
+                onSetFilter={setGraphFilter}
                 onOpenRepo={(p) => void run(() => openRepoTab(p))}
+                onLocalMenu={(b) => refMenu(localBranchMenu(b, refCtx))}
+                onRemoteMenu={(b) => refMenu(remoteBranchMenu(b, refCtx))}
+                onTagMenu={(t) => refMenu(tagMenu(t, refCtx))}
+                onStashMenu={(s) => refMenu(stashMenu(s, refCtx))}
+                onLocalOpen={(b) => void checkoutLocal(b, refCtx)}
+                onRemoteOpen={(b) => void checkoutRemote(b, refCtx)}
               />
             </aside>
             <div className="centre">
@@ -204,33 +418,51 @@ export default function App() {
                 <GraphPane
                   root={root}
                   selectedSha={selectedSha}
-                  onSelect={setSelectedSha}
+                  onSelect={selectCommit}
+                  wip={wip}
                   jumpTo={jumpTo}
                   onJumpMissing={() =>
                     toast(isFiltered(filter) ? "Commit is hidden by the current filter" : "Commit is not in the graph")
                   }
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
+                  shortcuts={!diff}
+                  rowMenu={rowMenu}
                 />
               </div>
-              {diff && (
+              {diff && diffSource && (
                 <DiffView
-                  key={`${diff.sha}:${diff.parent}:${diff.file.path}`}
+                  key={diffKey(diffSource)}
                   root={root}
-                  sha={diff.sha}
-                  parent={diff.parent}
-                  file={diff.file}
+                  source={diffSource}
                   onClose={() => setDiff(null)}
+                  run={diffSource.kind === "wip" ? ops.run : undefined}
+                  // A commit diff never changes: reloading it on every working-status refresh
+                  // (each background fetch) would refetch a possibly huge diff for nothing.
+                  reloadKey={diffSource.kind === "wip" ? wipVersion : undefined}
+                  initialForce={diff.initialForce}
+                  onLoaded={onPerfDiffLoaded}
                 />
               )}
+              {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
             </div>
             <aside className="details-panel" aria-label="Details">
+              {wipSelected && wipStatus && (
+                <WipPanel
+                  key={root}
+                  root={root}
+                  status={wipStatus}
+                  ops={ops}
+                  onOpenFile={(file, staged) => setDiff({ source: { kind: "wip", file, staged } })}
+                  onError={toast}
+                />
+              )}
               {selectedSha && (
                 <CommitDetails
                   key={`${root}:${selectedSha}`}
                   root={root}
                   sha={selectedSha}
-                  onOpenFile={(file, parent) => setDiff({ sha: selectedSha, parent, file })}
+                  onOpenFile={(file, parent) => setDiff({ source: { kind: "commit", sha: selectedSha, parent, file } })}
                   onJump={jump}
                   onError={toast}
                 />
@@ -243,9 +475,15 @@ export default function App() {
           <p className="empty">Open a repository with +</p>
         )}
       </main>
-      {toastText && (
+      {promptHost}
+      {toastMsg && (
         <div className="toast" role="status">
-          {toastText}
+          <span>{toastMsg.text}</span>
+          {toastMsg.action && (
+            <button className="toast-action" onClick={() => runToastAction(toastMsg.action!)}>
+              {toastMsg.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

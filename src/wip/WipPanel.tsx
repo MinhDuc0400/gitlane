@@ -1,0 +1,122 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useState } from "react";
+import { openInEditor, revealInFinder } from "../api";
+import { confirmAction } from "../dialogs/confirm";
+import { showContextMenu } from "../menu";
+import type { RunOp } from "../ops/useOps";
+import type { WipFile, WorkingStatus } from "../types";
+import { CommitBox } from "./CommitBox";
+import { WipFileList } from "./WipFileList";
+
+interface Props {
+  root: string;
+  status: WorkingStatus;
+  ops: { run: RunOp; busy: boolean };
+  onOpenFile: (file: WipFile, staged: boolean) => void;
+  onError: (message: string) => void;
+}
+
+const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+
+/** The working copy: unstaged, staged and conflicted files, and the commit box. */
+export function WipPanel({ root, status, ops, onOpenFile, onError }: Props) {
+  const { run, busy } = ops;
+  const [selected, setSelected] = useState<string | null>(null);
+  const { staged, unstaged, conflicted } = status;
+
+  // Selection is per section: the same path can be both staged and unstaged.
+  const open = (f: WipFile, section: "c" | "u" | "s") => {
+    setSelected(`${section}:${f.path}`);
+    onOpenFile(f, section === "s");
+  };
+  const selectedIn = (prefix: string) => (selected?.startsWith(prefix) ? selected.slice(2) : null);
+
+  const discard = async (f: WipFile) => {
+    if (await confirmAction(`Discard changes to ${f.path}? This can't be undone.`, "Discard")) {
+      await run({ kind: "DiscardFiles", paths: [f.path] });
+    }
+  };
+
+  const discardAll = async () => {
+    const untracked = unstaged.filter((f) => f.status === "Untracked").length;
+    const text = `Discard all unstaged changes and delete ${untracked} untracked files? Staged changes are kept. This can't be undone.`;
+    if (await confirmAction(text, "Discard")) await run({ kind: "DiscardAll" });
+  };
+
+  const menu = (f: WipFile, canDiscard: boolean) => {
+    const abs = `${root}/${f.path}`;
+    const report = (p: Promise<unknown>) => p.catch((e) => onError(message(e)));
+    showContextMenu([
+      { label: "Open in editor", action: () => void report(openInEditor(abs)) },
+      { label: "Reveal in Finder", action: () => void report(revealInFinder(abs)) },
+      { label: "Copy path", action: () => void report(writeText(f.path)) },
+      ...(canDiscard ? [{ label: "Discard changes…", action: () => void discard(f) }] : []),
+    ]).catch((e) => onError(message(e)));
+  };
+
+  const commit = async (msg: string, amend: boolean) =>
+    (await run({ kind: "Commit", message: msg, amend }, { stream: true, label: "Commit" })).ok;
+
+  return (
+    <div className="wip-panel">
+      <div className="wip-sections">
+        {conflicted.length > 0 && (
+          <section className="wip-section" aria-label={`Conflicted (${conflicted.length})`}>
+            <header>
+              <h3>Conflicted ({conflicted.length})</h3>
+            </header>
+            <p className="wip-note">Resolve these in your editor or terminal, then stage them</p>
+            <WipFileList
+              files={conflicted}
+              kind="conflicted"
+              selectedPath={selectedIn("c:")}
+              onOpen={(f) => open(f, "c")}
+              onContext={(f) => menu(f, false)}
+            />
+          </section>
+        )}
+        <section className="wip-section" aria-label={`Unstaged (${unstaged.length})`}>
+          <header>
+            <h3>Unstaged ({unstaged.length})</h3>
+            <button disabled={unstaged.length === 0} onClick={() => void run({ kind: "StageAll" })}>
+              Stage all
+            </button>
+            <button disabled={unstaged.length === 0} onClick={() => void discardAll()}>
+              Discard all…
+            </button>
+          </header>
+          <WipFileList
+            files={unstaged}
+            kind="unstaged"
+            selectedPath={selectedIn("u:")}
+            onOpen={(f) => open(f, "u")}
+            onAction={(f) => void run({ kind: "StageFiles", paths: [f.path] })}
+            actionLabel="Stage"
+            onContext={(f) => menu(f, true)}
+          />
+        </section>
+        <section className="wip-section" aria-label={`Staged (${staged.length})`}>
+          <header>
+            <h3>Staged ({staged.length})</h3>
+            <button disabled={staged.length === 0} onClick={() => void run({ kind: "UnstageAll" })}>
+              Unstage all
+            </button>
+          </header>
+          <WipFileList
+            files={staged}
+            kind="staged"
+            selectedPath={selectedIn("s:")}
+            onOpen={(f) => open(f, "s")}
+            // A staged rename is the new path added and the old one deleted: unstage both.
+            onAction={(f) =>
+              void run({ kind: "UnstageFiles", paths: f.old_path ? [f.path, f.old_path] : [f.path] })
+            }
+            actionLabel="Unstage"
+            onContext={(f) => menu(f, false)}
+          />
+        </section>
+      </div>
+      <CommitBox root={root} head={status.head} stagedCount={staged.length} busy={busy} onCommit={commit} />
+    </div>
+  );
+}

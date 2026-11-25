@@ -1,15 +1,25 @@
-import { useState } from "react";
-import type { GraphFilter, SidePanelData } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type { GraphFilter, LocalBranch, RemoteBranch, SidePanelData, StashEntry, TagRef } from "../types";
 
 interface Props {
   root: string;
   data: SidePanelData | null;
+  /** Why the last load failed; the panel keeps showing older data under it, if there is any. */
+  error: string | null;
+  onRetry: () => void;
   /** The graph's current filter. */
   filter: GraphFilter;
   onJump: (sha: string) => void;
   onShowCommit: (sha: string) => void;
-  onSetFilter: (filter: GraphFilter) => void;
+  /** Resolves false when the filter could not be applied (the prop then stays as it was). */
+  onSetFilter: (filter: GraphFilter) => void | Promise<boolean>;
   onOpenRepo: (path: string) => void;
+  onLocalMenu: (b: LocalBranch) => void;
+  onRemoteMenu: (b: RemoteBranch) => void;
+  onTagMenu: (t: TagRef) => void;
+  onStashMenu: (s: StashEntry) => void;
+  onLocalOpen: (b: LocalBranch) => void;
+  onRemoteOpen: (b: RemoteBranch) => void;
 }
 
 type Key = "local" | "remote" | "tags" | "stashes" | "worktrees";
@@ -23,26 +33,30 @@ function RefActions({
   full,
   name,
   filter,
-  onSetFilter,
+  update,
 }: {
   full: string;
   name: string;
   filter: GraphFilter;
-  onSetFilter: (f: GraphFilter) => void;
+  /** Applies `change` to the latest filter, not the one this row last rendered with. */
+  update: (change: (f: GraphFilter) => GraphFilter) => void;
 }) {
   const solo = filter.solo.includes(full);
   const hidden = filter.hidden.includes(full);
-  const click = (e: React.MouseEvent, next: GraphFilter) => {
+  const click = (e: React.MouseEvent, change: (f: GraphFilter) => GraphFilter) => {
     e.stopPropagation();
-    onSetFilter(next);
+    update(change);
   };
   return (
-    <span className="sp-actions">
+    <span className="sp-actions" onDoubleClick={(e) => e.stopPropagation()}>
       <button
         aria-label={`Solo ${name}`}
         aria-pressed={solo}
         onClick={(e) =>
-          click(e, { solo: solo ? without(filter.solo, full) : [...filter.solo, full], hidden: without(filter.hidden, full) })
+          click(e, (f) => ({
+            solo: f.solo.includes(full) ? without(f.solo, full) : [...f.solo, full],
+            hidden: without(f.hidden, full),
+          }))
         }
       >
         Solo
@@ -51,7 +65,10 @@ function RefActions({
         aria-label={`Hide ${name}`}
         aria-pressed={hidden}
         onClick={(e) =>
-          click(e, { solo: without(filter.solo, full), hidden: hidden ? without(filter.hidden, full) : [...filter.hidden, full] })
+          click(e, (f) => ({
+            solo: without(f.solo, full),
+            hidden: f.hidden.includes(full) ? without(f.hidden, full) : [...f.hidden, full],
+          }))
         }
       >
         Hide
@@ -60,12 +77,59 @@ function RefActions({
   );
 }
 
-export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilter, onOpenRepo }: Props) {
+export function SidePanel({
+  root,
+  data,
+  error,
+  onRetry,
+  filter,
+  onJump,
+  onShowCommit,
+  onSetFilter,
+  onOpenRepo,
+  onLocalMenu,
+  onRemoteMenu,
+  onTagMenu,
+  onStashMenu,
+  onLocalOpen,
+  onRemoteOpen,
+}: Props) {
   const [query, setQuery] = useState("");
+  // Two clicks can land before the first one's new filter comes back as the prop, so each click
+  // builds on the filter the previous click produced; a new prop replaces it.
+  const applied = useRef(filter);
+  const latest = useRef(filter);
+  useEffect(() => {
+    applied.current = filter;
+    latest.current = filter;
+  }, [filter]);
+  const update = (change: (f: GraphFilter) => GraphFilter) => {
+    latest.current = change(latest.current);
+    // A filter that was not applied must not be built on by the next click.
+    void Promise.resolve(onSetFilter(latest.current)).then(
+      (ok) => {
+        if (ok === false) latest.current = applied.current;
+      },
+      () => {
+        latest.current = applied.current;
+      },
+    );
+  };
   const [collapsed, setCollapsed] = useState<Partial<Record<Key, boolean>>>({});
   const q = query.trim().toLowerCase();
 
-  if (!data) return <div className="sp-empty">Loading…</div>;
+  const problems = [...(error ? [error] : []), ...(data?.errors ?? [])];
+  const problemBox =
+    problems.length > 0 ? (
+      <div className="sp-error" role="alert">
+        {problems.map((p) => (
+          <p key={p}>{p}</p>
+        ))}
+        <button onClick={onRetry}>Retry</button>
+      </div>
+    ) : null;
+
+  if (!data) return problemBox ?? <div className="sp-empty">Loading…</div>;
 
   const hit = (...texts: string[]) => q === "" || texts.some((t) => matches(t, q));
   const local = data.local.filter((b) => hit(b.name));
@@ -82,6 +146,10 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
         ●
       </span>
     ) : null;
+  const menuAt = (e: React.MouseEvent, open: () => void) => {
+    e.preventDefault();
+    open();
+  };
   const onKey = (act: () => void) => (e: React.KeyboardEvent) => {
     if (e.target === e.currentTarget && e.key === "Enter") act();
   };
@@ -105,13 +173,22 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
+      {problemBox}
       <div className="sp-scroll">
         {section(
           "local",
           "Local",
           local.length,
           local.map((b) => (
-            <div key={b.full} className={refClass(b.full)} tabIndex={0} onClick={() => onJump(b.sha)} onKeyDown={onKey(() => onJump(b.sha))}>
+            <div
+              key={b.full}
+              className={refClass(b.full)}
+              tabIndex={0}
+              onClick={() => onJump(b.sha)}
+              onDoubleClick={() => onLocalOpen(b)}
+              onContextMenu={(e) => menuAt(e, () => onLocalMenu(b))}
+              onKeyDown={onKey(() => onJump(b.sha))}
+            >
               {b.is_head && (
                 <span className="sp-check" role="img" aria-label="Checked out">
                   ✓
@@ -124,7 +201,7 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
               {b.ahead > 0 && <span className="sp-track">↑{b.ahead}</span>}
               {b.behind > 0 && <span className="sp-track">↓{b.behind}</span>}
               {b.gone && <span className="sp-gone">gone</span>}
-              <RefActions full={b.full} name={b.name} filter={filter} onSetFilter={onSetFilter} />
+              <RefActions full={b.full} name={b.name} filter={filter} update={update} />
             </div>
           )),
         )}
@@ -133,12 +210,20 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
           "Remote",
           remote.length,
           remote.map((b) => (
-            <div key={b.full} className={refClass(b.full)} tabIndex={0} onClick={() => onJump(b.sha)} onKeyDown={onKey(() => onJump(b.sha))}>
+            <div
+              key={b.full}
+              className={refClass(b.full)}
+              tabIndex={0}
+              onClick={() => onJump(b.sha)}
+              onDoubleClick={() => onRemoteOpen(b)}
+              onContextMenu={(e) => menuAt(e, () => onRemoteMenu(b))}
+              onKeyDown={onKey(() => onJump(b.sha))}
+            >
               <span className="sp-name" title={b.name}>
                 {b.name}
               </span>
               {soloMark(b.full)}
-              <RefActions full={b.full} name={b.name} filter={filter} onSetFilter={onSetFilter} />
+              <RefActions full={b.full} name={b.name} filter={filter} update={update} />
             </div>
           )),
         )}
@@ -147,12 +232,19 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
           "Tags",
           tags.length,
           tags.map((t) => (
-            <div key={t.full} className={refClass(t.full)} tabIndex={0} onClick={() => onJump(t.sha)} onKeyDown={onKey(() => onJump(t.sha))}>
+            <div
+              key={t.full}
+              className={refClass(t.full)}
+              tabIndex={0}
+              onClick={() => onJump(t.sha)}
+              onContextMenu={(e) => menuAt(e, () => onTagMenu(t))}
+              onKeyDown={onKey(() => onJump(t.sha))}
+            >
               <span className="sp-name" title={t.name}>
                 {t.name}
               </span>
               {soloMark(t.full)}
-              <RefActions full={t.full} name={t.name} filter={filter} onSetFilter={onSetFilter} />
+              <RefActions full={t.full} name={t.name} filter={filter} update={update} />
             </div>
           )),
         )}
@@ -161,7 +253,14 @@ export function SidePanel({ root, data, filter, onJump, onShowCommit, onSetFilte
           "Stashes",
           stashes.length,
           stashes.map((s) => (
-            <div key={s.sha} className="sp-row" tabIndex={0} onClick={() => onShowCommit(s.sha)} onKeyDown={onKey(() => onShowCommit(s.sha))}>
+            <div
+              key={s.sha}
+              className="sp-row"
+              tabIndex={0}
+              onClick={() => onShowCommit(s.sha)}
+              onContextMenu={(e) => menuAt(e, () => onStashMenu(s))}
+              onKeyDown={onKey(() => onShowCommit(s.sha))}
+            >
               <span className="sp-name">{s.name}</span>
               <span className="sp-sub" title={s.message}>
                 {s.message}

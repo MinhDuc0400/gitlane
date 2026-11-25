@@ -3,8 +3,9 @@
 //! All from the `git` CLI (read-only), so upstream tracking and worktree state match
 //! what terminal `git` reports.
 
-use crate::runner::{Access, GitError, GitRunner};
+use crate::runner::{Access, GitError, GitRunner, RunOptions};
 use serde::Serialize;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::Path;
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct SidePanelData {
     pub tags: Vec<TagRef>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<Worktree>,
+    /// One message per section that failed to load (that section is empty); empty when all loaded.
+    pub errors: Vec<String>,
 }
 
 /// `%(upstream:track,nobracket)`: `"ahead 3, behind 2"` → (3, 2, false); `"gone"` → (0, 0, true).
@@ -112,7 +115,7 @@ fn for_each_ref(
     Ok(records)
 }
 
-fn stashes(runner: &GitRunner, root: &Path) -> Result<Vec<StashEntry>, GitError> {
+pub fn stash_list(runner: &GitRunner, root: &Path) -> Result<Vec<StashEntry>, GitError> {
     let out = runner.run(
         root,
         &["stash", "list", "--format=%gd%x00%H%x00%gs%x1e"],
@@ -175,14 +178,34 @@ fn worktrees(runner: &GitRunner, root: &Path) -> Result<Vec<Worktree>, GitError>
     Ok(list)
 }
 
-pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitError> {
+/// Loads every section it can. A section whose git command fails is left empty and its error
+/// (git's, verbatim, prefixed with the section) goes to `errors`, so one broken part of a repo
+/// (a corrupt stash ref, an unreadable worktree) does not blank the rest of the panel.
+pub fn side_panel(runner: &GitRunner, root: &Path) -> SidePanelData {
     let mut data = SidePanelData::default();
+    let mut errors = Vec::new();
+    let mut keep = |section: &str, r: Result<(), GitError>| {
+        if let Err(e) = r {
+            errors.push(format!("{section}: {e}"));
+        }
+    };
+    keep("Branches", branches(runner, root, &mut data));
+    keep("Tags", tags(runner, root, &mut data));
+    keep("Stashes", stash_list(runner, root).map(|v| data.stashes = v));
+    keep("Worktrees", worktrees(runner, root).map(|v| data.worktrees = v));
+    data.errors = errors;
+    data
+}
+
+fn branches(runner: &GitRunner, root: &Path, data: &mut SidePanelData) -> Result<(), GitError> {
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
     for [full, sha, _, upstream, track, head] in
         for_each_ref(runner, root, "refname", &["refs/heads", "refs/remotes"])?
     {
         if let Some(name) = full.strip_prefix("refs/heads/") {
             let (ahead, behind, gone) = parse_track(&track);
-            data.local.push(LocalBranch {
+            local.push(LocalBranch {
                 name: name.to_string(),
                 sha,
                 upstream: opt(&upstream),
@@ -197,17 +220,48 @@ pub fn side_panel(runner: &GitRunner, root: &Path) -> Result<SidePanelData, GitE
             if name.ends_with("/HEAD") {
                 continue;
             }
-            let remote = name.split('/').next().unwrap_or(name).to_string();
-            data.remote.push(RemoteBranch { name: name.to_string(), remote, sha, full });
+            let remote_name = name.split('/').next().unwrap_or(name).to_string();
+            remote.push(RemoteBranch { name: name.to_string(), remote: remote_name, sha, full });
         }
     }
+    data.local = local;
+    data.remote = remote;
+    Ok(())
+}
+
+fn tags(runner: &GitRunner, root: &Path, data: &mut SidePanelData) -> Result<(), GitError> {
     for [full, sha, peeled, ..] in for_each_ref(runner, root, "-creatordate", &["refs/tags"])? {
         let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
         data.tags.push(TagRef { name, sha: if peeled.is_empty() { sha } else { peeled }, full });
     }
-    data.stashes = stashes(runner, root)?;
-    data.worktrees = worktrees(runner, root)?;
-    Ok(data)
+    Ok(())
+}
+
+/// A hash of every ref, of HEAD (what it names and the commit it resolves to), of the stash
+/// list and of the linked worktrees: equal fingerprints mean neither the commit graph nor the
+/// side panel needs a reload. Staging, the working copy and the object store do not change it.
+/// (Dropping a stash other than the newest only rewrites the stash reflog, and a linked
+/// worktree's HEAD is no ref here, so the ref listing alone would miss both.)
+pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError> {
+    let refs = runner.run(root, &["for-each-ref", "--format=%(refname)%00%(objectname)"], Access::Read)?;
+    // Exit 1 (with `-q`): HEAD does not resolve yet (unborn branch).
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let sha = runner.run_with(root, &["rev-parse", "-q", "--verify", "HEAD"], Access::Read, &ro, None)?;
+    // `rev-parse --symbolic-full-name HEAD` fails on an unborn branch; `symbolic-ref` names
+    // the branch to be born there.
+    let name = if sha.stdout.is_empty() {
+        runner.run_with(root, &["symbolic-ref", "-q", "HEAD"], Access::Read, &ro, None)?
+    } else {
+        runner.run(root, &["rev-parse", "--symbolic-full-name", "HEAD"], Access::Read)?
+    };
+    let stashes = runner.run(root, &["stash", "list", "--format=%H"], Access::Read)?;
+    let worktrees = runner.run(root, &["worktree", "list", "--porcelain", "-z"], Access::Read)?;
+    let mut h = DefaultHasher::new();
+    for part in [&refs.stdout, &name.stdout, &sha.stdout, &stashes.stdout, &worktrees.stdout] {
+        h.write_usize(part.len());
+        h.write(part);
+    }
+    Ok(h.finish())
 }
 
 #[cfg(test)]
@@ -224,7 +278,7 @@ mod tests {
     }
 
     fn panel(r: &TestRepo) -> SidePanelData {
-        side_panel(&runner(), r.path()).unwrap()
+        side_panel(&runner(), r.path())
     }
 
     #[test]
@@ -294,6 +348,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_section_leaves_the_rest_loaded() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1")]);
+        r.git(&["tag", "v1"]);
+        assert!(panel(&r).errors.is_empty());
+        // A stash ref naming an object that does not exist makes `git stash list` fail.
+        std::fs::write(
+            r.path().join(".git/refs/stash"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        let p = panel(&r);
+        assert_eq!(p.errors.len(), 1, "{:?}", p.errors);
+        assert!(p.errors[0].starts_with("Stashes: "), "{:?}", p.errors);
+        assert!(p.stashes.is_empty());
+        assert_eq!(p.local.len(), 1);
+        assert_eq!(p.tags.len(), 1);
+        assert_eq!(p.worktrees.len(), 1);
+    }
+
+    #[test]
     fn annotated_tag_is_peeled() {
         let r = TestRepo::new();
         let sha = r.commit("base", &[("a", "1")]);
@@ -348,7 +423,7 @@ mod tests {
         assert_eq!(wt.sha.as_deref(), Some(sha.as_str()));
         assert!(!wt.locked && !wt.prunable);
         // From inside the linked worktree, its own branch is the HEAD one.
-        let inner = side_panel(&runner(), Path::new(&wt.path)).unwrap();
+        let inner = side_panel(&runner(), Path::new(&wt.path));
         assert!(inner.local.iter().find(|b| b.name == "wtb").unwrap().is_head);
         assert!(!inner.local.iter().find(|b| b.name == "main").unwrap().is_head);
     }
@@ -364,6 +439,70 @@ mod tests {
         assert_eq!(b.full, "refs/heads/feature/Ức-1");
     }
 
+    #[test]
+    fn fingerprint_changes_with_refs_and_head() {
+        let r = TestRepo::new();
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        // An unborn branch has a fingerprint too (the first commit must change it).
+        let unborn = fp();
+        assert_eq!(fp(), unborn);
+        r.commit("base", &[("a", "1")]);
+        let base = fp();
+        assert_ne!(base, unborn);
+        assert_eq!(fp(), base, "equal on repeat");
+        r.branch("x");
+        let with_x = fp();
+        assert_ne!(with_x, base, "new branch");
+        r.checkout("x");
+        let on_x = fp();
+        assert_ne!(on_x, with_x, "HEAD moved to another branch at the same commit");
+        r.git(&["checkout", "--detach"]);
+        assert_ne!(fp(), on_x, "detached at the same commit");
+        r.checkout("x");
+        assert_eq!(fp(), on_x);
+        r.write(&[("a", "2")]);
+        r.git(&["add", "a"]);
+        assert_eq!(fp(), on_x, "staging changes no ref");
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_lower_stash_is_dropped() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a", "1\n")]);
+        for n in ["2", "3", "4"] {
+            r.write(&[("a", n)]);
+            r.git(&["stash", "push", "-m", n]);
+        }
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        let before = fp();
+        // Only the stash reflog changes; refs/stash still names the same commit.
+        r.git(&["stash", "drop", "stash@{1}"]);
+        assert_ne!(fp(), before);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_linked_worktrees() {
+        let r = TestRepo::new_in("repo");
+        r.commit("base", &[("a", "1")]);
+        r.branch("other");
+        r.git(&["worktree", "add", "../wt", "-b", "wtb"]);
+        let wt = r.path().parent().unwrap().join("wt");
+        let fp = || refs_fingerprint(&runner(), r.path()).unwrap();
+        let before = fp();
+        let out = std::process::Command::new("git")
+            .args(["checkout", "-q", "other"])
+            .current_dir(&wt)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let switched = fp();
+        assert_ne!(switched, before, "linked worktree switched branch");
+        r.git(&["worktree", "remove", "../wt"]);
+        assert_ne!(fp(), switched, "linked worktree removed");
+    }
+
     /// Manual check: `cargo test -p gitlane-core team_repo_side_panel -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -371,7 +510,7 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         let root = Path::new(&home).join("code/team-repo");
         let t = std::time::Instant::now();
-        let p = side_panel(&runner(), &root).unwrap();
+        let p = side_panel(&runner(), &root);
         println!(
             "team-repo: local={} remote={} tags={} stashes={} worktrees={} in {:?}",
             p.local.len(), p.remote.len(), p.tags.len(), p.stashes.len(), p.worktrees.len(), t.elapsed()

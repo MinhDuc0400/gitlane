@@ -84,7 +84,7 @@ fn bad(msg: String) -> GitError {
     }
 }
 
-fn check_sha(sha: &str) -> Result<(), String> {
+pub(crate) fn check_sha(sha: &str) -> Result<(), String> {
     if valid_sha(sha) {
         Ok(())
     } else {
@@ -170,7 +170,7 @@ fn run_tree(
 }
 
 /// `(additions, deletions, binary)` per entry, keyed by new path.
-fn parse_numstat(out: &[u8]) -> HashMap<String, (u32, u32, bool)> {
+pub(crate) fn parse_numstat(out: &[u8]) -> HashMap<String, (u32, u32, bool)> {
     let mut map = HashMap::new();
     let mut it = out.split(|&b| b == 0);
     while let Some(rec) = it.next() {
@@ -269,6 +269,35 @@ pub fn file_diff(
     if let Some(o) = old_path.filter(|o| *o != path) {
         paths.push(o);
     }
+    let ws: &[&str] = if opts.ignore_whitespace { &["-w"] } else { &[] };
+    let (result, _) = build_file_diff(
+        path,
+        old_path,
+        opts,
+        || {
+            let mut fmt = vec!["--numstat", "-z"];
+            fmt.extend_from_slice(ws);
+            run_tree(runner, root, &fmt, &range, &paths)
+        },
+        || {
+            let mut fmt = vec!["-p", "-U3"];
+            fmt.extend_from_slice(ws);
+            run_tree(runner, root, &fmt, &range, &paths)
+        },
+    )?;
+    Ok(result)
+}
+
+/// Shared by commit and working-copy diffs: numstat first (binary, line cap),
+/// then the patch (byte cap), then parse. Also returns the raw patch bytes
+/// when the diff was actually produced (not binary, not too large).
+pub(crate) fn build_file_diff(
+    path: &str,
+    old_path: Option<&str>,
+    opts: DiffOptions,
+    numstat: impl FnOnce() -> Result<Vec<u8>, GitError>,
+    patch: impl FnOnce() -> Result<Vec<u8>, GitError>,
+) -> Result<(FileDiff, Option<Vec<u8>>), GitError> {
     let mut result = FileDiff {
         path: path.to_string(),
         old_path: old_path.map(str::to_string),
@@ -276,48 +305,39 @@ pub fn file_diff(
         too_large: None,
         hunks: Vec::new(),
     };
-
-    let ws: &[&str] = if opts.ignore_whitespace { &["-w"] } else { &[] };
-    let mut fmt = vec!["--numstat", "-z"];
-    fmt.extend_from_slice(ws);
-    let stats = parse_numstat(&run_tree(runner, root, &fmt, &range, &paths)?);
+    let stats = parse_numstat(&numstat()?);
     let (additions, deletions, binary) = stats.get(path).copied().unwrap_or((0, 0, false));
     if binary {
         result.binary = true;
-        return Ok(result);
+        return Ok((result, None));
     }
     let lines = additions + deletions;
     if lines > HUGE_DIFF_LINES && !opts.force {
         result.too_large = Some(TooLarge { lines, bytes: 0 });
-        return Ok(result);
+        return Ok((result, None));
     }
-
-    let mut fmt = vec!["-p", "-U3"];
-    fmt.extend_from_slice(ws);
-    let patch = run_tree(runner, root, &fmt, &range, &paths)?;
+    let patch = patch()?;
     if patch.len() as u64 > HUGE_DIFF_BYTES && !opts.force {
         result.too_large = Some(TooLarge {
             lines,
             bytes: patch.len() as u64,
         });
-        return Ok(result);
+        return Ok((result, None));
     }
     let mut parsed = parse_patch(&patch);
-    if let Some(i) = parsed
-        .iter()
-        .position(|f| f.new_path.as_deref() == Some(path))
-    {
+    // A deleted file has no new path; match it by its old one.
+    if let Some(i) = parsed.iter().position(|f| match &f.new_path {
+        Some(n) => n == path,
+        None => f.old_path.as_deref() == Some(path),
+    }) {
         let f = parsed.swap_remove(i);
         result.binary = f.binary;
         result.hunks = f.hunks;
         if f.old_path.is_some() {
             result.old_path = f.old_path.filter(|o| o != path).or(result.old_path);
         }
-    } else if let Some(f) = parsed.into_iter().next() {
-        result.binary = f.binary;
-        result.hunks = f.hunks;
     }
-    Ok(result)
+    Ok((result, Some(patch)))
 }
 
 #[cfg(test)]
@@ -588,6 +608,26 @@ mod tests {
         let lines = &d.hunks[0].lines;
         assert_eq!(lines[0].text, "a\r");
         assert_eq!(lines[1].text, "b\u{FFFD}");
+    }
+
+    #[test]
+    fn file_diff_of_paths_needing_quotes() {
+        let r = TestRepo::new();
+        r.commit("base", &[("z", "z\n")]);
+        let names = ["tab\there.txt", "new\nline.txt", "back\\slash.txt", "quo\"te.txt"];
+        let sha = r.commit(
+            "quoted",
+            &names.iter().map(|n| (*n, "x\n")).collect::<Vec<_>>(),
+        );
+        let mut listed: Vec<String> = files(&r, &sha, None).into_iter().map(|f| f.path).collect();
+        listed.sort();
+        let mut want: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(listed, want);
+        for n in names {
+            let d = diff(&r, &sha, n, DiffOptions::default());
+            assert_eq!(d.hunks.len(), 1, "{n:?}");
+        }
     }
 
     #[test]

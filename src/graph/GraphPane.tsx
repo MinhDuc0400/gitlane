@@ -2,8 +2,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { graphFind, graphOpen, graphRowOf, graphRows, graphSetFilter, reportPerf } from "../api";
 import { useVirtualRows } from "../lib/useVirtualRows";
-import { showContextMenu } from "../menu";
-import type { GraphFilter, GraphSummary } from "../types";
+import { showContextMenu, type MenuEntry } from "../menu";
+import type { GraphFilter, GraphRow, GraphSummary } from "../types";
 import { FilterChip, isFiltered } from "./FilterChip";
 import { FindBar, isMatch } from "./FindBar";
 import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
@@ -26,6 +26,12 @@ interface Props {
   pushed?: { root: string; summary: GraphSummary } | null;
   /** The graph's filter after every summary the pane applies, so the parent can mirror it. */
   onFilterChange?: (filter: GraphFilter) => void;
+  /** The working-copy row pinned above the list; absent when there is no working copy to show. */
+  wip?: { label: string; selected: boolean; onSelect: () => void } | null;
+  /** False while something covers the graph (a diff): ⌘F must not open the hidden find bar. Default true. */
+  shortcuts?: boolean;
+  /** The right-click menu of a commit row. Default: `Copy commit SHA`. */
+  rowMenu?: (row: GraphRow) => MenuEntry[];
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -37,7 +43,7 @@ export function formatTime(unix: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange }: Props) {
+export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null, shortcuts = true, rowMenu }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -61,6 +67,8 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
   const inflight = useRef(new Set<number>());
   const resyncing = useRef(false);
   const findSeq = useRef(0);
+  /** The find bar's state as the async code needs it: re-run the query after a refresh. */
+  const findState = useRef({ open: false, query: "" });
   /** The scroll request already applied; a request is applied exactly once. */
   const scrolled = useRef<object | null>(null);
   /** The sha the graph itself last selected (as opposed to a selection made outside it). */
@@ -108,6 +116,19 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
           );
         }
         setMatches(null);
+        // Row numbers changed: find again with the last query; keep the match position.
+        const { open, query } = findState.current;
+        if (open && query.trim()) {
+          const fid = ++findSeq.current;
+          graphFind(root, query).then(
+            (res) => {
+              if (fid !== findSeq.current || res.generation !== summaryRef.current?.generation) return;
+              setMatches(res.rows);
+              setMatchIdx((i) => Math.max(0, Math.min(i, res.rows.length - 1)));
+            },
+            (e) => fid === findSeq.current && setError(message(e)),
+          );
+        }
       }
       latest.current.onFilterChange?.(s.filter);
       setSummary(s);
@@ -127,6 +148,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     setSelRow(null);
     setPendingRow(null);
     setMatches(null);
+    findState.current.query = "";
     setScrollReq(null);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     perf.current = { t0: performance.now(), done: false };
@@ -296,11 +318,15 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     };
   }, [scheduleDraw]);
 
-  // Find: ⌘F opens the bar (or refocuses it).
+  // Find: ⌘F opens the bar (or refocuses it) while the graph is the visible pane.
+  const shortcutsRef = useRef(shortcuts);
+  shortcutsRef.current = shortcuts;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!shortcutsRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
+        findState.current.open = true;
         setFindOpen(true);
         findInput.current?.focus();
         findInput.current?.select();
@@ -312,6 +338,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
 
   const onSearch = (query: string) => {
     const id = ++findSeq.current;
+    findState.current.query = query;
     if (!query.trim()) return setMatches(null);
     graphFind(root, query).then(
       (res) => {
@@ -333,6 +360,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
 
   const closeFind = () => {
     findSeq.current++;
+    findState.current = { open: false, query: "" };
     setFindOpen(false);
     setMatches(null);
     scrollRef.current?.focus();
@@ -355,11 +383,13 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     select(Math.max(0, Math.min(len - 1, next)));
   };
 
-  const onRowMenu = (e: React.MouseEvent, sha: string) => {
+  const onRowMenu = (e: React.MouseEvent, row: GraphRow) => {
     e.preventDefault();
-    showContextMenu([
-      { label: "Copy commit SHA", action: () => void writeText(sha).catch((err) => setError(message(err))) },
-    ]).catch((err) => setError(message(err)));
+    showContextMenu(
+      rowMenu
+        ? rowMenu(row)
+        : [{ label: "Copy commit SHA", action: () => void writeText(row.sha).catch((err) => setError(message(err))) }],
+    ).catch((err) => setError(message(err)));
   };
 
   const status = matches === null ? "" : matches.length === 0 ? "No matches" : `${matchIdx + 1} of ${matches.length}`;
@@ -383,7 +413,7 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
         className={`graph-row${selected ? " selected" : ""}${match ? " match" : ""}${row.is_head ? " head" : ""}`}
         style={{ top: r * ROW_HEIGHT }}
         onClick={() => select(r)}
-        onContextMenu={(e) => onRowMenu(e, row.sha)}
+        onContextMenu={(e) => onRowMenu(e, row)}
       >
         <span className="c-refs">
           <RefPills refs={row.refs} />
@@ -417,6 +447,25 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
         />
       )}
       {filtered && summary.len > 0 && <FilterChip filter={summary.filter} onClear={clearFilter} />}
+      {wip && (
+        <div
+          className={`wip-row-pinned${wip.selected ? " selected" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-pressed={wip.selected}
+          onClick={wip.onSelect}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              wip.onSelect();
+            }
+          }}
+        >
+          <span className="wip-node" aria-hidden="true" />
+          <span className="pill wip">WIP</span>
+          <span className="wip-label">{wip.label}</span>
+        </div>
+      )}
       <div className="graph-viewport">
         <div
           ref={scrollRef}

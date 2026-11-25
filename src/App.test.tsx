@@ -1,15 +1,21 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
-import type { TabsView } from "./types";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { GraphRow, TabsView, WorkingStatus } from "./types";
+import type { MenuEntry } from "./menu";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), ask: vi.fn(), save: vi.fn() }));
 const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
+const subscribers: Record<string, Set<(e?: { payload: unknown }) => void>> = {};
 vi.mock("@tauri-apps/api/event", () => ({
+  // Several components listen to the same event: `listeners[name]` fans out to all of them.
   listen: vi.fn(async (name: string, cb: (e?: { payload: unknown }) => void) => {
-    listeners[name] = cb;
+    const set = (subscribers[name] ??= new Set());
+    set.add(cb);
+    listeners[name] = (e) => set.forEach((f) => f(e));
     return () => {
-      delete listeners[name];
+      set.delete(cb);
+      if (set.size === 0) delete listeners[name];
     };
   }),
 }));
@@ -22,17 +28,36 @@ vi.mock("./api", () => ({
   openInEditor: vi.fn(),
   revealInFinder: vi.fn(),
   graphSetFilter: vi.fn(),
+  createPatch: vi.fn(),
   sidePanel: vi.fn(),
+  runOp: vi.fn(),
+  opCancel: vi.fn(),
+  workingStatus: vi.fn(),
+  perfDiffTarget: vi.fn(),
+  reportPerf: vi.fn(),
+  commitFiles: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({
   CommitDetails: (props: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }) => {
     detailsProps.push(props);
     return <div data-testid="details" />;
   },
 }));
+const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void }[] = [];
+vi.mock("./wip/WipPanel", () => ({
+  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void }) => {
+    wipPanelProps.push(props);
+    return <div data-testid="wip-panel">{props.root}</div>;
+  },
+}));
+const diffProps: { source: unknown; run?: unknown; reloadKey?: number; initialForce?: boolean; onLoaded?: () => void }[] = [];
 vi.mock("./diff/DiffView", () => ({
-  DiffView: (props: { onClose: () => void }) => <button data-testid="diff" onClick={props.onClose} />,
+  DiffView: (props: { onClose: () => void; source: unknown; run?: unknown; reloadKey?: number; initialForce?: boolean; onLoaded?: () => void }) => {
+    diffProps.push(props);
+    return <button data-testid="diff" onClick={props.onClose} />;
+  },
 }));
 const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
 
@@ -53,7 +78,7 @@ vi.mock("./sidebar/SidePanel", () => ({
 }));
 const lastSide = () => sideProps[sideProps.length - 1];
 
-const graphPaneProps: { root: string; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; jumpTo: { sha: string; nonce: number } | null }[] = [];
+const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; rowMenu?: (row: GraphRow) => MenuEntry[]; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -65,8 +90,23 @@ const lastPane = () => graphPaneProps[graphPaneProps.length - 1];
 
 import App from "./App";
 import * as api from "./api";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { showContextMenu } from "./menu";
 
+const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
+  head: "h",
+  branch: "main",
+  upstream: null,
+  ahead: 0,
+  behind: 0,
+  staged: [],
+  unstaged: [],
+  conflicted: [],
+  operation: null,
+  ...over,
+});
+
+beforeEach(() => vi.mocked(api.workingStatus).mockResolvedValue(wipStatus()));
 afterEach(cleanup);
 
 const one = (name: string): TabsView => ({
@@ -203,6 +243,51 @@ test("opening a file shows the diff over a still-mounted graph; closing or chang
   expect(screen.queryByTestId("diff")).toBeNull();
 });
 
+test("opening a working-copy file shows its diff with the WIP source and ops", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  const file = { path: "x.ts", old_path: null, status: "Modified" };
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile(file, true));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  const last = diffProps[diffProps.length - 1];
+  expect(last.source).toEqual({ kind: "wip", file, staged: true });
+  expect(typeof last.run).toBe("function");
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
+});
+
+test("only a working-copy diff reloads on working-status changes; a commit diff gets no reloadKey", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onSelect("a".repeat(40)));
+  act(() => detailsProps[detailsProps.length - 1].onOpenFile({ path: "x" }, 2));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  expect(diffProps[diffProps.length - 1].reloadKey).toBeUndefined();
+  fireEvent.click(screen.getByTestId("diff")); // onClose
+
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  const file = { path: "x.ts", old_path: null, status: "Modified" };
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile(file, false));
+  expect(typeof diffProps[diffProps.length - 1].reloadKey).toBe("number");
+});
+
+test("the graph's shortcuts are off while a diff covers it", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(true);
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x", old_path: null, status: "Modified" }, false));
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(false);
+  fireEvent.click(screen.getByTestId("diff"));
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(true);
+});
+
 test("a parent link jumps through jumpTo with a fresh nonce each time", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
   render(<App />);
@@ -225,17 +310,17 @@ test("tab right-click menu opens in editor, reveals and closes", async () => {
   fireEvent.contextMenu(await screen.findByRole("tab", { name: "r" }));
   const items = vi.mocked(showContextMenu).mock.calls[0][0];
   expect(items.map((i) => i.label)).toEqual(["Open in editor", "Reveal in Finder", "Close tab"]);
-  items[0].action();
+  items[0].action!();
   expect(api.openInEditor).toHaveBeenCalledWith("/r");
-  items[1].action();
+  items[1].action!();
   expect(await screen.findByRole("status")).toHaveTextContent("File not found: /r");
-  items[2].action();
+  items[2].action!();
   expect(api.closeTab).toHaveBeenCalledWith("/r");
 });
 
 test("side panel: loads data, jumps, shows stash commits and opens worktrees", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [{} as never], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [{} as never], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.openRepoTab).mockResolvedValue(one("wt"));
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -254,7 +339,7 @@ test("side panel: loads data, jumps, shows stash commits and opens worktrees", a
 
 test("side panel filter changes reach the graph, and the graph's own changes reach the panel", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   const filter = { solo: ["refs/heads/main"], hidden: [] };
   const summary = { generation: 2, len: 3, width: 1, filter };
   vi.mocked(api.graphSetFilter).mockResolvedValue(summary);
@@ -273,7 +358,7 @@ test("side panel filter changes reach the graph, and the graph's own changes rea
 
 test("a failed filter change toasts the error", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.graphSetFilter).mockRejectedValue("filter boom");
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -283,7 +368,7 @@ test("a failed filter change toasts the error", async () => {
 
 test("repo-changed with ref changes refreshes the active tab and the side panel only", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
-  vi.mocked(api.sidePanel).mockClear().mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [] });
+  vi.mocked(api.sidePanel).mockClear().mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
   vi.mocked(api.refreshTab).mockReset().mockResolvedValue(repoTab);
   render(<App />);
   await screen.findByTestId("side-panel");
@@ -305,4 +390,229 @@ test("repo-changed with ref changes refreshes the active tab and the side panel 
   expect(detailsProps[detailsProps.length - 1].sha).toBe("a".repeat(40));
   act(() => lastPane().onSelect(null));
   expect(screen.queryByTestId("details")).toBeNull();
+});
+
+const named = (name: string): TabsView => ({
+  tabs: [{ ...repoTab.tabs[0], repo: { ...repoTab.tabs[0].repo!, name } }],
+  active: 0,
+});
+
+async function repoTabWithListener() {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.sidePanel).mockResolvedValue({ local: [], remote: [], tags: [], stashes: [], worktrees: [], errors: [] });
+  vi.mocked(api.refreshTab).mockReset();
+  vi.mocked(api.setActiveTab).mockReset();
+  render(<App />);
+  const tab = await screen.findByRole("tab", { name: /r/ });
+  await vi.waitFor(() => expect(listeners["repo-changed"]).toBeDefined());
+  return tab;
+}
+const emitRefs = () =>
+  act(async () => listeners["repo-changed"]({ payload: { root: "/r", generation: 7, refs: true, worktree: false } }));
+
+test("watcher_refresh_does_not_override_tab_click", async () => {
+  const tab = await repoTabWithListener();
+  const click = deferred<TabsView>();
+  vi.mocked(api.setActiveTab).mockReturnValueOnce(click.promise);
+  vi.mocked(api.refreshTab).mockResolvedValueOnce(named("from-refresh"));
+  fireEvent.click(tab);
+  await emitRefs();
+  await act(async () => click.resolve(named("from-click")));
+  expect(screen.getByRole("tab", { name: /from-click/ })).toBeInTheDocument();
+  expect(screen.queryByRole("tab", { name: /from-refresh/ })).toBeNull();
+});
+
+test("watcher_refresh_keeps_error_banner", async () => {
+  const tab = await repoTabWithListener();
+  vi.mocked(api.setActiveTab).mockRejectedValueOnce("click failed");
+  fireEvent.click(tab);
+  expect(await screen.findByRole("alert")).toHaveTextContent("click failed");
+
+  vi.mocked(api.refreshTab).mockResolvedValueOnce(named("refreshed"));
+  await emitRefs();
+  expect(await screen.findByRole("tab", { name: /refreshed/ })).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("click failed");
+
+  // A failing watcher refresh shows no banner of its own.
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  vi.mocked(api.refreshTab).mockRejectedValueOnce("watch failed");
+  await emitRefs();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("wip_selection_swaps_details", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(
+    wipStatus({ unstaged: [{ path: "a", old_path: null, status: "Modified" }], conflicted: [{ path: "c", old_path: null, status: "Conflicted" }] }),
+  );
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("2 changes"));
+  expect(lastPane().wip?.selected).toBe(false);
+
+  act(() => lastPane().onSelect("a".repeat(40)));
+  expect(screen.getByTestId("details")).toBeInTheDocument();
+  expect(screen.queryByTestId("wip-panel")).toBeNull();
+
+  act(() => lastPane().wip!.onSelect());
+  expect(screen.getByTestId("wip-panel")).toHaveTextContent("/r");
+  expect(screen.queryByTestId("details")).toBeNull();
+  expect(lastPane().wip?.selected).toBe(true);
+
+  act(() => lastPane().onSelect("b".repeat(40)));
+  expect(screen.getByTestId("details")).toBeInTheDocument();
+  expect(screen.queryByTestId("wip-panel")).toBeNull();
+});
+
+test("a clean working copy says so", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("Working copy clean"));
+});
+
+test("the wip label is singular for one change", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ staged: [{ path: "a", old_path: null, status: "Added" }] }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip?.label).toBe("1 change"));
+});
+
+test("a rejected push toasts a Force push… action that stays 8 s and confirms first", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.runOp).mockReset().mockRejectedValue(" ! [rejected]        main -> main (non-fast-forward)");
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  const flush = () => act(async () => {});
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    await flush();
+    await flush();
+    expect(screen.getByRole("status")).toHaveTextContent("Push was rejected.");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByRole("status")).toHaveTextContent("Push was rejected.");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("status")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Push" }));
+    await flush();
+    await flush();
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    vi.mocked(api.runOp).mockResolvedValueOnce({ message: "Pushed main", restore: null, open_path: null, skipped: false });
+    fireEvent.click(screen.getByRole("button", { name: "Force push…" }));
+    await flush();
+    await flush();
+    expect(ask).toHaveBeenCalledWith(
+      "Force push main? This overwrites origin/main on the remote. It is refused if the remote has commits you haven't integrated.",
+      expect.objectContaining({ okLabel: "Force push" }),
+    );
+    expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Push", force: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Pushed main");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const flushAll = () => act(async () => {});
+const done = (over: object) => ({ message: null, restore: null, open_path: null, skipped: false, ...over });
+
+test("a result with a restore point toasts an action that runs Restore { point }, and the commit menu offers it", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ restore: point }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  expect(lastPane().rowMenu!(row).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  // Any op carrying a restore point stores it; Pull is just the nearest button to drive one.
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent("Reset main done.");
+  expect(lastPane().rowMenu!(row).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({}));
+  fireEvent.click(screen.getByRole("button", { name: "Restore previous state" }));
+  await flushAll();
+  expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point });
+});
+
+test("a CreateWorktree result with open_path opens it as a tab", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.openRepoTab).mockReset().mockResolvedValue(repoTab);
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ open_path: "/wt" }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().rowMenu).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  vi.mocked(ask).mockReset();
+  const items = lastPane().rowMenu!(row);
+  const wt = items.find((i) => i.label === "Create worktree from this commit…")!;
+  wt.action!();
+  await flushAll();
+  // The prompt is the real modal here: fill and submit it.
+  fireEvent.click(await screen.findByRole("button", { name: "Create" }));
+  await flushAll();
+  expect(api.openRepoTab).toHaveBeenCalledWith("/wt");
+});
+
+test("perf_diff_target_opens_and_closes", async () => {
+  vi.useFakeTimers();
+  try {
+    const sha = "c".repeat(40);
+    const file = { path: "package-lock.json", old_path: null, status: "Modified", additions: 9, deletions: 1, binary: false };
+    vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+    vi.mocked(api.perfDiffTarget).mockResolvedValue([sha, "package-lock.json"]);
+    vi.mocked(api.commitFiles).mockResolvedValue([{ ...file, path: "other" }, file] as never);
+    vi.mocked(api.reportPerf).mockReset().mockResolvedValue(undefined);
+    render(<App />);
+    // The repo shows (and the timer starts) once the tabs have loaded.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4900);
+    });
+    expect(screen.queryByTestId("diff")).toBeNull();
+    expect(api.commitFiles).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(api.commitFiles).toHaveBeenCalledWith("/r", sha, null);
+    expect(screen.getByTestId("diff")).toBeInTheDocument();
+    const shown = diffProps[diffProps.length - 1];
+    expect(shown.initialForce).toBe(true);
+    expect(shown.source).toEqual({ kind: "commit", sha, parent: null, file });
+    expect(api.reportPerf).not.toHaveBeenCalled();
+
+    await act(async () => {
+      shown.onLoaded!();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(api.reportPerf).toHaveBeenCalledWith("diff_open", expect.any(Number));
+    // A reload of the same diff does not report or re-arm anything.
+    await act(async () => shown.onLoaded!());
+    expect(api.reportPerf).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29900);
+    });
+    expect(screen.getByTestId("diff")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(screen.queryByTestId("diff")).toBeNull();
+    expect(api.reportPerf).toHaveBeenLastCalledWith("diff_closed", 0);
+    expect(api.reportPerf).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
