@@ -116,6 +116,8 @@ impl CancelToken {
 const CANCEL_TICK: std::time::Duration = std::time::Duration::from_millis(100);
 /// ...and how long it gets to exit on SIGTERM before SIGKILL.
 const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// ...and how long after SIGKILL the pipes are still waited on (see `run_with`).
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct RunOptions<'a> {
@@ -257,7 +259,13 @@ impl GitRunner {
         // are not inherited) and would hold the pipes open. A group still there after
         // `CANCEL_GRACE` gets SIGKILL. The leader is not reaped before `wait` below, so `pgid`
         // cannot name another group meanwhile.
+        //
+        // A descendant that left the group (its own `setsid`, e.g. an ssh ControlPersist
+        // master) can hold the pipes open forever. `KILL_GRACE` after SIGKILL the pipes are
+        // abandoned: the pump threads are detached (they end when that process closes them),
+        // the killed leader is reaped, and the run is `Cancelled`.
         let mut cancelled_at: Option<std::time::Instant> = None;
+        let mut abandoned = false;
         loop {
             match rx.recv_timeout(CANCEL_TICK) {
                 Ok(line) => {
@@ -269,13 +277,25 @@ impl GitRunner {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if opts.cancel.is_some_and(|c| c.is_cancelled()) {
-                let since = *cancelled_at.get_or_insert_with(std::time::Instant::now);
-                let sig = if since.elapsed() >= CANCEL_GRACE { libc::SIGKILL } else { libc::SIGTERM };
+                let since = cancelled_at.get_or_insert_with(std::time::Instant::now).elapsed();
+                let sig = if since >= CANCEL_GRACE { libc::SIGKILL } else { libc::SIGTERM };
                 // SAFETY: plain signal syscall on the group we created with setsid.
                 unsafe {
                     libc::killpg(pgid, sig);
                 }
+                if since >= CANCEL_GRACE + KILL_GRACE {
+                    abandoned = true;
+                    break;
+                }
             }
+        }
+        if abandoned {
+            // The leader got SIGKILL above, so this returns promptly.
+            let _ = child.wait();
+            if let Some(c) = opts.cancel {
+                c.clear_pgid();
+            }
+            return Err(GitError::Cancelled);
         }
         let stdout = h_out.join().unwrap_or_default();
         let stderr = lossy(&h_err.join().unwrap_or_default());
@@ -613,6 +633,24 @@ mod tests {
         let (res, took) = cancel_after_start("trap '' TERM\necho started\nsleep 30");
         assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
         assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[test]
+    fn cancel_returns_when_an_escaped_descendant_holds_the_pipes() {
+        // A descendant in its own session (like an ssh ControlPersist master) is out of the
+        // group's reach and keeps stdout/stderr open; cancel must still return.
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("pid");
+        // The pid is written only once setsid is done, so the cancel cannot reach it.
+        let p = pidfile.display();
+        let (res, took) = cancel_after_start(&format!(
+            "perl -MPOSIX -e 'POSIX::setsid() > 0 or die; open F, \">\", shift; print F $$; close F; exec @ARGV' '{p}' sleep 30 &\n\
+             while [ ! -s '{p}' ]; do sleep 0.01; done\necho started\nsleep 30"
+        ));
+        let escaped = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        let _ = std::process::Command::new("kill").args(["-9", &escaped]).status();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(took < CANCEL_GRACE + std::time::Duration::from_secs(2), "took {took:?}");
     }
 
     #[test]
