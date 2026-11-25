@@ -91,7 +91,8 @@ pub fn push_remote(runner: &GitRunner, root: &Path) -> Result<String, GitError> 
 }
 
 /// Pushes the current branch (`--force-with-lease` when `force`); returns the toast text.
-/// A branch without upstream is pushed with `-u` to `push_remote`.
+/// A branch without upstream is pushed with `-u` to `push_remote`. A forced push with an
+/// upstream names its refspec (`<branch.X.remote> refs/heads/X:<branch.X.merge>`).
 pub fn push(
     runner: &GitRunner,
     root: &Path,
@@ -110,6 +111,15 @@ pub fn push(
         args.push("--force-with-lease");
     }
     if !upstream.is_empty() {
+        // A forced push names only the branch the confirm named: a bare one would also force
+        // whatever push.default=matching or a remote.<r>.push refspec selects.
+        let (remote, refspec);
+        if force {
+            remote = read_value(runner, root, &["config", "--get", &format!("branch.{branch}.remote")])?;
+            let merge = read_value(runner, root, &["config", "--get", &format!("branch.{branch}.merge")])?;
+            refspec = format!("{full}:{merge}");
+            args.extend([remote.as_str(), refspec.as_str()]);
+        }
         run_long(runner, root, &args, cancel, on_line)?;
         return Ok(format!("Pushed {branch}"));
     }
@@ -293,6 +303,29 @@ mod tests {
         assert!(e.contains("[rejected]") && e.contains("non-fast-forward"), "{e}");
         assert_eq!(do_push(&a, true).unwrap(), "Pushed main");
         assert_eq!(remote_head(&origin, "main"), a.head());
+    }
+
+    #[test]
+    fn force_push_names_only_the_current_branch() {
+        // push.default=matching: a bare `git push --force-with-lease` would also force `other`.
+        let origin = TestRepo::bare();
+        let a = TestRepo::clone_of(&origin);
+        a.commit("base", &[("f", "1\n")]);
+        do_push(&a, false).unwrap();
+        a.git(&["checkout", "-q", "-b", "other"]);
+        a.commit("other", &[("o", "1\n")]);
+        do_push(&a, false).unwrap();
+        let other_remote = remote_head(&origin, "other");
+        a.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        a.git(&["checkout", "-q", "main"]);
+        a.commit("two", &[("f", "2\n")]);
+        do_push(&a, false).unwrap();
+        a.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        a.commit("rewritten", &[("f", "3\n")]);
+        a.git(&["config", "push.default", "matching"]);
+        assert_eq!(do_push(&a, true).unwrap(), "Pushed main");
+        assert_eq!(remote_head(&origin, "main"), a.head());
+        assert_eq!(remote_head(&origin, "other"), other_remote);
     }
 
     #[test]

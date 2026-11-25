@@ -4,9 +4,9 @@ use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff}
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
-use gitlane_core::ops::{self, Op, OpResult};
+use gitlane_core::ops::{self, Op, OpClass, OpResult};
 use gitlane_core::refs::{self, SidePanelData};
-use gitlane_core::runner::{CancelToken, GitRunner, StreamLine};
+use gitlane_core::runner::{CancelToken, GitError, GitRunner, StreamLine};
 use gitlane_core::status::{self, WorkingStatus};
 use gitlane_core::tabs::{save_tabs, SavedTabs};
 use gitlane_core::view::GraphFilter;
@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 /// Built once (login-shell env + git lookup); the error is the message shown on every tab.
@@ -36,9 +37,17 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Cancel handles of the running ops, by the UI's op id. A leaf lock.
     pub ops: Mutex<HashMap<u64, CancelToken>>,
+    /// The background fetch holding each repo's remote lock: (op id, cancel). A user's remote
+    /// op cancels it instead of failing with `BUSY`. A leaf lock.
+    pub background: Mutex<HashMap<PathBuf, (u64, CancelToken)>>,
     /// `GITLANE_NO_AUTOFETCH=1` at launch (see `autofetch_disabled`): background fetches never run.
     pub no_autofetch: bool,
 }
+
+/// How long a user's remote op waits for a cancelled background fetch to let go of the lock:
+/// the runner's cancel bound (SIGTERM 3 s, SIGKILL, 0.5 s) plus the refresh after it.
+const PREEMPT_WAIT: Duration = Duration::from_secs(5);
+const PREEMPT_POLL: Duration = Duration::from_millis(20);
 
 /// Whether the `GITLANE_NO_AUTOFETCH` value turns auto-fetch off (only `"1"` does).
 pub fn autofetch_disabled(value: Option<&str>) -> bool {
@@ -138,6 +147,10 @@ impl AppState {
     ///
     /// A background fetch is skipped (`OpResult { skipped: true, .. }`) rather than run when
     /// auto-fetch is disabled, and rather than failed when another op holds the lock.
+    ///
+    /// A background fetch never blocks the user: a user's remote op (class Remote or Both)
+    /// that finds the lock held by one cancels it and runs once the lock is free (waiting at
+    /// most `PREEMPT_WAIT`). The fetch then ends as `"Cancelled"`. Any other `BUSY` stays.
     pub fn run_op(
         &self,
         runner: &GitRunner,
@@ -154,12 +167,43 @@ impl AppState {
         let cancel = CancelToken::new();
         self.ops.lock().unwrap().insert(op_id, cancel.clone());
         let _registered = Registered { ops: &self.ops, id: op_id };
-        let res = self.sessions.write_op(root, &|p| self.is_open(p), op.class(), || {
-            ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
-        });
-        match res {
-            Err(e) if background && e == BUSY => Ok(skipped()),
-            other => other,
+        let is_open = |p: &Path| self.is_open(p);
+        if background {
+            let res = self.sessions.write_op(root, &is_open, op.class(), || {
+                // Registered only while it holds the lock, so only then can a user op cancel it.
+                self.background.lock().unwrap().insert(root.to_path_buf(), (op_id, cancel.clone()));
+                ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
+            });
+            // After write_op, so the lock (held through its refresh) is free once this is gone.
+            let mut bg = self.background.lock().unwrap();
+            if bg.get(root).is_some_and(|(id, _)| *id == op_id) {
+                bg.remove(root);
+            }
+            return match res {
+                Err(e) if e == BUSY => Ok(skipped()),
+                other => other,
+            };
+        }
+        let preempts = op.class() != OpClass::Local;
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let res = self.sessions.write_op(root, &is_open, op.class(), || {
+                ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
+            });
+            if !preempts || !res.as_ref().is_err_and(|e| e == BUSY) {
+                return res;
+            }
+            let fetch = self.background.lock().unwrap().get(root).map(|(_, t)| t.clone());
+            let Some(fetch) = fetch else { return res };
+            let until = *deadline.get_or_insert_with(|| Instant::now() + PREEMPT_WAIT);
+            if Instant::now() >= until {
+                return res;
+            }
+            if cancel.is_cancelled() {
+                return Err(GitError::Cancelled.to_string());
+            }
+            fetch.cancel();
+            std::thread::sleep(PREEMPT_POLL);
         }
     }
 
@@ -476,6 +520,7 @@ mod tests {
             cache: Mutex::new(TabCache::default()),
             sessions: Sessions::new(dir.join("view-state.json"), Arc::new(|_| {})),
             ops: Mutex::new(HashMap::new()),
+            background: Mutex::new(HashMap::new()),
             no_autofetch,
         })
     }
@@ -593,6 +638,68 @@ mod tests {
         assert!(res.skipped);
         let e = st.run_op(&test_runner(), &root, 3, &fetch_op(false), &mut |_| {}).unwrap_err();
         assert_eq!(e, BUSY);
+        assert!(st.cancel_op(1));
+        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+    }
+
+    #[test]
+    fn user_remote_op_preempts_a_hung_background_fetch() {
+        let origin = TestRepo::bare();
+        let repo = TestRepo::clone_of(&origin);
+        repo.commit("base", &[("a", "1")]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        // The background fetch hangs (its own remote); the user's push goes to origin.
+        repo.git(&["remote", "add", "hang", "ssh://example.invalid/x"]);
+        repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
+        repo.git(&["config", "ssh.variant", "ssh"]);
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), std::slice::from_ref(&root));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = {
+            let (st, root) = (st.clone(), root.clone());
+            std::thread::spawn(move || {
+                st.run_op(&test_runner(), &root, 1, &fetch_op(true), &mut |l| {
+                    let _ = tx.send(l);
+                })
+            })
+        };
+        // `fetch --all` fetches origin first, then hangs on `hang`.
+        while rx.recv_timeout(Duration::from_secs(10)).expect("background fetch did not hang")
+            != StreamLine::Stderr("hung".into())
+        {}
+        let started = std::time::Instant::now();
+        let res = st.run_op(&test_runner(), &root, 2, &Op::Push { force: false }, &mut |_| {});
+        assert_eq!(res.unwrap().message.as_deref(), Some("Pushed main"));
+        assert_eq!(origin.git(&["rev-parse", "refs/heads/main"]).trim(), repo.head());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        assert!(st.background.lock().unwrap().is_empty(), "background registration not removed");
+    }
+
+    #[test]
+    fn busy_from_a_user_op_is_not_preempted() {
+        let repo = TestRepo::new();
+        repo.commit("base", &[("a", "1")]);
+        repo.git(&["remote", "add", "origin", "ssh://example.invalid/x"]);
+        repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
+        repo.git(&["config", "ssh.variant", "ssh"]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), std::slice::from_ref(&root));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = {
+            let (st, root) = (st.clone(), root.clone());
+            std::thread::spawn(move || {
+                st.run_op(&test_runner(), &root, 1, &fetch_op(false), &mut |l| {
+                    let _ = tx.send(l);
+                })
+            })
+        };
+        rx.recv_timeout(Duration::from_secs(10)).expect("fetch did not start");
+        let started = std::time::Instant::now();
+        let e = st.run_op(&test_runner(), &root, 2, &Op::Pull { mode: gitlane_core::remote::PullMode::Default }, &mut |_| {});
+        assert_eq!(e, Err(BUSY.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         assert!(st.cancel_op(1));
         assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
     }

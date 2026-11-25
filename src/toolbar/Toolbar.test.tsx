@@ -106,6 +106,16 @@ test("the Push menu's force push uses the same confirm", async () => {
   expect(run).toHaveBeenCalledWith({ kind: "Push", force: true }, expect.objectContaining({ stream: true }));
 });
 
+test("on a detached HEAD the force push item is disabled and never asks", async () => {
+  bar(status({ branch: null, upstream: null }));
+  const items = await menu("Push options");
+  expect(items[0]).toMatchObject({ label: "Force push (with lease)…", enabled: false });
+  await pick(items, "Force push (with lease)…");
+  expect(confirmAction).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+  expect(toast).toHaveBeenCalledWith("You are not on a branch. Create a branch first, then push.");
+});
+
 test("a push the remote is ahead of says to pull first", async () => {
   run.mockResolvedValueOnce(failed(" ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs"));
   bar();

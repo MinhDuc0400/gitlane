@@ -21,6 +21,8 @@ const FETCH_CHOICES: { minutes: number; label: string }[] = [
   { minutes: 15, label: "Every 15 minutes" },
 ];
 const DEFAULT_MINUTES = 1;
+/** As the backend says it; shown instead of a force-push confirm that cannot succeed. */
+const NOT_ON_BRANCH = "You are not on a branch. Create a branch first, then push.";
 
 const PULL_CHOICES: { mode: PullMode; label: string }[] = [
   { mode: "Default", label: "Pull (repo default)" },
@@ -95,8 +97,14 @@ export function Toolbar({ root, status, ops, toast }: Props) {
     }
   };
 
+  const detached = status !== null && status.branch === null;
+
   // The one force-push confirmation (menu item and the rejected-push toast both use it).
   const forcePush = async () => {
+    if (detached) {
+      toast(NOT_ON_BRANCH);
+      return;
+    }
     const branch = status?.branch ?? "this branch";
     const upstream = status?.upstream ?? "its upstream";
     const yes = await confirmAction(
@@ -131,7 +139,8 @@ export function Toolbar({ root, status, ops, toast }: Props) {
       })),
     );
 
-  const pushMenu = () => menu([{ label: "Force push (with lease)…", action: () => void forcePush() }]);
+  const pushMenu = () =>
+    menu([{ label: "Force push (with lease)…", enabled: !detached, action: () => void forcePush() }]);
 
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
