@@ -30,6 +30,10 @@ pub const EMPTY_MSG: &str = "A commit message can't be empty.";
 pub const REWORD_MSG: &str = "Reword needs a commit message.";
 pub const SQUASH_MSG: &str = "A squash needs the combined commit message.";
 pub const NO_HELPER: &str = "The message helper is unavailable; nothing was changed.";
+pub const BRANCH_MOVED: &str = "HEAD has moved since this was offered; nothing was changed.";
+/// Appended to the result when git could not re-apply the autostash cleanly.
+pub const AUTOSTASH_CONFLICT: &str =
+    "Your uncommitted changes conflicted when re-applied; they are also kept in the stash.";
 pub const ALL_DROPPED_ROOT: &str =
     "Dropping every commit from the root would leave the branch with no commits; nothing was changed.";
 
@@ -609,18 +613,65 @@ fn refuse_in_progress(git_dir: &Path) -> Result<(), GitError> {
     }
 }
 
-/// The checks every rebase makes before anything changes: HEAD is on a branch, no operation is
-/// in progress, and tracked changes only with `autostash`. Returns (branch ref, HEAD sha; empty
-/// on an unborn branch).
-fn preflight(runner: &GitRunner, root: &Path, autostash: bool) -> Result<(String, String), GitError> {
-    let Some(branch_ref) = head_ref(runner, root)? else {
+/// `BRANCH_MOVED` when the op was offered for `expected` (a full ref) and HEAD is not on it.
+fn refuse_moved(head: Option<&str>, expected: Option<&str>) -> Result<(), GitError> {
+    match expected {
+        Some(e) if head != Some(e) => Err(plain_error(BRANCH_MOVED)),
+        _ => Ok(()),
+    }
+}
+
+/// The checks every rebase makes before anything changes: HEAD is on a branch (on `expected`,
+/// when given), no operation is in progress, and tracked changes only with `autostash`.
+/// Returns (branch ref, HEAD sha; empty on an unborn branch).
+fn preflight(
+    runner: &GitRunner,
+    root: &Path,
+    autostash: bool,
+    expected: Option<&str>,
+) -> Result<(String, String), GitError> {
+    let head = head_ref(runner, root)?;
+    let Some(branch_ref) = head else {
+        refuse_moved(None, expected)?;
         return Err(plain_error(DETACHED));
     };
     refuse_in_progress(&git_dir(runner, root)?)?;
+    refuse_moved(Some(&branch_ref), expected)?;
     if !autostash && tracked_changes(runner, root)? {
         return Err(plain_error(DIRTY));
     }
     Ok((branch_ref, head_sha(runner, root)?))
+}
+
+/// What git prints (and exits 0) when the autostash it re-applies after a rebase conflicts.
+const AUTOSTASH_CONFLICT_GIT: &str = "Applying autostash resulted in conflicts";
+
+/// Runs `f` with `on_line` teed; also returns whether git said the autostash conflicted.
+pub(crate) fn watch_autostash<T>(
+    on_line: &mut dyn FnMut(StreamLine),
+    f: impl FnOnce(&mut dyn FnMut(StreamLine)) -> T,
+) -> (T, bool) {
+    let mut conflict = false;
+    let out = {
+        let mut tee = |l: StreamLine| {
+            let (StreamLine::Stdout(text) | StreamLine::Stderr(text)) = &l;
+            conflict |= text.contains(AUTOSTASH_CONFLICT_GIT);
+            on_line(l);
+        };
+        f(&mut tee)
+    };
+    (out, conflict)
+}
+
+/// Appends `AUTOSTASH_CONFLICT` to the result message when the autostash conflicted.
+pub(crate) fn note_autostash(mut res: OpResult, conflict: bool) -> OpResult {
+    if conflict {
+        res.message = Some(match res.message.take() {
+            Some(m) => format!("{m} {AUTOSTASH_CONFLICT}"),
+            None => AUTOSTASH_CONFLICT.to_string(),
+        });
+    }
+    res
 }
 
 /// Runs `git <args>` for the rebase `marker` (already written) describes. One that stops keeps
@@ -637,13 +688,14 @@ fn run_marked(
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
-    let res = history::write_streamed(runner, root, args, Some(cancel), env, on_line);
+    let (res, autostash_conflict) =
+        watch_autostash(on_line, |on_line| history::write_streamed(runner, root, args, Some(cancel), env, on_line));
     if operation(git_dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
         // Stopped (conflict, empty commit, cancel): the marker stays for continue / abort.
         return res.map(|()| OpResult::default());
     }
     match res {
-        Ok(()) => Ok(marker.finish(runner, root, git_dir)),
+        Ok(()) => Ok(note_autostash(marker.finish(runner, root, git_dir), autostash_conflict)),
         Err(e) => {
             Marker::remove(git_dir);
             Err(e)
@@ -673,7 +725,7 @@ fn rewrite(
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
-    let (branch_ref, head) = preflight(runner, root, req.autostash)?;
+    let (branch_ref, head) = preflight(runner, root, req.autostash, None)?;
     check(&req.head)?;
     if head != req.head {
         return Err(plain_error(HEAD_MOVED));
@@ -685,6 +737,11 @@ fn rewrite(
     let shas: Vec<&str> = plan.commits.iter().map(|c| c.sha.as_str()).collect();
     let targets = update_ref_targets(runner, root, &shas)?;
     let todo = build_todo(&plan.commits, &req.todo, &targets)?;
+    // git drops comment lines from a message; one left empty would stop the rebase.
+    let comment = comment_prefix(runner, root)?;
+    if todo.messages.iter().any(|(_, m)| only_comments(m, &comment)) {
+        return Err(plain_error(EMPTY_MSG));
+    }
     // git would replace the branch with one empty, parentless commit.
     if plan.base.is_none() && req.todo.iter().all(|i| i.action == RebaseAction::Drop) {
         return Err(plain_error(ALL_DROPPED_ROOT));
@@ -712,6 +769,27 @@ fn rewrite(
     }
     args.push(plan.base.as_deref().unwrap_or("--root"));
     run_marked(runner, root, &git_dir, &marker, &args, &env, cancel, on_line)
+}
+
+/// The comment prefix git strips from messages: `core.commentChar` (or `core.commentString`,
+/// the last one set wins); `#` when unset or `auto`.
+fn comment_prefix(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let out = runner.run_with(
+        root,
+        &["config", "--get-regexp", r"^core\.comment(char|string)$"],
+        Access::Read,
+        &ro,
+        None,
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = text.lines().last().and_then(|l| l.split_once(' ')).map(|(_, v)| v).unwrap_or("");
+    Ok(if value.is_empty() || value == "auto" { "#".into() } else { value.to_string() })
+}
+
+/// Every non-blank line starts with the comment prefix: git would leave the message empty.
+pub(crate) fn only_comments(message: &str, comment: &str) -> bool {
+    message.lines().filter(|l| !l.trim().is_empty()).all(|l| l.starts_with(comment))
 }
 
 /// Edit message / drop / move one commit: an interactive rebase from its parent (from its
@@ -771,10 +849,11 @@ pub fn rebase_onto(
     root: &Path,
     onto: &str,
     autostash: bool,
+    expected: Option<&str>,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
-    let (branch_ref, head) = preflight(runner, root, autostash)?;
+    let (branch_ref, head) = preflight(runner, root, autostash, expected)?;
     let not_found = || plain_error(format!("No commit or branch named {onto}."));
     if onto.is_empty() || onto.starts_with('-') {
         return Err(not_found());
@@ -834,16 +913,18 @@ pub fn rebase_onto(
 }
 
 /// `git merge --no-edit <name>` (the repo's config decides fast-forward); `name` must be a
-/// local or remote-tracking branch. Label `merge of {name}`. A conflict leaves the merge in
-/// progress and returns git's error.
+/// local or remote-tracking branch, and HEAD on `expected` (a full ref) when given. Label
+/// `merge of {name}`. A conflict leaves the merge in progress and returns git's error.
 pub fn merge(
     runner: &GitRunner,
     root: &Path,
     name: &str,
+    expected: Option<&str>,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
     refuse_in_progress(&git_dir(runner, root)?)?;
+    refuse_moved(head_ref(runner, root)?.as_deref(), expected)?;
     let local = format!("refs/heads/{name}");
     let remote = format!("refs/remotes/{name}");
     let exists = !name.is_empty()

@@ -6,7 +6,7 @@ use crate::branch::{check_branch_name, write_cancellable};
 use crate::diff::check_sha;
 use crate::editor::editor_command;
 use crate::ops::{head_ref, head_sha, OpResult, ResetMode, RestorePoint};
-use crate::rebase::{Marker, NO_HELPER};
+use crate::rebase::{note_autostash, watch_autostash, Marker, NO_HELPER};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::status::{git_dir, operation, OperationKind};
 use crate::wip::plain_error;
@@ -216,16 +216,17 @@ pub fn step_operation(
         _ => None,
     };
     let env: Vec<(&str, &str)> = editor.iter().map(|e| ("GIT_EDITOR", e.as_str())).collect();
-    let res = write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line);
+    let (res, autostash_conflict) =
+        watch_autostash(on_line, |on_line| write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line));
     let Some(marker) = marker else {
-        return res.map(|()| OpResult::default());
+        return res.map(|()| note_autostash(OpResult::default(), autostash_conflict));
     };
     if operation(&dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
         // Stopped again (or the step failed): the marker stays for the next step.
         return res.map(|()| OpResult::default());
     }
     match res {
-        Ok(()) if step != Step::Abort => Ok(marker.finish(runner, root, &dir)),
+        Ok(()) if step != Step::Abort => Ok(note_autostash(marker.finish(runner, root, &dir), autostash_conflict)),
         other => {
             Marker::remove(&dir);
             other.map(|()| OpResult::default())
@@ -769,8 +770,15 @@ mod tests {
     #[test]
     fn restore_refused_during_an_operation() {
         let (r, main, dev) = diverged();
-        // A restore point for the latest commit on main, then a conflicting cherry-pick.
-        let rp = run(&r, reset(&main, ResetMode::Soft)).unwrap().restore.unwrap();
+        // A restore point for the latest commit on main (as a reset to it would leave, if it
+        // moved HEAD), then a conflicting cherry-pick.
+        let rp = RestorePoint {
+            label: format!("reset to {}", short(&main)),
+            before: main.clone(),
+            after: main.clone(),
+            branch: Some("refs/heads/main".into()),
+            mode: ResetMode::Soft,
+        };
         run(&r, Op::CherryPick { sha: dev }).unwrap_err();
         let git_dir = r.path().join(".git");
         let pick_head = std::fs::read_to_string(git_dir.join("CHERRY_PICK_HEAD")).unwrap();

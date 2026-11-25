@@ -4,8 +4,8 @@ use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult, ResetMode, RestorePoint};
 use gitlane_core::rebase::{
-    rebase_plan, CommitEdit, RebaseAction, RebasePlan, TodoItem, ALL_DROPPED_ROOT, DETACHED, DIRTY, HEAD_MOVED,
-    MERGE_IN_RANGE, NEWEST, NO_HELPER, OLDEST,
+    rebase_plan, CommitEdit, RebaseAction, RebasePlan, TodoItem, ALL_DROPPED_ROOT, AUTOSTASH_CONFLICT, BRANCH_MOVED,
+    DETACHED, DIRTY, EMPTY_MSG, HEAD_MOVED, MERGE_IN_RANGE, NEWEST, NO_HELPER, OLDEST,
 };
 use gitlane_core::runner::{CancelToken, GitError, GitRunner};
 use gitlane_core::status::{git_dir, operation, OperationKind};
@@ -445,7 +445,11 @@ fn continue_without_the_helper_is_refused() {
 }
 
 fn onto(name: &str) -> Op {
-    Op::RebaseOnto { onto: name.into(), autostash: false }
+    Op::RebaseOnto { onto: name.into(), autostash: false, branch: None }
+}
+
+fn merge(name: &str) -> Op {
+    Op::Merge { name: name.into(), branch: None }
 }
 
 /// main: base, M1; feature (checked out): base, F1, F2.
@@ -513,7 +517,7 @@ fn rebase_onto_refuses_merges_and_bad_names() {
     r.git(&["reset", "-q", "--hard", &f[1]]);
     r.write(&[("f", "dirty\n")]);
     assert_eq!(err(&r, onto("main")), DIRTY);
-    let res = run(&r, Op::RebaseOnto { onto: "main".into(), autostash: true }).unwrap();
+    let res = run(&r, Op::RebaseOnto { onto: "main".into(), autostash: true, branch: None }).unwrap();
     assert_eq!(subjects(&r), ["F2", "F1", "M1", "base"]);
     assert!(res.restore.is_some());
     assert_eq!(r.git(&["status", "--porcelain"]), " M f\n");
@@ -584,7 +588,7 @@ fn merge_repos() -> (TestRepo, TestRepo) {
 fn merge_local_and_remote() {
     let (_origin, c) = merge_repos();
     let before = c.head();
-    let res = run(&c, Op::Merge { name: "side".into() }).unwrap();
+    let res = run(&c, merge("side")).unwrap();
     assert_eq!(subjects(&c)[0], "Merge branch 'side'");
     assert_eq!(c.git(&["rev-list", "--parents", "-n1", "HEAD"]).split_whitespace().count(), 3);
     assert_eq!(
@@ -602,13 +606,13 @@ fn merge_local_and_remote() {
 
     // A remote-tracking branch, with the local one gone.
     c.git(&["branch", "-q", "-D", "side"]);
-    let res = run(&c, Op::Merge { name: "origin/side".into() }).unwrap();
+    let res = run(&c, merge("origin/side")).unwrap();
     assert_eq!(subjects(&c)[0], "Merge remote-tracking branch 'origin/side'");
     assert_eq!(res.restore.unwrap().label, "merge of origin/side");
     c.git(&["reset", "-q", "--hard", &before]);
 
     for bad in ["--help", "-", "", "nope", "side", "origin/side^", "HEAD"] {
-        assert_eq!(err(&c, Op::Merge { name: bad.into() }), format!("No branch named {bad}."), "{bad}");
+        assert_eq!(err(&c, merge(bad)), format!("No branch named {bad}."), "{bad}");
     }
     assert_eq!(c.head(), before);
 }
@@ -621,13 +625,13 @@ fn merge_conflict_leaves_merge_in_progress() {
     r.commit("S", &[("f", "side\n")]);
     r.git(&["checkout", "-q", "main"]);
     let head = r.commit("M", &[("f", "main\n")]);
-    let e = err(&r, Op::Merge { name: "side".into() });
+    let e = err(&r, merge("side"));
     assert!(e.contains("CONFLICT"), "{e}");
     let dir = git_dir(&rn(), r.path()).unwrap();
     assert_eq!(operation(&dir).map(|o| o.kind), Some(OperationKind::Merge));
     assert_eq!(r.head(), head);
     // Another merge (or rebase onto) while it is in progress is refused.
-    assert_eq!(err(&r, Op::Merge { name: "side".into() }), "Finish or abort the merge in progress first.");
+    assert_eq!(err(&r, merge("side")), "Finish or abort the merge in progress first.");
     assert_eq!(err(&r, onto("side")), "Finish or abort the merge in progress first.");
     run(&r, Op::Abort).unwrap();
     assert_eq!(operation(&dir), None);
@@ -704,4 +708,131 @@ fn agent_tidy_up_workflow() {
     run(&c, Op::Restore { point: last.clone() }).unwrap();
     assert_eq!(c.head(), last.before);
     assert_eq!(subjects(&c)[..3], ["Add parser", "Fix typo", "M"]);
+}
+
+#[test]
+fn autostash_conflict_is_reported() {
+    let r = TestRepo::new();
+    let s = commits(&r, &["A", "B", "C"]);
+    // The dirty change sits on `b`, which only B adds: dropping B makes the re-apply conflict.
+    r.write(&[("b", "dirty\n")]);
+    let op = Op::EditCommit { sha: s[1].clone(), edit: CommitEdit::Drop, autostash: true };
+    let res = run(&r, op).unwrap();
+    assert_eq!(subjects(&r), ["C", "A"]);
+    let msg = res.message.unwrap();
+    assert!(msg.starts_with(&format!("Dropped {}.", &s[1][..7])), "{msg}");
+    assert!(msg.ends_with(&format!(" {AUTOSTASH_CONFLICT}")), "{msg}");
+    assert!(res.restore.is_some());
+    assert!(!r.git(&["stash", "list"]).trim().is_empty());
+
+    // A clean autostash re-apply says nothing extra.
+    let r = TestRepo::new();
+    let s = commits(&r, &["A", "B", "C"]);
+    r.write(&[("a", "dirty\n")]);
+    let op = Op::EditCommit { sha: s[1].clone(), edit: CommitEdit::Drop, autostash: true };
+    let res = run(&r, op).unwrap();
+    assert_eq!(res.message, Some(format!("Dropped {}.", &s[1][..7])));
+    assert_eq!(r.git(&["stash", "list"]), "");
+}
+
+#[test]
+fn autostash_conflict_after_continue_is_reported() {
+    let (r, s) = conflict_repo();
+    // Dirty `h`, which only H adds; H is dropped, so the re-apply conflicts after the continue.
+    r.write(&[("h", "dirty\n")]);
+    let p = plan(&r, Some(&s[0]));
+    let todo = vec![
+        item(&s[2], Pick, None),
+        item(&s[1], Drop, None),
+        item(&s[3], Pick, None),
+        item(&s[4], Pick, None),
+        item(&s[5], Drop, None),
+    ];
+    run(&r, rebase(&p, todo, true)).unwrap_err();
+    assert!(rebasing(&r));
+    r.write(&[("f", "3\n")]);
+    r.git(&["add", "f"]);
+    let res = run(&r, Op::Continue).unwrap();
+    assert!(!rebasing(&r));
+    assert_eq!(res.message, Some(format!("Rebased main. {AUTOSTASH_CONFLICT}")));
+    assert!(res.restore.is_some());
+    assert!(!r.git(&["stash", "list"]).trim().is_empty());
+}
+
+#[test]
+fn rebase_onto_and_merge_refuse_a_moved_branch() {
+    let (r, _base, f) = feature_repo();
+    let main = Some("refs/heads/main".to_string());
+    let feature = Some("refs/heads/feature".to_string());
+    let op = Op::RebaseOnto { onto: "main".into(), autostash: false, branch: main.clone() };
+    assert_eq!(err(&r, op), BRANCH_MOVED);
+    assert_eq!(r.head(), f[1]);
+    assert_eq!(r.git(&["symbolic-ref", "HEAD"]), "refs/heads/feature\n");
+    assert!(!marker(&r));
+    // The expected branch: it runs.
+    let res = run(&r, Op::RebaseOnto { onto: "main".into(), autostash: false, branch: feature.clone() }).unwrap();
+    assert_eq!(subjects(&r), ["F2", "F1", "M1", "base"]);
+    assert!(res.restore.is_some());
+    let rebased = r.head();
+
+    // Merge: on feature, a merge offered while main was checked out is refused.
+    r.git(&["branch", "side", &f[0]]);
+    r.git(&["checkout", "-q", "-b", "other", "main"]);
+    r.commit("O", &[("o", "o\n")]);
+    r.git(&["checkout", "-q", "feature"]);
+    assert_eq!(err(&r, Op::Merge { name: "other".into(), branch: main }), BRANCH_MOVED);
+    assert_eq!(r.head(), rebased);
+    assert_eq!(r.git(&["status", "--porcelain"]), "");
+    let res = run(&r, Op::Merge { name: "other".into(), branch: feature }).unwrap();
+    assert_eq!(subjects(&r)[0], "Merge branch 'other' into feature");
+    assert!(res.restore.is_some());
+
+    // Detached HEAD never matches an expected branch.
+    r.git(&["checkout", "-q", "--detach"]);
+    let op = Op::Merge { name: "side".into(), branch: Some("refs/heads/feature".into()) };
+    assert_eq!(err(&r, op), BRANCH_MOVED);
+}
+
+#[test]
+fn all_comment_messages_are_refused() {
+    let r = TestRepo::new();
+    let s = commits(&r, &["A", "B", "C"]);
+    let p = plan(&r, Some(&s[0]));
+    let reword_b = |m: &str| rebase(&p, vec![item(&s[1], Reword, Some(m)), item(&s[2], Pick, None)], false);
+    for m in ["#123 fix", "# a\n\n# b\n", "#"] {
+        assert_eq!(err(&r, reword_b(m)), EMPTY_MSG, "{m:?}");
+        assert_eq!(r.head(), s[2]);
+        assert!(!marker(&r));
+    }
+    // A squash group's combined message too, and Edit message.
+    let squash = vec![item(&s[1], Pick, Some("#1\n#2")), item(&s[2], Squash, None)];
+    assert_eq!(err(&r, rebase(&p, squash, false)), EMPTY_MSG);
+    let op = Op::EditCommit { sha: s[1].clone(), edit: CommitEdit::Reword { message: "#123 fix".into() }, autostash: false };
+    assert_eq!(err(&r, op), EMPTY_MSG);
+    assert_eq!(r.head(), s[2]);
+
+    // `auto` is treated as `#`; another comment char lets `#` lines through and refuses its own.
+    r.git(&["config", "core.commentChar", "auto"]);
+    assert_eq!(err(&r, reword_b("#123 fix")), EMPTY_MSG);
+    r.git(&["config", "core.commentChar", ";"]);
+    assert_eq!(err(&r, reword_b("; only\n;")), EMPTY_MSG);
+    run(&r, reword_b("#123 fix")).unwrap();
+    assert_eq!(subjects(&r), ["C", "#123 fix", "A"]);
+
+    // A comment line after real text, or an indented `#`, leaves a message: allowed.
+    let r = TestRepo::new();
+    let s = commits(&r, &["A", "B", "C"]);
+    let p = plan(&r, Some(&s[0]));
+    run(&r, rebase(&p, vec![item(&s[1], Reword, Some(" #1 indented")), item(&s[2], Pick, None)], false)).unwrap();
+    assert_eq!(subjects(&r), ["C", " #1 indented", "A"]);
+}
+
+#[test]
+fn no_op_merge_has_no_restore_point() {
+    let (_origin, c) = merge_repos();
+    run(&c, merge("side")).unwrap();
+    let head = c.head();
+    let res = run(&c, merge("side")).unwrap();
+    assert_eq!(res.restore, None);
+    assert_eq!(c.head(), head);
 }
