@@ -4,7 +4,9 @@
 
 use crate::branch::{check_branch_name, write_cancellable};
 use crate::diff::check_sha;
-use crate::ops::{head_ref, head_sha, ResetMode, RestorePoint};
+use crate::editor::editor_command;
+use crate::ops::{head_ref, head_sha, OpResult, ResetMode, RestorePoint};
+use crate::rebase::Marker;
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::status::{git_dir, operation, OperationKind};
 use crate::wip::plain_error;
@@ -24,7 +26,7 @@ fn write(runner: &GitRunner, root: &Path, args: &[&str]) -> Result<(), GitError>
 }
 
 /// The git command (and the operation's name in messages) for an operation in progress.
-fn command(kind: OperationKind) -> &'static str {
+pub(crate) fn command(kind: OperationKind) -> &'static str {
     match kind {
         OperationKind::Merge => "merge",
         OperationKind::Rebase => "rebase",
@@ -33,16 +35,18 @@ fn command(kind: OperationKind) -> &'static str {
     }
 }
 
-/// A write whose output is streamed. Some failures (unresolved conflicts, an empty commit)
-/// go to stdout only; then that is the error text.
-fn write_streamed(
+/// A write whose output is streamed, with `env` applied over the write defaults. A failure
+/// reports git's stderr and then its stdout (some failures, like unresolved conflicts or an
+/// empty commit, are explained only on stdout).
+pub(crate) fn write_streamed(
     runner: &GitRunner,
     root: &Path,
     args: &[&str],
     cancel: Option<&CancelToken>,
+    env: &[(&str, &str)],
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<(), GitError> {
-    let ro = RunOptions { cancel, ..RunOptions::default() };
+    let ro = RunOptions { cancel, env, ..RunOptions::default() };
     let mut stdout_lines: Vec<String> = Vec::new();
     let mut tee = |l: StreamLine| {
         if let StreamLine::Stdout(s) = &l {
@@ -52,8 +56,10 @@ fn write_streamed(
     };
     match runner.run_with(root, args, Access::Write, &ro, Some(&mut tee)) {
         Ok(_) => Ok(()),
-        Err(GitError::Failed { code, stderr, args }) if stderr.trim().is_empty() => {
-            Err(GitError::Failed { code, stderr: stdout_lines.join("\n"), args })
+        Err(GitError::Failed { code, stderr, args }) => {
+            let stdout = stdout_lines.join("\n");
+            let text: Vec<&str> = [stderr.trim(), stdout.trim()].into_iter().filter(|t| !t.is_empty()).collect();
+            Err(GitError::Failed { code, stderr: text.join("\n"), args })
         }
         Err(e) => Err(e),
     }
@@ -130,7 +136,7 @@ fn apply_commit(
         args.extend(["-m", "1"]);
     }
     args.push(sha);
-    write_streamed(runner, root, &args, Some(cancel), on_line)
+    write_streamed(runner, root, &args, Some(cancel), &[], on_line)
 }
 
 /// Stops with git's error (and the cherry-pick in progress) on a conflict. Cancellable: it
@@ -177,14 +183,20 @@ pub enum Step {
 
 /// Continues, skips or aborts the merge, rebase, cherry-pick or revert in progress (whoever
 /// started it). Continue and skip can run hooks, so they are cancellable.
+///
+/// A rebase Gitlane started (its marker matches the rebase's `orig-head`) continues with the
+/// message helper as `GIT_EDITOR`, so later rewords and squashes still get their messages,
+/// and finishing it returns its restore point and message. Any other marker is stale and is
+/// removed first.
 pub fn step_operation(
     runner: &GitRunner,
     root: &Path,
     step: Step,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
-) -> Result<(), GitError> {
-    let kind = operation(&git_dir(runner, root)?)
+) -> Result<OpResult, GitError> {
+    let dir = git_dir(runner, root)?;
+    let kind = operation(&dir)
         .map(|o| o.kind)
         .ok_or_else(|| plain_error("No merge, rebase, cherry-pick or revert is in progress."))?;
     let cmd = command(kind);
@@ -194,7 +206,29 @@ pub fn step_operation(
         Step::Skip => ("--skip", Some(cancel)),
         Step::Abort => ("--abort", None),
     };
-    write_streamed(runner, root, &[cmd, flag], cancel, on_line)
+    let marker = if kind == OperationKind::Rebase { Marker::current(&dir) } else { None };
+    let editor = match (&marker, runner.editor_helper(), step) {
+        (Some(_), Some(helper), Step::Continue | Step::Skip) => {
+            Some(editor_command(helper, "message", &Marker::dir(&dir)))
+        }
+        _ => None,
+    };
+    let env: Vec<(&str, &str)> = editor.iter().map(|e| ("GIT_EDITOR", e.as_str())).collect();
+    let res = write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line);
+    let Some(marker) = marker else {
+        return res.map(|()| OpResult::default());
+    };
+    if operation(&dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
+        // Stopped again (or the step failed): the marker stays for the next step.
+        return res.map(|()| OpResult::default());
+    }
+    match res {
+        Ok(()) if step != Step::Abort => marker.finish(runner, root, &dir),
+        other => {
+            Marker::remove(&dir);
+            other.map(|()| OpResult::default())
+        }
+    }
 }
 
 /// Undoes the op that made `point`, if no operation is in progress and HEAD is still exactly
@@ -548,6 +582,19 @@ mod tests {
         assert_eq!(r.git(&["log", "-1", "--format=%s"]), "dev change\n");
         assert_eq!(r.git(&["show", "HEAD:f"]), "resolved\n");
         assert_eq!(r.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn step_errors_keep_stdout_and_stderr() {
+        let (r, main, dev) = diverged();
+        run(&r, Op::CherryPick { sha: dev }).unwrap_err();
+        // Continuing without resolving: git explains on stderr and lists the file on stdout.
+        let e = run(&r, Op::Continue).unwrap_err().to_string();
+        assert!(e.contains("Committing is not possible because you have unmerged files."), "{e}");
+        assert!(e.contains("U\tf"), "{e}");
+        assert!(e.find("Committing").unwrap() < e.find("U\tf").unwrap(), "{e}");
+        assert_eq!(op_kind(&r), Some(OperationKind::CherryPick));
+        assert_eq!(r.head(), main);
     }
 
     #[test]

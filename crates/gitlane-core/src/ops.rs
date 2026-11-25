@@ -2,6 +2,7 @@
 
 use crate::branch;
 use crate::history::{self, Step};
+use crate::rebase::{self, CommitEdit, RebaseRequest, TodoItem};
 use crate::remote::{self, PullMode};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
 use crate::wip::{self, PatchAction};
@@ -69,6 +70,10 @@ pub enum Op {
     Skip,
     Abort,
     Restore { point: RestorePoint },
+    /// Interactive rebase of the first-parent commits after `base` (None: from the root).
+    Rebase { base: Option<String>, head: String, todo: Vec<TodoItem>, autostash: bool },
+    /// Edit message / drop / move one commit on the first-parent path.
+    EditCommit { sha: String, edit: CommitEdit, autostash: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +114,9 @@ impl Op {
             | Op::Continue
             | Op::Skip
             | Op::Abort
-            | Op::Restore { .. } => OpClass::Local,
+            | Op::Restore { .. }
+            | Op::Rebase { .. }
+            | Op::EditCommit { .. } => OpClass::Local,
             Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
@@ -258,12 +265,19 @@ fn dispatch(
             let label = format!("reset to {}", history::short(sha));
             return with_restore(runner, root, label, undo, || history::reset(runner, root, sha, *mode));
         }
-        Op::Continue => history::step_operation(runner, root, Step::Continue, cancel, on_line)?,
-        Op::Skip => history::step_operation(runner, root, Step::Skip, cancel, on_line)?,
-        Op::Abort => history::step_operation(runner, root, Step::Abort, cancel, on_line)?,
+        Op::Continue => return history::step_operation(runner, root, Step::Continue, cancel, on_line),
+        Op::Skip => return history::step_operation(runner, root, Step::Skip, cancel, on_line),
+        Op::Abort => return history::step_operation(runner, root, Step::Abort, cancel, on_line),
         Op::Restore { point } => {
             let message = history::restore(runner, root, point)?;
             return Ok(OpResult { message: Some(message), ..OpResult::default() });
+        }
+        Op::Rebase { base, head, todo, autostash } => {
+            let req = RebaseRequest { base: base.clone(), head: head.clone(), todo: todo.clone(), autostash: *autostash };
+            return rebase::run_rebase(runner, root, &req, cancel, on_line);
+        }
+        Op::EditCommit { sha, edit, autostash } => {
+            return rebase::edit_commit(runner, root, sha, edit, *autostash, cancel, on_line);
         }
     }
     Ok(OpResult::default())
@@ -333,6 +347,18 @@ mod tests {
         let op: Op = serde_json::from_str(r#"{"kind":"Push","force":true}"#).unwrap();
         assert_eq!(op, Op::Push { force: true });
         assert_eq!(op.class(), OpClass::Remote);
+        let json = r#"{"kind":"Rebase","base":null,"head":"abcd","todo":[{"sha":"ef01","action":"Squash","message":null}],"autostash":false}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        let todo = vec![TodoItem { sha: "ef01".into(), action: rebase::RebaseAction::Squash, message: None }];
+        assert_eq!(op, Op::Rebase { base: None, head: "abcd".into(), todo, autostash: false });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"EditCommit","sha":"abcd","edit":{"type":"Reword","message":"m"},"autostash":true}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        let edit = CommitEdit::Reword { message: "m".into() };
+        assert_eq!(op, Op::EditCommit { sha: "abcd".into(), edit, autostash: true });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
     }
 
     #[test]

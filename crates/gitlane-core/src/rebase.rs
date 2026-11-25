@@ -1,12 +1,15 @@
-//! History rewriting, read side: what can be rewritten, the rebase plan, and the todo builder
-//! that Task 3 feeds to `git rebase -i`. Nothing here runs a rebase.
+//! History rewriting: what can be rewritten, the rebase plan, the todo builder, and running
+//! `git rebase -i` with the todo and messages supplied by the editor helper.
 
 use crate::diff::check_sha;
-use crate::ops::{head_ref, head_sha};
-use crate::runner::{Access, GitError, GitRunner, RunOptions};
+use crate::editor::editor_command;
+use crate::history::{self, short};
+use crate::ops::{head_ref, head_sha, OpResult, ResetMode, RestorePoint};
+use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
+use crate::status::{git_dir, operation, OperationKind};
 use crate::wip::plain_error;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DETACHED: &str = "HEAD is detached. Check out a branch to rewrite its history.";
 /// Contains `{branch}`; use [`not_on_path`].
@@ -26,6 +29,7 @@ pub const MSG_ON_SQUASH: &str = "Only the first commit of a squash or fixup grou
 pub const EMPTY_MSG: &str = "A commit message can't be empty.";
 pub const REWORD_MSG: &str = "Reword needs a commit message.";
 pub const SQUASH_MSG: &str = "A squash needs the combined commit message.";
+pub const NO_HELPER: &str = "The message helper is unavailable; nothing was changed.";
 
 /// `NOT_ON_PATH` for the short branch name.
 pub fn not_on_path(branch: &str) -> String {
@@ -154,7 +158,8 @@ pub fn rewrite_info(runner: &GitRunner, root: &Path, sha: &str) -> Result<Rewrit
     let onto_blocked = {
         let range = format!("{full}..HEAD");
         let n = read(runner, root, &["rev-list", "--min-parents=2", "--count", &range])?;
-        (n.trim().parse::<u32>().unwrap_or(0) > 0).then(|| MERGE_IN_RANGE.to_string())
+        let n: u32 = n.trim().parse().map_err(|_| plain_error(format!("Unexpected merge count from git: {}", n.trim())))?;
+        (n > 0).then(|| MERGE_IN_RANGE.to_string())
     };
 
     if !on_path {
@@ -214,7 +219,11 @@ pub fn rebase_plan(runner: &GitRunner, root: &Path, base: Option<&str>) -> Resul
         }
         None => None,
     };
+    // One snapshot: the commits are listed from this sha, not from a second read of HEAD.
     let head = head_sha(runner, root)?;
+    if head.is_empty() {
+        return Err(plain_error(NO_CHILDREN));
+    }
 
     let mut args = vec![
         "-c",
@@ -223,7 +232,7 @@ pub fn rebase_plan(runner: &GitRunner, root: &Path, base: Option<&str>) -> Resul
         "--first-parent",
         "--reverse",
         "--format=%H%x00%P%x00%an%x00%at%x00%B%x1e",
-        "HEAD",
+        &head,
     ];
     let not;
     if let Some(b) = &base_full {
@@ -399,7 +408,6 @@ pub fn edit_items(commits: &[PlanCommit], sha: &str, edit: &CommitEdit) -> Resul
 }
 
 /// Branches git's `rebase.updateRefs` would move: empty unless the setting is true.
-#[allow(dead_code)] // used by the rebase runner (next task)
 pub(crate) fn update_ref_targets(
     runner: &GitRunner,
     root: &Path,
@@ -423,6 +431,277 @@ pub(crate) fn update_ref_targets(
             (wt.is_empty() && commits.iter().any(|c| c.sha == sha)).then(|| (name.to_string(), sha.to_string()))
         })
         .collect())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RebaseRequest {
+    pub base: Option<String>,
+    pub head: String,
+    pub todo: Vec<TodoItem>,
+    pub autostash: bool,
+}
+
+/// What a rebase Gitlane started needs after git stops: `<git dir>/gitlane-rebase/` holds
+/// `orig-head`, `branch` (full ref), `label`, `message` (the result text), `refs` (the
+/// `refs/heads` snapshot before the rebase), and for `rebase -i` the `todo` and `msg/<sha>`
+/// files the editor helper reads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Marker {
+    pub(crate) orig_head: String,
+    pub(crate) branch: String,
+    pub(crate) label: String,
+    pub(crate) message: String,
+    pub(crate) refs: Vec<(String, String)>,
+}
+
+fn io_error(path: &Path, e: std::io::Error) -> GitError {
+    plain_error(format!("Can't prepare the rebase in {}: {e}", path.display()))
+}
+
+impl Marker {
+    pub(crate) fn dir(git_dir: &Path) -> PathBuf {
+        git_dir.join("gitlane-rebase")
+    }
+
+    /// Recreates the marker directory with this marker and, when given, the todo and messages.
+    pub(crate) fn write(&self, git_dir: &Path, todo: Option<&Todo>) -> Result<(), GitError> {
+        let dir = Self::dir(git_dir);
+        Self::remove(git_dir);
+        let put = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).map_err(|e| io_error(&path, e))
+        };
+        std::fs::create_dir_all(dir.join("msg")).map_err(|e| io_error(&dir, e))?;
+        put("orig-head", &format!("{}\n", self.orig_head))?;
+        put("branch", &format!("{}\n", self.branch))?;
+        put("label", &format!("{}\n", self.label))?;
+        put("message", &format!("{}\n", self.message))?;
+        let refs: String = self.refs.iter().map(|(name, sha)| format!("{sha} {name}\n")).collect();
+        put("refs", &refs)?;
+        if let Some(todo) = todo {
+            put("todo", &todo.text)?;
+            for (sha, msg) in &todo.messages {
+                put(&format!("msg/{sha}"), msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// None when there is no marker or it is incomplete. A missing `refs` file is an empty snapshot.
+    pub(crate) fn read(git_dir: &Path) -> Option<Marker> {
+        let dir = Self::dir(git_dir);
+        let line = |name: &str| -> Option<String> {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            Some(text.trim_end_matches('\n').to_string()).filter(|t| !t.is_empty())
+        };
+        let refs = std::fs::read_to_string(dir.join("refs"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(sha, name)| (name.to_string(), sha.to_string())))
+            .collect();
+        Some(Marker {
+            orig_head: line("orig-head")?,
+            branch: line("branch")?,
+            label: line("label")?,
+            message: line("message")?,
+            refs,
+        })
+    }
+
+    /// Best effort: a marker left behind is harmless (it is stale for any later rebase).
+    pub(crate) fn remove(git_dir: &Path) {
+        let dir = Self::dir(git_dir);
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {e}", dir.display());
+            }
+            _ => {}
+        }
+    }
+
+    /// The marker belongs to the rebase in progress: same `orig-head`.
+    pub(crate) fn valid(&self, git_dir: &Path) -> bool {
+        std::fs::read_to_string(git_dir.join("rebase-merge").join("orig-head"))
+            .is_ok_and(|h| h.trim() == self.orig_head)
+    }
+
+    /// The marker of the rebase in progress; a stale or incomplete one is removed.
+    pub(crate) fn current(git_dir: &Path) -> Option<Marker> {
+        if !Self::dir(git_dir).exists() {
+            return None;
+        }
+        match Self::read(git_dir) {
+            Some(m) if m.valid(git_dir) => Some(m),
+            _ => {
+                Self::remove(git_dir);
+                None
+            }
+        }
+    }
+
+    /// The rebase finished: removes the marker and returns the result message (plus the
+    /// branches `rebase.updateRefs` moved) and a restore point unless HEAD is unchanged.
+    pub(crate) fn finish(&self, runner: &GitRunner, root: &Path, git_dir: &Path) -> Result<OpResult, GitError> {
+        Self::remove(git_dir);
+        let after_refs = branch_snapshot(runner, root)?;
+        let head = head_sha(runner, root)?;
+        let mut message = self.message.clone();
+        let moved = moved_branches(&self.refs, &after_refs, &self.branch);
+        if !moved.is_empty() {
+            message.push_str(&format!(" Also moved {} (rebase.updateRefs).", moved.join(", ")));
+        }
+        let restore = (head != self.orig_head).then(|| RestorePoint {
+            label: self.label.clone(),
+            before: self.orig_head.clone(),
+            after: head,
+            branch: Some(self.branch.clone()),
+            mode: ResetMode::Keep,
+        });
+        Ok(OpResult { message: Some(message), restore, ..OpResult::default() })
+    }
+}
+
+/// `refs/heads`: (full ref, sha).
+pub(crate) fn branch_snapshot(runner: &GitRunner, root: &Path) -> Result<Vec<(String, String)>, GitError> {
+    Ok(read(runner, root, &["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"])?
+        .lines()
+        .filter_map(|l| l.split_once('\0').map(|(n, s)| (n.to_string(), s.to_string())))
+        .collect())
+}
+
+/// Short names of the branches other than `current` (a full ref) that exist in both snapshots
+/// and point elsewhere after; sorted.
+pub(crate) fn moved_branches(before: &[(String, String)], after: &[(String, String)], current: &str) -> Vec<String> {
+    let mut moved: Vec<String> = after
+        .iter()
+        .filter(|(name, sha)| name != current && before.iter().any(|(n, s)| n == name && s != sha))
+        .map(|(name, _)| short_branch(name))
+        .collect();
+    moved.sort();
+    moved
+}
+
+/// Staged or unstaged changes to tracked files (untracked files never count).
+fn tracked_changes(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
+    Ok(!read(runner, root, &["status", "--porcelain=v2", "--untracked-files=no"])?.trim().is_empty())
+}
+
+/// Interactive rebase with the todo the user built; label `interactive rebase`.
+pub fn run_rebase(
+    runner: &GitRunner,
+    root: &Path,
+    req: &RebaseRequest,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    rewrite(runner, root, req, "interactive rebase", None, cancel, on_line)
+}
+
+/// Runs `git rebase -i` for `req`. `message`: the result text (None: `Rebased {branch}.`).
+/// Every check runs before anything changes.
+fn rewrite(
+    runner: &GitRunner,
+    root: &Path,
+    req: &RebaseRequest,
+    label: &str,
+    message: Option<String>,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    let Some(branch_ref) = head_ref(runner, root)? else {
+        return Err(plain_error(DETACHED));
+    };
+    let git_dir = git_dir(runner, root)?;
+    if let Some(op) = operation(&git_dir) {
+        return Err(plain_error(IN_PROGRESS.replace("{operation}", history::command(op.kind))));
+    }
+    check(&req.head)?;
+    if head_sha(runner, root)? != req.head {
+        return Err(plain_error(HEAD_MOVED));
+    }
+    let plan = rebase_plan(runner, root, req.base.as_deref())?;
+    if plan.head != req.head {
+        return Err(plain_error(HEAD_MOVED));
+    }
+    let targets = update_ref_targets(runner, root, &plan.commits)?;
+    let todo = build_todo(&plan.commits, &req.todo, &targets)?;
+    if !req.autostash && tracked_changes(runner, root)? {
+        return Err(plain_error(DIRTY));
+    }
+    let Some(helper) = runner.editor_helper() else {
+        return Err(plain_error(NO_HELPER));
+    };
+
+    let marker = Marker {
+        orig_head: plan.head.clone(),
+        branch: branch_ref,
+        label: label.to_string(),
+        message: message.unwrap_or_else(|| format!("Rebased {}.", plan.branch)),
+        refs: branch_snapshot(runner, root)?,
+    };
+    marker.write(&git_dir, Some(&todo))?;
+    let dir = Marker::dir(&git_dir);
+    let sequence_editor = editor_command(helper, "sequence", &dir.join("todo"));
+    let message_editor = editor_command(helper, "message", &dir);
+    let env = [("GIT_SEQUENCE_EDITOR", sequence_editor.as_str()), ("GIT_EDITOR", message_editor.as_str())];
+    let mut args = vec!["rebase", "-i"];
+    if req.autostash {
+        args.push("--autostash");
+    }
+    args.push(plan.base.as_deref().unwrap_or("--root"));
+    let res = history::write_streamed(runner, root, &args, Some(cancel), &env, on_line);
+
+    if operation(&git_dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
+        // Stopped (conflict, empty commit, cancel): the marker stays for continue / abort.
+        return res.map(|()| OpResult::default());
+    }
+    match res {
+        Ok(()) => marker.finish(runner, root, &git_dir),
+        Err(e) => {
+            Marker::remove(&git_dir);
+            Err(e)
+        }
+    }
+}
+
+/// Edit message / drop / move one commit: an interactive rebase from its parent (from its
+/// grandparent to move it down), with every other commit picked as it is.
+pub fn edit_commit(
+    runner: &GitRunner,
+    root: &Path,
+    sha: &str,
+    edit: &CommitEdit,
+    autostash: bool,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(StreamLine),
+) -> Result<OpResult, GitError> {
+    check(sha)?;
+    let full = resolve_commit(runner, root, sha)?;
+    let first_parent = |c: &str| -> Result<Option<String>, GitError> {
+        let out = read(runner, root, &["rev-list", "--parents", "-n1", c, "--"])?;
+        Ok(out.split_whitespace().nth(1).map(str::to_string))
+    };
+    let base = match edit {
+        CommitEdit::MoveDown => match first_parent(&full)? {
+            None => return Err(plain_error(OLDEST)),
+            Some(parent) => first_parent(&parent)?,
+        },
+        _ => first_parent(&full)?,
+    };
+    let plan = rebase_plan(runner, root, base.as_deref())?;
+    if !plan.commits.iter().any(|c| c.sha == full) {
+        return Err(plain_error(not_on_path(&plan.branch)));
+    }
+    let todo = edit_items(&plan.commits, &full, edit)?;
+    let s7 = short(&full);
+    let (label, message) = match edit {
+        CommitEdit::Reword { .. } => ("edit message", format!("Edited message of {s7}.")),
+        CommitEdit::Drop => ("drop commit", format!("Dropped {s7}.")),
+        CommitEdit::MoveUp => ("move commit", format!("Moved {s7} up.")),
+        CommitEdit::MoveDown => ("move commit", format!("Moved {s7} down.")),
+    };
+    let req = RebaseRequest { base: plan.base, head: plan.head, todo, autostash };
+    rewrite(runner, root, &req, label, Some(message), cancel, on_line)
 }
 
 #[cfg(test)]
