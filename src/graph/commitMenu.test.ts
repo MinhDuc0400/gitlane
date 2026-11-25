@@ -1,8 +1,8 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import type { MenuEntry } from "../menu";
 import type { OpOutcome } from "../ops/useOps";
-import type { RestorePoint, WorkingStatus } from "../types";
-import { commitMenu, patchFileName, type CommitMenuCtx } from "./commitMenu";
+import type { RestorePoint, RewriteInfo, WorkingStatus } from "../types";
+import { commitMenu, patchFileName, type CommitMenuCtx, type CommitMenuRewrite } from "./commitMenu";
 import { fakeRow } from "./testRows";
 
 const row = fakeRow(0xabcdef, { summary: "Fix: the Thing / more" });
@@ -15,7 +15,12 @@ const status = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
   staged: [], unstaged: [], conflicted: [], operation: null, ...over,
 });
 
-let ctx: CommitMenuCtx;
+const clean: RewriteInfo = {
+  branch: "main", is_head: false, children: 3,
+  edit_blocked: null, move_down_blocked: null, children_blocked: null, onto_blocked: null,
+};
+
+let ctx: CommitMenuCtx & CommitMenuRewrite;
 beforeEach(() => {
   ctx = {
     root: "/Users/me/code/proj",
@@ -27,6 +32,9 @@ beforeEach(() => {
     toast: vi.fn(),
     savePatch: vi.fn().mockResolvedValue(undefined),
     copy: vi.fn(),
+    info: clean,
+    openEditor: vi.fn(),
+    details: vi.fn(),
   };
 });
 
@@ -40,6 +48,13 @@ test("items in order, without a restore item by default", () => {
     "Create worktree from this commit…",
     "Cherry-pick commit",
     "Revert commit",
+    "Rebase main onto this commit",
+    "Interactive rebase of the 3 children…",
+    "-",
+    "Edit commit message…",
+    "Drop commit…",
+    "Move commit up",
+    "Move commit down",
     "Reset main to this commit",
     "-",
     "Create patch from commit…",
@@ -161,4 +176,87 @@ test("patch file name: sha7, slug capped at 40", () => {
   const long = patchFileName(row.sha, "a".repeat(100));
   expect(long).toBe(`${sha7}-${"a".repeat(40)}.patch`);
   expect(patchFileName(row.sha, "!!!")).toBe(`${sha7}.patch`);
+});
+
+const REWRITE = [
+  "Rebase main onto this commit",
+  "Interactive rebase of the 3 children…",
+  "Edit commit message…",
+  "Drop commit…",
+  "Move commit up",
+  "Move commit down",
+];
+const warnings = (items: MenuEntry[]) => items.filter((i) => i.label.startsWith("⚠"));
+
+test("a clean info enables every rewrite item and shows no warning", () => {
+  const items = commitMenu(row, ctx);
+  for (const l of REWRITE) expect([l, find(items, l).enabled]).toEqual([l, true]);
+  expect(warnings(items)).toEqual([]);
+});
+
+test("blocked info disables the items and shows each distinct reason once, disabled", () => {
+  const merge = "The range includes a merge commit. Gitlane never flattens merges.";
+  ctx.info = {
+    ...clean,
+    edit_blocked: merge,
+    onto_blocked: merge,
+    children_blocked: merge,
+    move_down_blocked: "This is the oldest commit.",
+  };
+  const items = commitMenu(row, ctx);
+  for (const l of REWRITE) expect([l, find(items, l).enabled]).toEqual([l, false]);
+  expect(warnings(items).map((i) => [i.label, i.enabled])).toEqual([
+    [`⚠ ${merge}`, false],
+    ["⚠ This is the oldest commit.", false],
+  ]);
+  const at = labels(items);
+  expect(at.indexOf("Move commit down") + 1).toBe(at.indexOf(`⚠ ${merge}`));
+});
+
+test("one child reads 'child'", () => {
+  ctx.info = { ...clean, children: 1 };
+  expect(commitMenu(row, ctx).some((i) => i.label === "Interactive rebase of the child…")).toBe(true);
+});
+
+test("the head commit cannot move up", () => {
+  ctx.info = { ...clean, is_head: true };
+  const items = commitMenu(row, ctx);
+  expect(find(items, "Move commit up").enabled).toBe(false);
+  expect(find(items, "Move commit down").enabled).toBe(true);
+  expect(warnings(items).map((i) => i.label)).toEqual(["⚠ This is the newest commit."]);
+});
+
+test("detached info disables the rewrite items with its reason", () => {
+  const reason = "HEAD is detached. Check out a branch to rewrite its history.";
+  ctx.info = { ...clean, branch: null, edit_blocked: reason, move_down_blocked: reason, children_blocked: reason, onto_blocked: reason };
+  const items = commitMenu(row, ctx);
+  expect(find(items, "Edit commit message…").enabled).toBe(false);
+  expect(warnings(items).map((i) => i.label)).toEqual([`⚠ ${reason}`]);
+});
+
+test("a failed info query disables the rewrite items with one error line", () => {
+  ctx.info = null;
+  const items = commitMenu(row, ctx);
+  expect(find(items, "Edit commit message…").enabled).toBe(false);
+  expect(warnings(items)).toHaveLength(1);
+});
+
+test("busy disables every rewrite item", () => {
+  ctx.status = status({ operation: { kind: "Rebase", step: 1, total: 2, head_name: "x" } });
+  const items = commitMenu(row, ctx);
+  for (const l of REWRITE) expect([l, find(items, l).enabled]).toEqual([l, false]);
+});
+
+test("edit message runs its flow; a failing query is toasted", async () => {
+  vi.mocked(ctx.details).mockRejectedValueOnce("boom");
+  find(commitMenu(row, ctx), "Edit commit message…").action!();
+  await vi.waitFor(() => expect(ctx.toast).toHaveBeenCalledWith("boom"));
+  expect(ctx.details).toHaveBeenCalledWith(row.sha);
+});
+
+test("rebase onto this commit runs RebaseOnto with the sha", async () => {
+  find(commitMenu(row, ctx), "Rebase main onto this commit").action!();
+  await vi.waitFor(() =>
+    expect(ctx.run).toHaveBeenCalledWith({ kind: "RebaseOnto", onto: row.sha, autostash: false }, { stream: true, label: "Rebase onto" }),
+  );
 });

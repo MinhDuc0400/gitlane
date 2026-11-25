@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   closeTab,
+  commitDetails,
   commitFiles,
   createPatch,
   getTabs,
@@ -11,6 +12,7 @@ import {
   openInEditor,
   openRepoTab,
   perfDiffTarget,
+  rewriteInfo,
   refreshTab,
   reportPerf,
   revealInFinder,
@@ -27,6 +29,7 @@ import { isFiltered } from "./graph/FilterChip";
 import { confirmAction } from "./dialogs/confirm";
 import { usePrompt } from "./dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "./menu";
+import { useRebaseEditor } from "./rebase/RebaseEditor";
 import { OpPanel } from "./ops/OpPanel";
 import { useOps, type RunOp } from "./ops/useOps";
 import { SidePanel } from "./sidebar/SidePanel";
@@ -321,6 +324,7 @@ export default function App() {
 
   const side = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`);
   const { prompt, host: promptHost } = usePrompt();
+  const { openEditor, host: rebaseHost } = useRebaseEditor();
   const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
   const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
 
@@ -338,8 +342,13 @@ export default function App() {
       toast(message(e));
     }
   };
-  const rowMenu = (row: GraphRow) =>
-    commitMenu(row, {
+  const rowMenu = async (row: GraphRow): Promise<MenuEntry[]> => {
+    // What can be rewritten depends on the repo right now, so ask the core each time.
+    const info = root !== null ? await rewriteInfo(root, row.sha).catch(() => null) : null;
+    return commitMenu(row, {
+      info,
+      openEditor,
+      details: (sha) => commitDetails(root ?? "", sha),
       root: root ?? "",
       status: wipStatus,
       restore: root !== null ? (restorePoints[root] ?? null) : null,
@@ -350,6 +359,7 @@ export default function App() {
       savePatch,
       copy: (text) => void writeText(text).catch((e) => toast(message(e))),
     });
+  };
 
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
@@ -476,6 +486,7 @@ export default function App() {
         )}
       </main>
       {promptHost}
+      {rebaseHost}
       {toastMsg && (
         <div className="toast" role="status">
           <span>{toastMsg.text}</span>

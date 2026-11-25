@@ -36,6 +36,9 @@ vi.mock("./api", () => ({
   perfDiffTarget: vi.fn(),
   reportPerf: vi.fn(),
   commitFiles: vi.fn(),
+  rewriteInfo: vi.fn(),
+  commitDetails: vi.fn(),
+  rebasePlan: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
@@ -78,7 +81,7 @@ vi.mock("./sidebar/SidePanel", () => ({
 }));
 const lastSide = () => sideProps[sideProps.length - 1];
 
-const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; rowMenu?: (row: GraphRow) => MenuEntry[]; jumpTo: { sha: string; nonce: number } | null }[] = [];
+const graphPaneProps: { root: string; wip?: { label: string; selected: boolean; onSelect: () => void } | null; pushed: { root: string; summary: unknown } | null; onFilterChange: (f: { solo: string[]; hidden: string[] }) => void; onJumpMissing: (sha: string) => void; onSelect: (sha: string | null) => void; rowMenu?: (row: GraphRow) => Promise<MenuEntry[]>; jumpTo: { sha: string; nonce: number } | null }[] = [];
 vi.mock("./graph/GraphPane", () => ({
   GraphPane: (props: (typeof graphPaneProps)[number]) => {
     graphPaneProps.push(props);
@@ -106,7 +109,13 @@ const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
   ...over,
 });
 
-beforeEach(() => vi.mocked(api.workingStatus).mockResolvedValue(wipStatus()));
+beforeEach(() => {
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus());
+  vi.mocked(api.rewriteInfo).mockResolvedValue({
+    branch: "main", is_head: false, children: 1,
+    edit_blocked: null, move_down_blocked: null, children_blocked: null, onto_blocked: null,
+  });
+});
 afterEach(cleanup);
 
 const one = (name: string): TabsView => ({
@@ -528,7 +537,7 @@ test("a result with a restore point toasts an action that runs Restore { point }
   await screen.findByTestId("graph-pane");
   await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
   const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
-  expect(lastPane().rowMenu!(row).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
 
   fireEvent.click(screen.getByRole("button", { name: "Pull" }));
   await flushAll();
@@ -536,12 +545,35 @@ test("a result with a restore point toasts an action that runs Restore { point }
   // Any op carrying a restore point stores it; Pull is just the nearest button to drive one.
   const status = screen.getByRole("status");
   expect(status).toHaveTextContent("Reset main done.");
-  expect(lastPane().rowMenu!(row).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).toContain("Restore previous state (Reset main)");
 
   vi.mocked(api.runOp).mockResolvedValueOnce(done({}));
   fireEvent.click(screen.getByRole("button", { name: "Restore previous state" }));
   await flushAll();
   expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point });
+});
+
+test("right-clicking a row asks for its rewrite info and offers the rewrite items", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.rewriteInfo).mockReset().mockResolvedValue({
+    branch: "main", is_head: false, children: 2,
+    edit_blocked: null, move_down_blocked: null, children_blocked: null, onto_blocked: "No way.",
+  });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().rowMenu).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  const items = await lastPane().rowMenu!(row);
+  expect(api.rewriteInfo).toHaveBeenCalledWith("/r", row.sha);
+  const labels = items.map((i) => i.label);
+  expect(labels).toContain("Interactive rebase of the 2 children…");
+  expect(labels).toContain("Edit commit message…");
+  expect(items.find((i) => i.label === "Rebase main onto this commit")!.enabled).toBe(false);
+  expect(labels).toContain("⚠ No way.");
+
+  vi.mocked(api.rewriteInfo).mockRejectedValueOnce("nope");
+  const failed = await lastPane().rowMenu!(row);
+  expect(failed.find((i) => i.label === "Edit commit message…")!.enabled).toBe(false);
 });
 
 test("a CreateWorktree result with open_path opens it as a tab", async () => {
@@ -553,7 +585,7 @@ test("a CreateWorktree result with open_path opens it as a tab", async () => {
   await vi.waitFor(() => expect(lastPane().rowMenu).toBeTruthy());
   const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
   vi.mocked(ask).mockReset();
-  const items = lastPane().rowMenu!(row);
+  const items = await lastPane().rowMenu!(row);
   const wt = items.find((i) => i.label === "Create worktree from this commit…")!;
   wt.action!();
   await flushAll();
