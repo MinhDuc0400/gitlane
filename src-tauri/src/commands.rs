@@ -621,12 +621,13 @@ mod tests {
         };
         let files = tauri::async_runtime::block_on(conflict_files(root.clone())).unwrap();
         let files = serde_json::to_value(files).unwrap();
-        assert_eq!(keys(&files[0]), ["kind", "path", "text"]);
+        assert_eq!(keys(&files[0]), ["kind", "path", "submodule", "text"]);
         assert_eq!(files[0]["kind"], "BothModified");
+        assert_eq!(files[0]["submodule"], false);
         let doc = tauri::async_runtime::block_on(conflict_doc(root, "f".into())).unwrap();
         let doc = serde_json::to_value(doc).unwrap();
         assert_eq!(keys(&doc), ["file", "ours", "output", "theirs"]);
-        assert_eq!(keys(&doc["file"]), ["kind", "path", "text"]);
+        assert_eq!(keys(&doc["file"]), ["kind", "path", "submodule", "text"]);
         assert_eq!(doc["file"]["kind"], "BothModified");
     }
 

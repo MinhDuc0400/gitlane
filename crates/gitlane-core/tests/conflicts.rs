@@ -137,7 +137,7 @@ fn files(r: &TestRepo) -> Vec<ConflictFile> {
 }
 
 fn both_modified_text(path: &str) -> Vec<ConflictFile> {
-    vec![ConflictFile { path: path.into(), kind: ConflictKind::BothModified, text: true }]
+    vec![ConflictFile { path: path.into(), kind: ConflictKind::BothModified, text: true, submodule: false }]
 }
 
 /// `main` and `side` both change `f` from `base`; HEAD is `main`. Returns the `side` tip.
@@ -252,16 +252,215 @@ fn continue_refused_while_unmerged() {
     let before = r.head();
     run(&r, Op::Merge { name: "side".into(), branch: None }).unwrap_err();
     let e = run(&r, Op::Continue).unwrap_err().to_string();
-    // git's own text (git 2.51, macOS), stderr then stdout, as the error path shows it.
-    assert_eq!(
-        e,
-        "error: Committing is not possible because you have unmerged files.\n\
-         hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n\
-         hint: as appropriate to mark resolution and make a commit.\n\
-         fatal: Exiting because of an unresolved conflict.\n\
-         U\tf"
-    );
+    // git's own refusal, shown verbatim; not pinned to one git version's wording.
+    assert!(!e.is_empty());
+    assert!(e.contains("unmerged"), "{e}");
+    assert!(e.ends_with("\nU\tf"), "{e:?}");
     assert_eq!(in_progress(&r).map(|o| o.kind), Some(OperationKind::Merge));
     assert_eq!(r.head(), before);
     assert_eq!(files(&r), both_modified_text("f"));
+}
+
+#[test]
+fn take_side_deleted_by_us() {
+    // `main` deletes f.txt, `other` modifies it.
+    let setup = || {
+        let r = TestRepo::new();
+        r.commit("base", &[("f.txt", "base\n"), ("keep.txt", "k\n")]);
+        r.branch("other");
+        r.git(&["rm", "-q", "f.txt"]);
+        r.git(&["commit", "-q", "-m", "ours"]);
+        r.checkout("other");
+        r.commit("theirs", &[("f.txt", "theirs\n")]);
+        r.checkout("main");
+        assert!(r.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+        assert_eq!(files(&r)[0].kind, ConflictKind::DeletedByUsModifiedByThem);
+        r
+    };
+    // Ours has no stage: the path goes.
+    let r = setup();
+    run(&r, take("f.txt", Side::Ours)).unwrap();
+    assert!(!r.path().join("f.txt").exists());
+    assert_eq!(unmerged(&r, "f.txt"), "");
+    assert_eq!(r.git(&["ls-files", "--", "f.txt"]), "");
+    // Theirs keeps the file, byte for byte.
+    let r = setup();
+    let want = stage_bytes(&r, 3, "f.txt");
+    run(&r, take("f.txt", Side::Theirs)).unwrap();
+    assert_eq!(std::fs::read(r.path().join("f.txt")).unwrap(), want);
+    assert_eq!(want, b"theirs\n");
+    assert_eq!(unmerged(&r, "f.txt"), "");
+    assert_eq!(r.git(&["ls-files", "--", "f.txt"]), "f.txt\n");
+}
+
+#[test]
+fn take_side_both_deleted_removes_path() {
+    // Both sides rename f away (to g and to h): f is left with only a base stage.
+    let r = TestRepo::new();
+    r.commit("base", &[("f", "base\n")]);
+    r.branch("other");
+    r.git(&["mv", "f", "g"]);
+    r.git(&["commit", "-q", "-m", "ours"]);
+    r.checkout("other");
+    r.git(&["mv", "f", "h"]);
+    r.git(&["commit", "-q", "-m", "theirs"]);
+    r.checkout("main");
+    assert!(r.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+    let f = files(&r).into_iter().find(|c| c.path == "f").expect("f conflicted");
+    assert_eq!(f.kind, ConflictKind::BothDeleted);
+
+    run(&r, take("f", Side::Ours)).unwrap();
+    assert_eq!(unmerged(&r, "f"), "");
+    assert_eq!(r.git(&["ls-files", "--", "f"]), "");
+    assert!(!r.path().join("f").exists());
+    assert_eq!(std::fs::read(r.path().join("g")).unwrap(), b"base\n", "g untouched");
+}
+
+#[test]
+fn take_side_both_added_theirs() {
+    let r = TestRepo::new();
+    r.commit("base", &[("keep", "k\n")]);
+    r.branch("other");
+    r.commit("ours", &[("n.txt", "ours added\n")]);
+    r.checkout("other");
+    r.commit("theirs", &[("n.txt", "theirs added\r\n")]);
+    r.checkout("main");
+    assert!(r.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+    assert_eq!(files(&r)[0].kind, ConflictKind::BothAdded);
+    let want = stage_bytes(&r, 3, "n.txt");
+    assert_eq!(want, b"theirs added\r\n");
+
+    run(&r, take("n.txt", Side::Theirs)).unwrap();
+    assert_eq!(std::fs::read(r.path().join("n.txt")).unwrap(), want);
+    assert_eq!(unmerged(&r, "n.txt"), "");
+    assert_eq!(r.git(&["status", "--porcelain", "--", "n.txt"]), "M  n.txt\n");
+}
+
+/// A submodule repo with commits c1 (base), c2 and c3 (c2 and c3 diverge from c1).
+fn sub_repo() -> (TestRepo, [String; 3]) {
+    let s = TestRepo::new();
+    let c1 = s.commit("s1", &[("s", "1\n")]);
+    s.branch("alt");
+    let c2 = s.commit("s2", &[("s", "2\n")]);
+    s.checkout("alt");
+    let c3 = s.commit("s3", &[("s", "3\n")]);
+    (s, [c1, c2, c3])
+}
+
+/// A repo with `sub` at c1 on base; `main` moves it to c2. `other` is set up by `theirs`.
+fn super_repo(s: &TestRepo, c: &[String; 3], theirs: impl Fn(&TestRepo)) -> TestRepo {
+    let r = TestRepo::new();
+    r.commit("base", &[("keep", "k\n")]);
+    let url = s.path().to_str().unwrap();
+    r.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", url, "sub"]);
+    r.git(&["-C", "sub", "checkout", "-q", &c[0]]);
+    r.git(&["add", "-A"]);
+    r.git(&["commit", "-q", "-m", "add sub"]);
+    r.branch("other");
+    r.git(&["-C", "sub", "checkout", "-q", &c[1]]);
+    r.git(&["add", "sub"]);
+    r.git(&["commit", "-q", "-m", "ours moves sub"]);
+    r.checkout("other");
+    theirs(&r);
+    r.git(&["commit", "-q", "-m", "theirs"]);
+    r.checkout("main");
+    assert!(r.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+    assert!(unmerged(&r, "sub").contains("\tsub"), "sub is unmerged");
+    r
+}
+
+fn staged_sub(r: &TestRepo) -> String {
+    r.git(&["ls-files", "-s", "--", "sub"])
+}
+
+#[test]
+fn take_side_diverged_submodule_stages_that_sides_commit() {
+    let (s, c) = sub_repo();
+    let theirs = |r: &TestRepo| {
+        r.git(&["-C", "sub", "checkout", "-q", &c[2]]);
+        r.git(&["add", "sub"]);
+    };
+    // The submodule's own checkout is at c3 (theirs) after the merge; Ours must stage c2 anyway.
+    let r = super_repo(&s, &c, theirs);
+    r.git(&["-C", "sub", "checkout", "-q", &c[2]]);
+    let f = &files(&r)[0];
+    assert_eq!((f.path.as_str(), f.kind, f.submodule, f.text), ("sub", ConflictKind::Submodule, true, false));
+    run(&r, take("sub", Side::Ours)).unwrap();
+    assert_eq!(staged_sub(&r), format!("160000 {} 0\tsub\n", c[1]));
+    assert_eq!(unmerged(&r, "sub"), "");
+
+    // And Theirs stages c3 while the checkout sits at c1.
+    let r = super_repo(&s, &c, theirs);
+    r.git(&["-C", "sub", "checkout", "-q", &c[0]]);
+    run(&r, take("sub", Side::Theirs)).unwrap();
+    assert_eq!(staged_sub(&r), format!("160000 {} 0\tsub\n", c[2]));
+    assert_eq!(unmerged(&r, "sub"), "");
+}
+
+#[test]
+fn take_side_modified_vs_deleted_submodule() {
+    let (s, c) = sub_repo();
+    let theirs = |r: &TestRepo| {
+        r.git(&["rm", "-q", "-f", "sub"]);
+    };
+    let r = super_repo(&s, &c, theirs);
+    let f = files(&r).into_iter().find(|f| f.path == "sub").expect("sub conflicted");
+    assert_eq!((f.kind, f.submodule, f.text), (ConflictKind::ModifiedByUsDeletedByThem, true, false));
+
+    // Theirs deleted it: taking theirs removes the gitlink.
+    run(&r, take("sub", Side::Theirs)).unwrap();
+    assert_eq!(unmerged(&r, "sub"), "");
+    assert_eq!(staged_sub(&r), "");
+
+    // Ours modified it: taking ours stages c2.
+    let r = super_repo(&s, &c, theirs);
+    run(&r, take("sub", Side::Ours)).unwrap();
+    assert_eq!(staged_sub(&r), format!("160000 {} 0\tsub\n", c[1]));
+}
+
+/// Both sides retarget `link`; ours points outside the repo at `victim`.
+fn symlink_conflict(victim: &std::path::Path) -> TestRepo {
+    use std::os::unix::fs::symlink;
+    let r = TestRepo::new();
+    let set = |target: &std::path::Path, msg: &str| {
+        let _ = std::fs::remove_file(r.path().join("link"));
+        symlink(target, r.path().join("link")).unwrap();
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-q", "-m", msg]);
+    };
+    set(std::path::Path::new("a"), "base");
+    r.branch("other");
+    set(victim, "ours");
+    r.checkout("other");
+    set(std::path::Path::new("b"), "theirs");
+    r.checkout("main");
+    assert!(r.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+    r
+}
+
+#[test]
+fn symlink_conflict_is_pick_a_side_and_never_written_through() {
+    use gitlane_core::conflicts::{conflict_doc, write_resolution, SYMLINK};
+    let outside = TestRepo::new();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "victim\n").unwrap();
+    let r = symlink_conflict(&victim);
+    assert!(std::fs::symlink_metadata(r.path().join("link")).unwrap().file_type().is_symlink());
+    let f = &files(&r)[0];
+    assert_eq!((f.path.as_str(), f.kind, f.text, f.submodule), ("link", ConflictKind::BothModified, false, false));
+
+    let e = conflict_doc(&rn(), r.path(), "link").unwrap_err();
+    assert_eq!(e.to_string(), SYMLINK);
+    let e = write_resolution(&rn(), r.path(), "link", "pwned\n").unwrap_err();
+    assert_eq!(e.to_string(), SYMLINK);
+    let e = run(&r, Op::ResolveFile { path: "link".into(), content: "pwned\n".into() }).unwrap_err();
+    assert_eq!(e.to_string(), SYMLINK);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim\n");
+    assert!(unmerged(&r, "link").contains("\tlink"), "still unmerged");
+
+    // Picking a side handles the link itself.
+    run(&r, take("link", Side::Theirs)).unwrap();
+    assert_eq!(std::fs::read_link(r.path().join("link")).unwrap(), std::path::Path::new("b"));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim\n");
+    assert_eq!(unmerged(&r, "link"), "");
 }

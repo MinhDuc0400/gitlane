@@ -28,14 +28,18 @@ pub enum ConflictKind {
 pub struct ConflictFile {
     pub path: String,
     pub kind: ConflictKind,
-    /// True only for a both-modified conflict whose ours and theirs blobs are NUL-free UTF-8.
+    /// True only for a both-modified conflict of regular files (not a symlink or submodule)
+    /// whose ours and theirs blobs are NUL-free UTF-8.
     pub text: bool,
+    /// True when any stage is a gitlink (mode 160000).
+    pub submodule: bool,
 }
 
 pub const REMAINING_MARKERS: &str = "The file still has conflict markers; nothing was changed.";
 /// Contains `{path}`; use [`not_conflicted`].
 pub const NOT_CONFLICTED: &str = "{path} is not in conflict.";
 pub const NOT_TEXT: &str = "This conflict is not a text conflict; pick a side instead.";
+pub const SYMLINK: &str = "This conflict is a symlink; pick a side instead.";
 
 /// `NOT_CONFLICTED` for `path`.
 pub fn not_conflicted(path: &str) -> String {
@@ -55,12 +59,14 @@ pub struct ConflictDoc {
 }
 
 const GITLINK_MODE: &str = "160000";
+const SYMLINK_MODE: &str = "120000";
 
 #[derive(Default)]
 struct Stages {
     /// Blob sha per stage 1/2/3 (index 0..3).
     sha: [Option<String>; 3],
     submodule: bool,
+    symlink: bool,
 }
 
 /// Every unmerged path in the index, sorted by path.
@@ -80,18 +86,20 @@ pub fn conflict_files(runner: &GitRunner, root: &Path) -> Result<Vec<ConflictFil
         let entry = by_path.entry(path.to_string()).or_default();
         entry.sha[slot - 1] = Some(sha.to_string());
         entry.submodule |= mode == GITLINK_MODE;
+        entry.symlink |= mode == SYMLINK_MODE;
     }
 
     let mut files = Vec::with_capacity(by_path.len());
     for (path, st) in by_path {
         let kind = kind_of(&st);
         let text = match (kind, &st.sha[1], &st.sha[2]) {
+            _ if st.submodule || st.symlink => false,
             (ConflictKind::BothModified, Some(ours), Some(theirs)) => {
                 is_text(runner, root, ours)? && is_text(runner, root, theirs)?
             }
             _ => false,
         };
-        files.push(ConflictFile { path, kind, text });
+        files.push(ConflictFile { path, kind, text, submodule: st.submodule });
     }
     Ok(files)
 }
@@ -110,6 +118,7 @@ pub fn has_leftover_markers(text: &str) -> bool {
 /// The editor document for a text conflict at `path`.
 pub fn conflict_doc(runner: &GitRunner, root: &Path, path: &str) -> Result<ConflictDoc, GitError> {
     let file = find_conflict(runner, root, path)?;
+    refuse_symlink(root, path)?;
     if !file.text {
         return Err(plain_error(NOT_TEXT));
     }
@@ -124,6 +133,7 @@ pub fn conflict_doc(runner: &GitRunner, root: &Path, path: &str) -> Result<Confl
 /// Refuses, writing nothing, while `content` still has conflict markers.
 pub fn write_resolution(runner: &GitRunner, root: &Path, path: &str, content: &str) -> Result<(), GitError> {
     find_conflict(runner, root, path)?;
+    refuse_symlink(root, path)?;
     if has_leftover_markers(content) {
         return Err(plain_error(REMAINING_MARKERS));
     }
@@ -134,27 +144,48 @@ pub fn write_resolution(runner: &GitRunner, root: &Path, path: &str, content: &s
 }
 
 /// Resolve the conflict at `path` with one side's version. When that side has no stage (it
-/// deleted the file), the path is removed from the index and the working copy.
+/// deleted the file), the path is removed from the index and the working copy. A submodule side
+/// stages that side's commit as recorded in the index, whatever the submodule has checked out.
 pub fn take_side(runner: &GitRunner, root: &Path, path: &str, side: Side) -> Result<(), GitError> {
     find_conflict(runner, root, path)?;
     let (stage, flag) = match side {
         Side::Ours => (2, "--ours"),
         Side::Theirs => (3, "--theirs"),
     };
-    if has_stage(runner, root, path, stage)? {
-        runner.run(root, &["--literal-pathspecs", "checkout", flag, "--", path], Access::Write)?;
-        runner.run(root, &["--literal-pathspecs", "add", "--", path], Access::Write)?;
-    } else {
-        runner.run(root, &["--literal-pathspecs", "rm", "-q", "-f", "--", path], Access::Write)?;
+    match stage_entry(runner, root, path, stage)? {
+        Some((mode, sha)) if mode == GITLINK_MODE => {
+            runner.run(root, &["update-index", "--cacheinfo", GITLINK_MODE, &sha, path], Access::Write)?;
+        }
+        Some(_) => {
+            runner.run(root, &["--literal-pathspecs", "checkout", flag, "--", path], Access::Write)?;
+            runner.run(root, &["--literal-pathspecs", "add", "--", path], Access::Write)?;
+        }
+        None => {
+            runner.run(root, &["--literal-pathspecs", "rm", "-q", "-f", "--", path], Access::Write)?;
+        }
     }
     Ok(())
 }
 
-/// True when the index holds stage `n` of `path`.
-fn has_stage(runner: &GitRunner, root: &Path, path: &str, n: u8) -> Result<bool, GitError> {
+/// The mode and sha of stage `n` of `path`, when the index holds it.
+fn stage_entry(runner: &GitRunner, root: &Path, path: &str, n: u8) -> Result<Option<(String, String)>, GitError> {
     let out = runner.run(root, &["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], Access::Read)?;
     let want = format!(" {n}\t{path}");
-    Ok(out.stdout.split(|&b| b == 0).any(|rec| String::from_utf8_lossy(rec).ends_with(&want)))
+    Ok(out.stdout.split(|&b| b == 0).find_map(|rec| {
+        let rec = String::from_utf8_lossy(rec);
+        let head = rec.strip_suffix(&want)?;
+        let (mode, sha) = head.split_once(' ')?;
+        Some((mode.to_string(), sha.to_string()))
+    }))
+}
+
+/// Refuses when the working-tree entry at `path` is a symlink, so nothing reads or writes
+/// through it.
+fn refuse_symlink(root: &Path, path: &str) -> Result<(), GitError> {
+    match std::fs::symlink_metadata(root.join(path)) {
+        Ok(m) if m.file_type().is_symlink() => Err(plain_error(SYMLINK)),
+        _ => Ok(()),
+    }
 }
 
 fn find_conflict(runner: &GitRunner, root: &Path, path: &str) -> Result<ConflictFile, GitError> {
@@ -170,8 +201,10 @@ fn stage_text(runner: &GitRunner, root: &Path, n: u8, path: &str) -> Result<Stri
     String::from_utf8(out.stdout).map_err(|_| plain_error(NOT_TEXT))
 }
 
+/// The stage pattern's kind. A submodule with both ours and theirs is `Submodule`; one missing a
+/// side keeps the stage kind (with `submodule: true`), so the missing side reads as a delete.
 fn kind_of(st: &Stages) -> ConflictKind {
-    if st.submodule {
+    if st.submodule && st.sha[1].is_some() && st.sha[2].is_some() {
         return ConflictKind::Submodule;
     }
     match (st.sha[0].is_some(), st.sha[1].is_some(), st.sha[2].is_some()) {
@@ -221,7 +254,11 @@ mod tests {
     }
 
     fn cf(path: &str, kind: ConflictKind, text: bool) -> ConflictFile {
-        ConflictFile { path: path.into(), kind, text }
+        ConflictFile { path: path.into(), kind, text, submodule: false }
+    }
+
+    fn sm(path: &str, kind: ConflictKind) -> ConflictFile {
+        ConflictFile { path: path.into(), kind, text: false, submodule: true }
     }
 
     #[test]
@@ -253,7 +290,13 @@ mod tests {
                  100644 {c} 1\tgone.txt\n\
                  160000 {sub1} 1\tsub\n\
                  160000 {sub1} 2\tsub\n\
-                 160000 {sub1} 3\tsub\n"
+                 160000 {sub1} 3\tsub\n\
+                 160000 {sub1} 1\tsub-md\n\
+                 160000 {sub1} 2\tsub-md\n\
+                 160000 {sub1} 1\tsub-dm\n\
+                 160000 {sub1} 3\tsub-dm\n\
+                 160000 {sub1} 2\tsub-aa\n\
+                 160000 {sub1} 3\tsub-aa\n"
             ),
         );
 
@@ -267,7 +310,10 @@ mod tests {
                 cf("gone.txt", ConflictKind::BothDeleted, false),
                 cf("md.txt", ConflictKind::ModifiedByUsDeletedByThem, false),
                 cf("ours-only.txt", ConflictKind::AddedByUs, false),
-                cf("sub", ConflictKind::Submodule, false),
+                sm("sub", ConflictKind::Submodule),
+                sm("sub-aa", ConflictKind::Submodule),
+                sm("sub-dm", ConflictKind::DeletedByUsModifiedByThem),
+                sm("sub-md", ConflictKind::ModifiedByUsDeletedByThem),
                 cf("theirs-only.txt", ConflictKind::AddedByThem, false),
             ]
         );
