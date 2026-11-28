@@ -288,3 +288,30 @@ Conflict editor
 
 Memory
 - [ ] With the conflict editor open on a large file, run `pnpm measure` and record the peak; target ≤ 450 MB; back under 300 MB idle within a minute of closing.
+
+## Phase 5: idle memory investigation
+
+Date: 2026-11-28. Builder call 3 (time-boxed). Question: are the intermittent high idle runs of Phase 2 (5 of 10 launches at 182-360 MiB) caused by the graph being opened twice ("the graph sometimes opens twice", the second `first_paint` line above)?
+
+Method: as in Phase 2. Release build (`pnpm tauri build --no-bundle`, executable `target/release/gitlane`, no bundle) of HEAD **11c1004** plus temporary counters only (removed afterwards; no code change was committed): an `eprintln!` with a timestamp and a running count in the `graph_open` command, one in the `repo-changed` emitter, and `GITLANE_PERF TMPDBG_*` lines at the three frontend callers of `graphOpen` (the pane's open effect, `resync`, and `useLiveRefresh`). `node scripts/measure-memory.mjs gitlane --binary <copy of that binary> --repo <clone> --settle 60`, 10 consecutive launches, fresh `GITLANE_DATA_DIR` and `GITLANE_NO_AUTOFETCH=1` each run. The repo is a **throwaway clone** of team-repo in a scratch directory (`git clone ~/code/team-repo`), not `~/code/team-repo`; one tab. Sizes are MiB, per-process footprint with the process's peak in brackets.
+
+| run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint | graph_open calls |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 91.2 (164.3) | 25.7 (26.8) | 17.5 (88.1) | 6.5 (7.5) | **140.9** | 286.8 | 158 ms | 1 |
+| 2 | 76.4 (134.4) | 25.8 (28.6) | 9.9 (87.4) | 6.8 (8.2) | **118.9** | 258.5 | 163 ms | 1 |
+| 3 | 77.1 (137.4) | 25.5 (28.4) | 16.7 (86.9) | 6.6 (7.7) | **125.9** | 260.4 | 145 ms | 1 |
+| 4 | 77.2 (153.3) | 25.6 (28.6) | 16.5 (91.6) | 6.7 (7.9) | **126.0** | 281.3 | 154 ms | 1 |
+| 5 | 77.4 (175.5) | 25.2 (28.3) | 17.3 (96.1) | 6.9 (7.8) | **126.9** | 307.8 | 228 ms | 1 |
+| 6 | 77.4 (153.2) | 25.6 (27.4) | 15.7 (78.2) | 6.4 (7.3) | **125.1** | 266.1 | 159 ms | 1 |
+| 7 | 77.7 (141.0) | 25.2 (28.3) | 17.0 (87.8) | 6.7 (8.0) | **126.6** | 265.1 | 150 ms | 1 |
+| 8 | 77.9 (150.8) | 25.1 (28.2) | 16.3 (83.0) | 6.7 (8.0) | **126.0** | 270.0 | 166 ms | 1 |
+| 9 | 77.6 (139.7) | 27.4 (28.8) | 17.1 (91.8) | 6.3 (7.4) | **128.3** | 267.7 | 150 ms | 1 |
+| 10 | 92.4 (203.6) | 28.9 (29.1) | 28.1 (87.4) | 6.7 (7.7) | **156.1** | 327.8 | 153 ms | 1 |
+
+Median TOTAL 126.3, worst 156.1, best 118.9. Every run had exactly one `graph_open` call, from the pane's open effect (one `TMPDBG_open_effect` line), one `first_paint` line, no `repo-changed` event, no `resync` and no live refresh during the 60 s settle.
+
+Findings:
+- **Hypothesis rejected**: the graph was opened once per tab on every launch. (A second `first_paint` line can only come from the open effect running again, which the counter would have shown; it never did.)
+- **The high runs did not reproduce**: 0 of 10 launches over 300 MiB, 0 over 160. Runs 1 and 10 are the highest (140.9, 156.1), with WebContent at about 92 instead of 77 and, in run 10, GPU at 28; the rest sit at 119-128.
+- **Cause: not found.** The conditions differ from Phase 2 in one known way: Phase 2 measured `~/code/team-repo` itself, which the owner uses (590+ refs, 29 stashes, a worktree, and other tools touching it), while this clone has 46 refs, no stashes and no other writers. A ref change from another tool would fire `repo-changed` and a live refresh in `~/code/team-repo`; this was not tested because the task may not read `~/code/team-repo` directly. The next step, if the owner wants one, is to repeat these 10 launches on `~/code/team-repo` with the same counters (read only) and see whether the high runs come with `repo-changed` events.
+- The idle target stays **open as a known issue**: met on every run here, unverified on the owner's real `~/code/team-repo`.
