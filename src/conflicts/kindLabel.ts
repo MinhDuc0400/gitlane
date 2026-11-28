@@ -1,4 +1,4 @@
-import type { ConflictKind } from "../types";
+import type { ConflictFile, ConflictKind, Side } from "../types";
 
 /** What each kind of conflict is called in the UI. */
 export const KIND_LABEL: Record<ConflictKind, string> = {
@@ -11,3 +11,37 @@ export const KIND_LABEL: Record<ConflictKind, string> = {
   AddedByThem: "Added by them",
   Submodule: "Submodule conflict",
 };
+
+/** One line saying what happened on each side, shown above the pick-a-side buttons. */
+export const KIND_EXPLANATION: Record<ConflictKind, string> = {
+  BothModified: "Both sides changed this file.",
+  BothAdded: "Both sides added this file with different content.",
+  BothDeleted: "Both sides deleted this file.",
+  ModifiedByUsDeletedByThem: "Ours modified it; theirs deleted it.",
+  DeletedByUsModifiedByThem: "Ours deleted it; theirs modified it.",
+  AddedByUs: "Ours added it; theirs has no such file.",
+  AddedByThem: "Theirs added it; ours has no such file.",
+  Submodule: "Both sides moved this submodule to different commits.",
+};
+
+const NO_OURS: ConflictKind[] = ["DeletedByUsModifiedByThem", "AddedByThem", "BothDeleted"];
+const NO_THEIRS: ConflictKind[] = ["ModifiedByUsDeletedByThem", "AddedByUs", "BothDeleted"];
+
+export interface SideChoice {
+  side: Side;
+  label: string;
+  /** True when this choice leaves no file: the side it takes has no stage. */
+  deletes: boolean;
+}
+
+/** The pick-a-side buttons for a file-level conflict. `BothDeleted` has only Ours, labelled Delete. */
+export function sideChoices(file: ConflictFile): SideChoice[] {
+  const choices: SideChoice[] = [];
+  const oursDeletes = NO_OURS.includes(file.kind);
+  choices.push({ side: "Ours", label: oursDeletes ? "Delete" : "Keep ours", deletes: oursDeletes });
+  if (file.kind !== "BothDeleted") {
+    const theirsDeletes = NO_THEIRS.includes(file.kind);
+    choices.push({ side: "Theirs", label: theirsDeletes ? "Delete" : "Keep theirs", deletes: theirsDeletes });
+  }
+  return choices;
+}

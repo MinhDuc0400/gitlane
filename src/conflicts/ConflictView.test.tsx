@@ -58,9 +58,11 @@ vi.mock("./cmPane", () => ({
   }),
 }));
 vi.mock("../api", () => ({ conflictDoc: vi.fn() }));
+vi.mock("../dialogs/confirm", () => ({ confirmAction: vi.fn() }));
 vi.mock("../menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 import * as api from "../api";
+import { confirmAction } from "../dialogs/confirm";
 import type { OpOutcome } from "../ops/useOps";
 import { ConflictView } from "./ConflictView";
 
@@ -207,4 +209,54 @@ test("unmounting destroys the panes", async () => {
   await open(TWO);
   cleanup();
   expect(panes.every((p) => p.destroyed)).toBe(true);
+});
+
+const binary: ConflictFile = { path: "img/logo.png", kind: "ModifiedByUsDeletedByThem", text: false };
+
+test("a binary conflict shows the pick-a-side panel and no editor", () => {
+  render(<ConflictView root="/r" file={binary} run={vi.fn()} onClose={vi.fn()} />);
+  expect(screen.getByText("Modified by us, deleted by them")).toBeTruthy();
+  expect(screen.getByText("Ours modified it; theirs deleted it.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Keep ours" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeTruthy();
+  expect(panes).toHaveLength(0);
+  expect(api.conflictDoc).not.toHaveBeenCalled();
+});
+
+test("a keep button runs TakeSide without confirming and closes", async () => {
+  const run = vi.fn(async () => ok);
+  const onClose = vi.fn();
+  render(<ConflictView root="/r" file={binary} run={run} onClose={onClose} />);
+  await act(async () => fireEvent.click(button("Keep ours")));
+  expect(confirmAction).not.toHaveBeenCalled();
+  expect(run).toHaveBeenCalledWith({ kind: "TakeSide", path: "img/logo.png", side: "Ours" }, { stream: false });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test("a deleting button confirms first and runs only when confirmed", async () => {
+  const run = vi.fn(async () => ok);
+  const onClose = vi.fn();
+  vi.mocked(confirmAction).mockResolvedValueOnce(false);
+  render(<ConflictView root="/r" file={binary} run={run} onClose={onClose} />);
+  await act(async () => fireEvent.click(button("Delete")));
+  expect(confirmAction).toHaveBeenCalledWith("Delete img/logo.png? The file is removed from the working copy and the index.", "Delete");
+  expect(run).not.toHaveBeenCalled();
+  vi.mocked(confirmAction).mockResolvedValueOnce(true);
+  await act(async () => fireEvent.click(button("Delete")));
+  expect(run).toHaveBeenCalledWith({ kind: "TakeSide", path: "img/logo.png", side: "Theirs" }, { stream: false });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test("a failed side pick keeps the view open", async () => {
+  const run = vi.fn(async () => ({ ok: false, error: "boom", cancelled: false }) as OpOutcome);
+  const onClose = vi.fn();
+  render(<ConflictView root="/r" file={binary} run={run} onClose={onClose} />);
+  await act(async () => fireEvent.click(button("Keep ours")));
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("BothModified that is not text gets the panel", () => {
+  render(<ConflictView root="/r" file={{ path: "b.bin", kind: "BothModified", text: false }} run={vi.fn()} onClose={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "Keep theirs" })).toBeTruthy();
+  expect(panes).toHaveLength(0);
 });

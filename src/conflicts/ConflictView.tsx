@@ -4,7 +4,9 @@ import type { RunOp } from "../ops/useOps";
 import type { ConflictDoc, ConflictFile } from "../types";
 import { applyChoice, blockAt, hasLeftoverMarkers, parseBlocks, type Choice } from "./chunks";
 import { createPane, type Pane } from "./cmPane";
-import { KIND_LABEL } from "./kindLabel";
+import { confirmAction } from "../dialogs/confirm";
+import type { Side } from "../types";
+import { KIND_EXPLANATION, KIND_LABEL, sideChoices } from "./kindLabel";
 import "./conflicts.css";
 
 export interface ConflictViewProps {
@@ -19,8 +21,51 @@ const STRAY_MARKERS = "Conflict markers remain that aren't a complete conflict. 
 const separatorOf = (text: string): "\n" | "\r\n" => (text.includes("\r\n") ? "\r\n" : "\n");
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
+/** A text conflict opens the three-pane editor; every other conflict is a pick-a-side choice. */
+export function ConflictView(props: ConflictViewProps) {
+  const { file } = props;
+  return file.text && file.kind === "BothModified" ? <TextConflictEditor {...props} /> : <SideChooser {...props} />;
+}
+
+/** File-level conflicts (modified-vs-deleted, added-by-one, both added, binary, submodule): keep a side or delete. */
+function SideChooser({ file, run, onClose }: ConflictViewProps) {
+  const [busy, setBusy] = useState(false);
+
+  const choose = async (side: Side, deletes: boolean) => {
+    if (deletes && !(await confirmAction(`Delete ${file.path}? The file is removed from the working copy and the index.`, "Delete"))) return;
+    setBusy(true);
+    const out = await run({ kind: "TakeSide", path: file.path, side }, { stream: false });
+    if (out.ok) onClose();
+    else setBusy(false);
+  };
+
+  return (
+    <section className="conflict-view" aria-label="Conflict">
+      <div className="diff-toolbar">
+        <span className="diff-path" title={file.path}>
+          {file.path}
+        </span>
+        <span className="conflict-kind">{KIND_LABEL[file.kind]}</span>
+        <button className="diff-close" aria-label="Close conflict" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      <div className="conflict-sides">
+        <p>{KIND_EXPLANATION[file.kind]}</p>
+        <div className="conflict-side-actions">
+          {sideChoices(file).map((c) => (
+            <button key={c.side} className="diff-act" disabled={busy} onClick={() => void choose(c.side, c.deletes)}>
+              {c.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 /** The three-pane editor for a text conflict: Ours and Theirs to read, Output to edit and save. */
-export function ConflictView({ root, file, run, onClose }: ConflictViewProps) {
+function TextConflictEditor({ root, file, run, onClose }: ConflictViewProps) {
   const [doc, setDoc] = useState<ConflictDoc | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [output, setOutput] = useState("");

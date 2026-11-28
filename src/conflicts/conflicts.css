@@ -10,3 +10,6 @@
 .conflict-pane:last-child { border-right: 0; }
 .conflict-pane h3 { margin: 0; padding: 3px 10px; font-size: 11px; font-weight: 600; color: #9aa0ab; background: #16181c; border-bottom: 1px solid #2a2d35; }
 .conflict-editor { flex: 1; min-height: 0; overflow: hidden; }
+.conflict-sides { padding: 16px 14px; color: #c9ccd3; }
+.conflict-sides p { margin: 0 0 12px; }
+.conflict-side-actions { display: flex; gap: 8px; }
