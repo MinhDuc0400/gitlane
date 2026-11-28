@@ -84,6 +84,26 @@ test("Stage on a row stages that path; Stage all stages everything", () => {
   expect(run).toHaveBeenCalledWith({ kind: "StageAll" });
 });
 
+test("stage_button_reachable_by_keyboard", () => {
+  panel(status({ unstaged: [file("src/a.ts"), file("b")], staged: [file("c")] }));
+  const stage = screen.getByRole("button", { name: "Stage src/a.ts" });
+  const row = stage.closest(".wip-row") as HTMLElement;
+  // The row is in the tab order, and so is its Stage button (not taken out of it).
+  expect(row.tabIndex).toBe(0);
+  expect(stage.tabIndex).toBe(0);
+  row.focus();
+  fireEvent.keyDown(row, { key: "Enter" });
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenLastCalledWith({ kind: "StageFiles", paths: ["src/a.ts"] });
+  // Enter on the button itself stages once (the browser clicks it; the row does not repeat it).
+  fireEvent.keyDown(stage, { key: "Enter" });
+  expect(run).toHaveBeenCalledTimes(1);
+  // On a staged row, Enter runs its action: Unstage.
+  const staged = screen.getByRole("button", { name: "Unstage c" }).closest(".wip-row") as HTMLElement;
+  fireEvent.keyDown(staged, { key: "Enter" });
+  expect(run).toHaveBeenLastCalledWith({ kind: "UnstageFiles", paths: ["c"] });
+});
+
 test("Unstage and Unstage all", () => {
   panel(status({ staged: [file("a.ts")] }));
   fireEvent.click(screen.getByRole("button", { name: "Unstage a.ts" }));
@@ -148,4 +168,21 @@ test("committing runs a streamed Commit op", async () => {
       { stream: true, label: "Commit" },
     ),
   );
+});
+
+test("a commit cancelled after HEAD moved clears the box (the commit exists); a plain cancel keeps it", async () => {
+  const point = { label: "commit", before: "b1", after: "a1", branch: "refs/heads/main", mode: "Soft" as const };
+  run.mockResolvedValueOnce({ ok: false, error: "Cancelled", cancelled: true, restore: point });
+  panel(status({ staged: [file("a.ts")] }));
+  const summary = screen.getByPlaceholderText("Summary") as HTMLInputElement;
+  fireEvent.change(summary, { target: { value: "Hello" } });
+  fireEvent.click(screen.getByRole("button", { name: "Commit changes to 1 file" }));
+  await waitFor(() => expect(summary.value).toBe(""));
+
+  run.mockResolvedValueOnce({ ok: false, error: "Cancelled", cancelled: true });
+  fireEvent.change(summary, { target: { value: "Again" } });
+  fireEvent.click(screen.getByRole("button", { name: "Commit changes to 1 file" }));
+  await waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(summary.value).toBe("Again");
 });

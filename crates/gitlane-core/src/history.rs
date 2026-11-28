@@ -763,7 +763,8 @@ mod tests {
         let start = std::time::Instant::now();
         let res = run_op(&rn(), r.path(), &Op::CherryPick { sha: pick }, &cancel, &mut |_| {});
         canceller.join().unwrap();
-        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        // In the post-commit hook HEAD has moved, so it is `CancelledAfterMove` (tests/restore.rs).
+        assert!(matches!(res, Err(GitError::Cancelled | GitError::CancelledAfterMove { .. })), "{res:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
     }
 

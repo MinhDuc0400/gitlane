@@ -1,14 +1,16 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { FileChange, FileDiff, WipFile, WorkingDiff } from "../types";
+import type { DiffLine, FileChange, FileDiff, WipFile, WorkingDiff } from "../types";
 
 vi.mock("../api", () => ({ fileDiff: vi.fn(), workingDiff: vi.fn() }));
 vi.mock("../dialogs/confirm", () => ({ confirmAction: vi.fn() }));
 import * as api from "../api";
 import { confirmAction } from "../dialogs/confirm";
 import type { OpOutcome } from "../ops/useOps";
-import { DiffView, type DiffSource } from "./DiffView";
+import { readFileSync } from "node:fs";
+import { DiffView, SPLIT_CHROME_PX, type DiffSource } from "./DiffView";
+import { splitRowHeight } from "./split";
 
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
 beforeEach(() => {
@@ -98,30 +100,13 @@ test("ignore whitespace re-requests and is remembered", async () => {
   expect(localStorage.getItem("gitlane.diff.ignoreWhitespace")).toBe("1");
 });
 
-test("Esc and the close button call onClose, but Esc in an input does not", async () => {
+// Esc is the registry's `closeView`, handled in App (App.test.tsx covers it, checkbox focus included).
+test("the close button calls onClose", async () => {
   vi.mocked(api.fileDiff).mockResolvedValue(diff());
   const onClose = vi.fn();
   view(onClose);
   await screen.findByText("new line");
-  const input = document.createElement("input");
-  document.body.appendChild(input);
-  fireEvent.keyDown(input, { key: "Escape" });
-  expect(onClose).not.toHaveBeenCalled();
-  input.remove();
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(onClose).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
-  expect(onClose).toHaveBeenCalledTimes(2);
-});
-
-test("Esc closes the diff even while the Ignore whitespace checkbox has focus", async () => {
-  vi.mocked(api.fileDiff).mockResolvedValue(diff());
-  const onClose = vi.fn();
-  view(onClose);
-  await screen.findByText("new line");
-  const box = screen.getByRole("checkbox");
-  box.focus();
-  fireEvent.keyDown(box, { key: "Escape" });
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
@@ -280,19 +265,33 @@ test("a hunk with a no-newline line ignores gutter clicks but still stages whole
   expect(gutter("new two")).toHaveAttribute("title", "This hunk changes the end of the file; stage the whole hunk");
 });
 
-test("a new or deleted file ignores gutter clicks but still stages whole hunks", async () => {
+test("line_select_on_added_and_deleted_files: their lines can be picked and staged", async () => {
   for (const status of ["Added", "Untracked", "Deleted"] as const) {
     vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
-    wipView({ file: { ...wipFile, status } });
+    const run = vi.fn().mockResolvedValue(ok);
+    wipView({ file: { ...wipFile, status }, run });
     await screen.findByText("new one");
+    expect(gutter("new one")).toHaveClass("pick");
+    expect(gutter("new one")).not.toHaveAttribute("title");
     fireEvent.click(gutter("new one"));
-    expect(screen.queryByRole("button", { name: "Stage 1 line" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
-    expect(gutter("new one")).toHaveAttribute("title", "Stage the whole hunk for a new or deleted file");
-    expect(gutter("new one")).not.toHaveClass("pick");
-    expect(gutter("keep")).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "Stage 1 line" }));
+    await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2] })));
     cleanup();
   }
+});
+
+test("an untracked file with a hash offers hunk and line staging", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff({ hash: "h1" }));
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ file: { ...wipFile, status: "Untracked" }, run });
+  await screen.findByText("new one");
+  expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Stage hunk" })).not.toHaveAttribute("title");
+  expect(screen.queryByText("Hunk staging isn't available for this file")).toBeNull();
+  fireEvent.click(gutter("new one"));
+  fireEvent.click(gutter("new two"));
+  fireEvent.click(screen.getByRole("button", { name: "Stage 2 lines" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2, 3] })));
 });
 
 test("failed_action_reloads_diff: a failed op still reloads and clears the selection", async () => {
@@ -332,17 +331,190 @@ test("commit diffs have no hunk actions", async () => {
   expect(screen.queryByRole("button", { name: /Stage|Discard/ })).toBeNull();
 });
 
-test("split mode sizes its columns by the longest line so long lines scroll instead of clipping", async () => {
+// ---- split wrapping ----
+
+// A stubbed layout: the pane is 800 px wide and a character is 7 px, so each split half holds
+// floor((400 - 56 gutter (48 + 8 padding) - 1 border - 14 sign) / 7) = 47 characters of code.
+const PANE_PX = 800;
+const CHAR_PX = 7;
+const COLS = 47;
+function stubLayout(width = { px: PANE_PX }) {
+  const saved = (["clientWidth", "scrollWidth"] as const).map((k) => [k, Object.getOwnPropertyDescriptor(HTMLElement.prototype, k)] as const);
+  const rect = Element.prototype.getBoundingClientRect;
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      const el = this as HTMLElement;
+      return el.classList.contains("diff-scroll") || el.classList.contains("diff-row") ? width.px : 0;
+    },
+  });
+  // A row needs no sideways scroll when its code wraps; unwrapped code is as wide as its text.
+  Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+    configurable: true,
+    get() {
+      const el = this as HTMLElement;
+      const texts = [...el.querySelectorAll(".diff-text")];
+      if (texts.every((t) => t.classList.contains("wrap"))) return width.px;
+      return Math.max(width.px, ...texts.map((t) => 48 + (t.textContent ?? "").length * CHAR_PX));
+    },
+  });
+  Element.prototype.getBoundingClientRect = function () {
+    const w = (this as HTMLElement).classList.contains("diff-charprobe") ? (this.textContent ?? "").length * CHAR_PX : 0;
+    return { width: w, height: 0, top: 0, left: 0, right: w, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+  };
+  return () => {
+    for (const [k, d] of saved) if (d) Object.defineProperty(HTMLElement.prototype, k, d);
+    else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[k];
+    Element.prototype.getBoundingClientRect = rect;
+  };
+}
+let unstub: (() => void) | null = null;
+afterEach(() => {
+  unstub?.();
+  unstub = null;
+  vi.unstubAllGlobals();
+});
+const rowOf = (text: string) => screen.getAllByText(text)[0].closest(".diff-row") as HTMLElement;
+
+test("split_wraps_long_lines: long code wraps inside its half, so the row needs no sideways scroll", async () => {
+  unstub = stubLayout();
   const d = wipDiff();
   d.hunks[0].lines[2].text = "x".repeat(300);
   vi.mocked(api.workingDiff).mockResolvedValue(d);
   const { container } = wipView();
   await screen.findByText("new two");
   fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  const row = rowOf("x".repeat(300));
+  expect(row.querySelector(".diff-cell.right .diff-text")).toHaveClass("wrap");
+  expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
+  // No longest-line sizing any more: each side is half the pane.
   const spacer = container.querySelector(".diff-spacer") as HTMLElement;
-  expect(spacer.style.getPropertyValue("--split-col")).toBe(`${48 + 14 + 300 + 2}ch`);
-  // Cells must not clip: the row is as wide as its content, the pane scrolls.
-  expect(container.querySelector(".diff-row.split")).not.toBeNull();
+  expect(spacer.style.getPropertyValue("--split-col")).toBe("");
+  // 300 characters in 47-character lines is 7 lines tall; the next row starts below it.
+  expect(row.style.height).toBe(`${7 * 18}px`);
+  expect(rowOf("new two").style.top).toBe(`${2 * 18 + 7 * 18}px`);
+  expect(spacer.style.height).toBe(`${3 * 18 + 7 * 18}px`);
+});
+
+test("split_row_height_follows_wrapped_lines: two wrapped lines are twice one line", () => {
+  const line = (text: string): DiffLine => ({ kind: "Add", old_no: null, new_no: 1, text, no_eol: false });
+  const one = splitRowHeight({ left: null, right: line("x".repeat(COLS)) }, COLS, 18);
+  const two = splitRowHeight({ left: null, right: line("x".repeat(COLS + 1)) }, COLS, 18);
+  expect(one).toBe(18);
+  expect(two).toBe(2 * one);
+  // The taller side sets the height; tabs count to the next multiple of 8; hunk bars never wrap.
+  expect(splitRowHeight({ left: line("x".repeat(3 * COLS)), right: line("y") }, COLS, 18)).toBe(3 * 18);
+  expect(splitRowHeight({ left: line("\t".repeat(5)), right: null }, COLS, 18)).toBe(18);
+  expect(splitRowHeight({ kind: "hunk", header: "@".repeat(500), hunk: 0 }, COLS, 18)).toBe(18);
+  // An unknown width (no layout yet) never wraps.
+  expect(splitRowHeight({ left: null, right: line("x".repeat(500)) }, 0, 18)).toBe(18);
+});
+
+test("split_fits_exactly_cols: at the real gutter width, cols characters are one line and cols + 1 are two", async () => {
+  unstub = stubLayout();
+  const d = wipDiff();
+  d.hunks[0].lines[1].text = "a".repeat(COLS);
+  d.hunks[0].lines[2].text = "b".repeat(COLS);
+  d.hunks[0].lines[3].text = "c".repeat(COLS + 1);
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  wipView();
+  await screen.findByText("c".repeat(COLS + 1));
+  fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  expect(rowOf("b".repeat(COLS)).style.height).toBe("18px");
+  expect(rowOf("c".repeat(COLS + 1)).style.height).toBe(`${2 * 18}px`);
+});
+
+test("split_wide_characters_count_two_columns", () => {
+  const line = (text: string): DiffLine => ({ kind: "Add", old_no: null, new_no: 1, text, no_eol: false });
+  const row = (text: string) => ({ left: null, right: line(text) });
+  // 30 ASCII characters fit a 30-column line; 30 wide ones need 60 columns.
+  expect(splitRowHeight(row("a".repeat(30)), 30, 18)).toBe(18);
+  expect(splitRowHeight(row("漢".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("한".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("Ａ".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("🎉".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("☀".repeat(30)), 30, 18)).toBe(2 * 18);
+  // Emoji outside the main emoji blocks: ⭐ ⬛ ⭕ ⌛ ⏩ 🀄 🃏 🈁 🆎.
+  for (const ch of ["⭐", "⬛", "⭕", "⌛", "⏩", "🀄", "🃏", "🈁", "🆎"]) expect(splitRowHeight(row(ch.repeat(30)), 30, 18)).toBe(2 * 18);
+  // Devanagari falls back to a font about 9.2 px wide against 7.2 px: count it as two columns.
+  expect(splitRowHeight(row("क".repeat(30)), 30, 18)).toBe(2 * 18);
+  // Combining marks and zero-width joiners keep their one column (an over-count, never a clip).
+  expect(splitRowHeight(row("e\u0301".repeat(15)), 30, 18)).toBe(18);
+});
+
+test("split_tab_on_a_wrapped_line_adds_a_line", () => {
+  const line = (text: string): DiffLine => ({ kind: "Add", old_no: null, new_no: 1, text, no_eol: false });
+  const row = (text: string) => ({ left: null, right: line(text) });
+  // Tab stops restart on each visual line, so one tab after a wrap can take up to 8 columns.
+  expect(splitRowHeight(row("x".repeat(COLS + 1)), COLS, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("x".repeat(COLS) + "\t"), COLS, 18)).toBe(3 * 18);
+  // A tab on a line that does not wrap changes nothing.
+  expect(splitRowHeight(row("\tx"), COLS, 18)).toBe(18);
+});
+
+// The chrome constant mirrors App.css by hand; this ties it to the CSS text. (Read from disk:
+// Vitest empties `?raw` CSS imports.)
+test("split_chrome_matches_css: SPLIT_CHROME_PX is .diff-no width + padding-right + divider + .diff-sign width", () => {
+  const css = readFileSync(`${process.cwd()}/src/App.css`, "utf8");
+  const rule = (selector: string) => {
+    const m = new RegExp(`^${selector.replace(/\./g, "\\.")} \\{([^}]*)\\}`, "m").exec(css);
+    expect(m, selector).not.toBeNull();
+    return m![1];
+  };
+  const px = (body: string, prop: string) => {
+    const m = new RegExp(`(?:^|[;\\s])${prop}:\\s*(\\d+)px`).exec(body);
+    expect(m, prop).not.toBeNull();
+    return Number(m![1]);
+  };
+  const no = rule(".diff-no");
+  const sum = px(no, "width") + px(no, "padding-right") + px(rule(".diff-cell.right"), "border-left") + px(rule(".diff-sign"), "width");
+  expect(sum).toBe(SPLIT_CHROME_PX);
+});
+
+test("unified_unchanged: unified rows keep their fixed height with long lines", async () => {
+  unstub = stubLayout();
+  const d = wipDiff();
+  d.hunks[0].lines[2].text = "x".repeat(300);
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  const { container } = wipView();
+  await screen.findByText("new two");
+  const row = rowOf("x".repeat(300));
+  expect(row.style.height).toBe("18px");
+  expect(row.querySelector(".diff-text")).not.toHaveClass("wrap");
+  expect(rowOf("new two").style.top).toBe(`${4 * 18}px`);
+  expect((container.querySelector(".diff-spacer") as HTMLElement).style.height).toBe(`${5 * 18}px`);
+});
+
+test("split keeps the top row in place when a width change re-wraps the rows above it", async () => {
+  const observers: (() => void)[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private cb: () => void) {
+        observers.push(() => this.cb());
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const width = { px: PANE_PX };
+  unstub = stubLayout(width);
+  const d = wipDiff();
+  d.hunks[0].lines = Array.from({ length: 60 }, (_, i) => ({ kind: "Context" as const, old_no: i + 1, new_no: i + 1, text: `${i}:` + "x".repeat(60), no_eol: false }));
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  const { container } = wipView();
+  await screen.findAllByText(/^0:/);
+  fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  const el = container.querySelector(".diff-scroll") as HTMLElement;
+  // 62 characters in 47-character lines: two lines a row. Put row 21 (line 20) at the top, 5 px in.
+  expect(rowOf("20:" + "x".repeat(60)).style.top).toBe(`${18 + 20 * 36}px`);
+  el.scrollTop = 18 + 20 * 36 + 5;
+  fireEvent.scroll(el);
+  // Twice as wide: every row is one line again.
+  width.px = 2 * PANE_PX;
+  act(() => observers.forEach((o) => o()));
+  await waitFor(() => expect(rowOf("20:" + "x".repeat(60)).style.top).toBe(`${18 + 20 * 18}px`));
+  expect(el.scrollTop).toBe(18 + 20 * 18 + 5);
 });
 
 test("initialForce requests the diff with force and reports each load", async () => {

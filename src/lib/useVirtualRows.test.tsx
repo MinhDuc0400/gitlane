@@ -53,3 +53,26 @@ test("empty_list_has_empty_window", () => {
   render(<Probe count={0} />);
   expect(screen.getByTestId("out")).toHaveTextContent("0,-1,0");
 });
+
+function Varied({ offsets }: { offsets: number[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const { first, last, totalHeight } = useVirtualRows({ count: offsets.length - 1, rowHeight: 24, overscan: 1, scrollRef: ref, offsets });
+  return (
+    <div ref={ref} data-testid="scroller">
+      <span data-testid="out">{`${first},${last},${totalHeight}`}</span>
+    </div>
+  );
+}
+
+test("variable_heights_follow_offsets", () => {
+  // Ten rows of 100 px: a 240 px viewport touches rows 0..2, plus 1 overscan.
+  const offsets = Array.from({ length: 11 }, (_, i) => i * 100);
+  render(<Varied offsets={offsets} />);
+  expect(screen.getByTestId("out")).toHaveTextContent("0,3,1000");
+  const el = screen.getByTestId("scroller");
+  el.scrollTop = 450; // row 4 at the top, the viewport ends in row 6
+  act(() => {
+    fireEvent.scroll(el);
+  });
+  expect(screen.getByTestId("out")).toHaveTextContent("3,7,1000");
+});

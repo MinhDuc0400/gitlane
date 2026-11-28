@@ -2,6 +2,7 @@
 
 use crate::env::Env;
 use crate::git_bin::GitBinary;
+use crate::ops::RestorePoint;
 use serde::ser::SerializeStruct;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -43,6 +44,10 @@ pub enum GitError {
     Timeout,
     #[error("Cancelled")]
     Cancelled,
+    /// Cancelled after the op had already moved HEAD (e.g. in a `post-commit` hook):
+    /// `restore` undoes that move.
+    #[error("Cancelled")]
+    CancelledAfterMove { restore: RestorePoint },
 }
 
 impl GitError {
@@ -51,7 +56,7 @@ impl GitError {
             GitError::Spawn(_) => "spawn",
             GitError::Failed { .. } => "failed",
             GitError::Timeout => "timeout",
-            GitError::Cancelled => "cancelled",
+            GitError::Cancelled | GitError::CancelledAfterMove { .. } => "cancelled",
         }
     }
 }

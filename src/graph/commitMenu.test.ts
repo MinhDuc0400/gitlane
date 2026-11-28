@@ -289,3 +289,8 @@ test("rebase onto this commit runs RebaseOnto with the sha and the checked-out b
     ),
   );
 });
+
+test("a reset that changes nothing says so", async () => {
+  find(commitMenu(row, ctx), "Reset main to this commit").items![1].action!();
+  await vi.waitFor(() => expect(ctx.toast).toHaveBeenCalledWith(`Nothing to do: reset to ${sha7}.`));
+});

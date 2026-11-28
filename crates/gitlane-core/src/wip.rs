@@ -60,16 +60,34 @@ pub fn patch_hash(patch: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// `git diff [--cached] <STAGING_DIFF_ARGS> -- <path>`: the raw patch bytes.
+/// `git diff [--cached] <STAGING_DIFF_ARGS> -- <path>`: the raw patch bytes. An untracked
+/// file (unstaged side, not in the index) is diffed as `working_diff` shows it,
+/// `git diff --no-index <STAGING_DIFF_ARGS> -- /dev/null <path>`: a new-file patch.
 pub fn file_patch_bytes(runner: &GitRunner, root: &Path, path: &str, staged: bool) -> Result<Vec<u8>, GitError> {
     check_repo_path(path)?;
+    let untracked = !staged && is_untracked(runner, root, path)?;
     let mut args = vec!["--literal-pathspecs", "diff"];
-    if staged {
+    if untracked {
+        args.push("--no-index");
+    } else if staged {
         args.push("--cached");
     }
     args.extend_from_slice(STAGING_DIFF_ARGS);
-    args.extend_from_slice(&["--", path]);
-    Ok(runner.run(root, &args, Access::Read)?.stdout)
+    args.push("--");
+    if untracked {
+        args.push("/dev/null");
+    }
+    args.push(path);
+    // `--no-index` exits 1 when the files differ.
+    let ok: &[i32] = if untracked { &[1] } else { &[] };
+    let ro = RunOptions { ok_codes: ok, ..RunOptions::default() };
+    Ok(runner.run_with(root, &args, Access::Read, &ro, None)?.stdout)
+}
+
+/// `path` is a file in the working copy that the index does not know.
+fn is_untracked(runner: &GitRunner, root: &Path, path: &str) -> Result<bool, GitError> {
+    let out = runner.run(root, &["--literal-pathspecs", "ls-files", "-z", "--others", "--", path], Access::Read)?.stdout;
+    Ok(out.split(|&b| b == 0).any(|p| p == path.as_bytes()))
 }
 
 pub fn working_diff(
@@ -135,7 +153,7 @@ pub fn working_diff(
     };
     let (diff, raw) = build_file_diff(path, old_path, opts, || run(&["--numstat", "-z"]), || run(&[]))?;
     let hash = match raw {
-        Some(raw) if !opts.ignore_whitespace && !untracked && old_path.is_none() && !diff.binary => {
+        Some(raw) if !opts.ignore_whitespace && old_path.is_none() && !diff.binary => {
             Some(patch_hash(&raw))
         }
         _ => None,
@@ -393,7 +411,10 @@ mod tests {
             body(&d),
             vec![(LineKind::Add, "a".into()), (LineKind::Add, "b".into())]
         );
-        assert_eq!(d.hash, None);
+        // The stale-diff hash is the one hunk and line actions check (same raw bytes).
+        let raw = file_patch_bytes(&runner(), r.path(), "d/u.txt", false).unwrap();
+        assert!(raw.starts_with(b"diff --git a/d/u.txt b/d/u.txt\nnew file mode 100644\n"));
+        assert_eq!(d.hash, Some(patch_hash(&raw)));
         assert_eq!(d.diff.path, "d/u.txt");
     }
 
@@ -977,6 +998,30 @@ mod staging_tests {
         assert_eq!(r.head(), head);
     }
 
+    #[test]
+    fn commit_comment_char_auto_matches_git() {
+        // git decides what is empty; Gitlane adds no check of its own. With `-F` and `auto`,
+        // git picks a comment char the message does not use, so `#123 fix` is kept.
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.git(&["config", "core.commentChar", "auto"]);
+        for cleanup in [None, Some("strip")] {
+            if let Some(c) = cleanup {
+                r.git(&["config", "commit.cleanup", c]);
+            }
+            r.write(&[("f", &format!("{cleanup:?}\n"))]);
+            r.git(&["add", "f"]);
+            let (res, _) = commit_msg(&r, "#123 fix", false);
+            res.unwrap();
+            assert_eq!(r.git(&["log", "-1", "--format=%B"]), "#123 fix\n\n", "{cleanup:?}");
+        }
+        // A blank message is still git's own refusal, verbatim.
+        r.write(&[("f", "blank\n")]);
+        r.git(&["add", "f"]);
+        let msg = commit_msg(&r, "  \n", false).0.unwrap_err().to_string();
+        assert!(msg.contains("Aborting commit due to empty commit message."), "{msg:?}");
+    }
+
     fn commit_msg(r: &TestRepo, msg: &str, amend: bool) -> (Result<(), GitError>, Vec<StreamLine>) {
         let mut lines = Vec::new();
         let res = commit(&rn(), r.path(), msg, amend, &CancelToken::new(), &mut |l| lines.push(l));
@@ -1046,5 +1091,232 @@ mod staging_tests {
         let msg = e.to_string();
         assert!(msg.contains("no changes added to commit"), "{msg:?}");
         assert_eq!(r.head(), head);
+    }
+
+    /// Line actions on added and deleted files, checked against the index real git builds
+    /// from the same choices (`git add -p` with a scripted edit where git allows editing,
+    /// else `git apply --recount` of a hand-written reference patch).
+    mod patch_added_deleted {
+        use super::*;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        const ABCD: &str = "a\nb\nc\nd\n";
+
+        /// Two repos in the same state: one for Gitlane, one for the reference.
+        fn twins(setup: impl Fn(&TestRepo)) -> (TestRepo, TestRepo) {
+            let (a, b) = (TestRepo::new(), TestRepo::new());
+            setup(&a);
+            setup(&b);
+            (a, b)
+        }
+
+        fn git_with(r: &TestRepo, args: &[&str], envs: &[(&str, &str)], stdin: &[u8]) {
+            let mut child = Command::new("git")
+                .args(args)
+                .envs(envs.iter().copied())
+                .current_dir(r.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn git");
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// `git add -p <path>`, answering `e` and replacing the edit buffer with `hunk`.
+        fn add_p_edit(r: &TestRepo, path: &str, hunk: &str) {
+            let want = r.path().join(".git/want.hunk");
+            std::fs::write(&want, hunk).unwrap();
+            let editor = r.path().join(".git/edit.sh");
+            std::fs::write(&editor, format!("#!/bin/sh\ncat '{}' > \"$1\"\n", want.display())).unwrap();
+            std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            git_with(r, &["add", "-p", "--", path], &[("GIT_EDITOR", &editor.to_string_lossy())], b"e\n");
+        }
+
+        /// `git apply <args> --recount -` of a reference patch.
+        fn apply_ref(r: &TestRepo, args: &[&str], patch: &str) {
+            let mut all = vec!["apply"];
+            all.extend_from_slice(args);
+            all.extend_from_slice(&["--recount", "-"]);
+            git_with(r, &all, &[], patch.as_bytes());
+        }
+
+        fn stage_entry(r: &TestRepo, path: &str) -> String {
+            r.git(&["ls-files", "-s", "--", path])
+        }
+
+        fn assert_same_index(ours: &TestRepo, theirs: &TestRepo, path: &str) {
+            assert_eq!(stage_entry(ours, path), stage_entry(theirs, path));
+            assert_eq!(ours.git(&["diff", "--cached", "--", path]), theirs.git(&["diff", "--cached", "--", path]));
+        }
+
+        fn new_file_ita(r: &TestRepo) {
+            r.commit("base", &[("keep", "k\n")]);
+            r.write(&[("n", ABCD)]);
+            r.git(&["add", "-N", "n"]);
+        }
+
+        fn deleted_file(r: &TestRepo) {
+            r.commit("base", &[("f", ABCD)]);
+            std::fs::remove_file(r.path().join("f")).unwrap();
+        }
+
+        #[test]
+        fn add_p_line_on_new_file_matches_git() {
+            let (ours, theirs) = twins(new_file_ita);
+            act(&ours, PatchAction::Stage, "n", 0, Some(&[0, 2])).unwrap();
+            add_p_edit(&theirs, "n", "@@ -0,0 +1,2 @@\n+a\n+c\n");
+            assert_eq!(index(&ours, "n"), b"a\nc\n");
+            assert_same_index(&ours, &theirs, "n");
+            assert_eq!(wt(&ours, "n"), ABCD.as_bytes());
+
+            // An executable new file keeps its mode.
+            let (ours, theirs) = twins(|r| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("n", ABCD)]);
+                std::fs::set_permissions(r.path().join("n"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .unwrap();
+                r.git(&["add", "-N", "n"]);
+            });
+            act(&ours, PatchAction::Stage, "n", 0, Some(&[1, 2])).unwrap();
+            add_p_edit(&theirs, "n", "@@ -0,0 +1,2 @@\n+b\n+c\n");
+            assert!(stage_entry(&ours, "n").starts_with("100755 "), "{}", stage_entry(&ours, "n"));
+            assert_same_index(&ours, &theirs, "n");
+
+            // Discard one line of an intent-to-add file: the reverse cut keeps the other
+            // lines as context, so the header is rewritten as a modification.
+            let (ours, theirs) = twins(new_file_ita);
+            act(&ours, PatchAction::Discard, "n", 0, Some(&[1])).unwrap();
+            apply_ref(&theirs, &["-R"], "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n");
+            assert_eq!(wt(&ours, "n"), b"a\nc\nd\n");
+            assert_eq!(wt(&ours, "n"), wt(&theirs, "n"));
+            assert_same_index(&ours, &theirs, "n");
+        }
+
+        #[test]
+        fn line_on_untracked_file_matches_git() {
+            let untracked_new = |r: &TestRepo| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("d/u", ABCD)]);
+            };
+            let (ours, theirs) = twins(untracked_new);
+            // Lines 2 and 3 of the file (b, c).
+            act(&ours, PatchAction::Stage, "d/u", 0, Some(&[1, 2])).unwrap();
+            theirs.git(&["add", "-N", "d/u"]);
+            add_p_edit(&theirs, "d/u", "@@ -0,0 +1,2 @@\n+b\n+c\n");
+            assert_eq!(index(&ours, "d/u"), b"b\nc\n");
+            assert_same_index(&ours, &theirs, "d/u");
+            assert_eq!(index(&ours, "d/u"), index(&theirs, "d/u"));
+            assert_eq!(wt(&ours, "d/u"), ABCD.as_bytes());
+
+            // The whole hunk of an untracked file stages the whole file.
+            let r = TestRepo::new();
+            untracked_new(&r);
+            act(&r, PatchAction::Stage, "d/u", 0, None).unwrap();
+            assert_eq!(index(&r, "d/u"), ABCD.as_bytes());
+            assert!(unstaged(&r).is_empty() && untracked(&r).is_empty());
+
+            // Discarding lines of an untracked file removes them from the working copy only.
+            let r = TestRepo::new();
+            untracked_new(&r);
+            act(&r, PatchAction::Discard, "d/u", 0, Some(&[3])).unwrap();
+            assert_eq!(wt(&r, "d/u"), b"a\nb\nc\n");
+            assert_eq!(untracked(&r), s(&["d/u"]));
+        }
+
+        #[test]
+        fn stale_hash_on_untracked_file_is_refused() {
+            let r = TestRepo::new();
+            r.commit("base", &[("keep", "k\n")]);
+            r.write(&[("u", ABCD)]);
+            let shown = working_diff(&rn(), r.path(), "u", None, false, true, DiffOptions::default()).unwrap();
+            let h = shown.hash.expect("an untracked file has a hash");
+            r.write(&[("u", "a\nB\nc\nd\n")]);
+            for (action, lines) in [(PatchAction::Stage, Some(&[1u32, 2][..])), (PatchAction::Stage, None), (PatchAction::Discard, None)] {
+                let e = apply_patch_action(&rn(), r.path(), action, "u", 0, lines, &h).unwrap_err();
+                assert_eq!(e.to_string(), STALE_DIFF);
+            }
+            assert!(stage_entry(&r, "u").is_empty(), "nothing staged");
+            assert_eq!(wt(&r, "u"), b"a\nB\nc\nd\n");
+        }
+
+        #[test]
+        fn unstage_line_on_added_file_matches_git() {
+            let added = |r: &TestRepo| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("n", ABCD)]);
+                r.git(&["add", "n"]);
+            };
+            let (ours, theirs) = twins(added);
+            act(&ours, PatchAction::Unstage, "n", 0, Some(&[1])).unwrap();
+            apply_ref(
+                &theirs,
+                &["--cached", "-R"],
+                "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n",
+            );
+            assert_eq!(index(&ours, "n"), b"a\nc\nd\n");
+            assert_same_index(&ours, &theirs, "n");
+        }
+
+        #[test]
+        fn line_on_deleted_file_matches_git() {
+            // Stage the deletion of b and c only.
+            let (ours, theirs) = twins(deleted_file);
+            act(&ours, PatchAction::Stage, "f", 0, Some(&[1, 2])).unwrap();
+            apply_ref(&theirs, &["--cached"], "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,2 @@\n a\n-b\n-c\n d\n");
+            assert_eq!(index(&ours, "f"), b"a\nd\n");
+            assert_same_index(&ours, &theirs, "f");
+            assert!(!ours.path().join("f").exists());
+
+            // Unstage the deletion of b from a staged deletion: the index gets b back.
+            let staged_deletion = |r: &TestRepo| {
+                deleted_file(r);
+                r.git(&["rm", "-q", "--cached", "f"]);
+            };
+            let (ours, theirs) = twins(staged_deletion);
+            act(&ours, PatchAction::Unstage, "f", 0, Some(&[1])).unwrap();
+            apply_ref(
+                &theirs,
+                &["--cached", "-R"],
+                "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-b\n",
+            );
+            assert_eq!(index(&ours, "f"), b"b\n");
+            assert_same_index(&ours, &theirs, "f");
+
+            // Discard the deletion of c: the working copy gets c back.
+            let (ours, theirs) = twins(deleted_file);
+            act(&ours, PatchAction::Discard, "f", 0, Some(&[2])).unwrap();
+            apply_ref(
+                &theirs,
+                &["-R"],
+                "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n",
+            );
+            assert_eq!(wt(&ours, "f"), b"c\n");
+            assert_eq!(wt(&ours, "f"), wt(&theirs, "f"));
+            assert_same_index(&ours, &theirs, "f");
+        }
+
+        #[test]
+        fn hunk_on_new_file_unchanged() {
+            let r = TestRepo::new();
+            new_file_ita(&r);
+            act(&r, PatchAction::Stage, "n", 0, None).unwrap();
+            assert_eq!(index(&r, "n"), ABCD.as_bytes());
+            act(&r, PatchAction::Unstage, "n", 0, None).unwrap();
+            assert!(stage_entry(&r, "n").is_empty(), "unstaging the whole new file leaves it untracked");
+            assert_eq!(untracked(&r), s(&["n"]));
+
+            // Every line selected is the whole file: the deletion is staged.
+            let r = TestRepo::new();
+            deleted_file(&r);
+            act(&r, PatchAction::Stage, "f", 0, Some(&[0, 1, 2, 3])).unwrap();
+            assert!(stage_entry(&r, "f").is_empty());
+            assert_eq!(cached(&r), s(&["f"]));
+        }
     }
 }

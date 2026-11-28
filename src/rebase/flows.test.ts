@@ -189,3 +189,9 @@ test("edit_message_of_only_comment_lines_is_refused", async () => {
   await editMessageFlow(row, ctx);
   expect(ctx.run).toHaveBeenCalledTimes(1);
 });
+
+test("a rebase onto that changes nothing says so", async () => {
+  vi.mocked(ctx.run).mockResolvedValueOnce({ ok: true, result: { message: null, restore: null, open_path: null, skipped: false } });
+  await rebaseOntoFlow("origin/main", ctx);
+  expect(ctx.toast).toHaveBeenCalledWith("Nothing to do: rebase onto origin/main.");
+});

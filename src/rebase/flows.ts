@@ -29,8 +29,8 @@ export async function askAutostash(status: WorkingStatus | null, confirm: Confir
 
 type Ctx = Pick<RewriteCtx, "status" | "run" | "confirm" | "toast">;
 
-async function runRewrite(ctx: Ctx, op: Op, label: string) {
-  const text = noteText(await ctx.run(op, { stream: true, label }));
+async function runRewrite(ctx: Ctx, op: Op, label: string, what?: string) {
+  const text = noteText(await ctx.run(op, { stream: true, label }), what);
   if (text) ctx.toast(text);
 }
 
@@ -78,7 +78,7 @@ export async function moveFlow(row: GraphRow, dir: "MoveUp" | "MoveDown", ctx: R
 export async function rebaseOntoFlow(onto: string, ctx: Ctx): Promise<void> {
   const autostash = await askAutostash(ctx.status, ctx.confirm);
   if (autostash === null) return;
-  await runRewrite(ctx, { kind: "RebaseOnto", onto, autostash, branch: expectedBranch(ctx.status) }, "Rebase onto");
+  await runRewrite(ctx, { kind: "RebaseOnto", onto, autostash, branch: expectedBranch(ctx.status) }, "Rebase onto", `rebase onto ${onto}`);
 }
 
 /** Rebases the first-parent commits after `row` (the base) through the editor. */

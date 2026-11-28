@@ -26,7 +26,7 @@ export function dropMenu(
         action: () =>
           void (async () => {
             const op = { kind: "Merge", name: source.name, branch: `refs/heads/${current}` } as const;
-            const text = noteText(await ctx.run(op, { stream: true, label: "Merge" }));
+            const text = noteText(await ctx.run(op, { stream: true, label: "Merge" }), `merge of ${source.name}`);
             if (text) ctx.toast(text);
           })(),
       },

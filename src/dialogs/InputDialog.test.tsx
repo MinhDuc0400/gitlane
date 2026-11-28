@@ -102,3 +102,27 @@ test("Enter during an IME composition does not submit", async () => {
   fireEvent.keyDown(input(), { key: "Enter" });
   expect((await result)?.name).toBe("viet");
 });
+
+test("dialog_tab_is_trapped", () => {
+  void open({ fields: [{ name: "name", label: "Branch name" }, { name: "start", label: "Start", optional: true }] });
+  fireEvent.change(input(), { target: { value: "a" } });
+  // Tab from the last control returns to the first; Shift+Tab from the first goes to the last.
+  ok().focus();
+  fireEvent.keyDown(ok(), { key: "Tab" });
+  expect(document.activeElement).toBe(input());
+  fireEvent.keyDown(input(), { key: "Tab", shiftKey: true });
+  expect(document.activeElement).toBe(ok());
+  // A disabled OK is skipped: Cancel is then the last control.
+  fireEvent.change(input(), { target: { value: "" } });
+  const cancel = screen.getByRole("button", { name: "Cancel" });
+  cancel.focus();
+  fireEvent.keyDown(cancel, { key: "Tab" });
+  expect(document.activeElement).toBe(input());
+  // Tab between the middle controls is left to the browser.
+  const start = screen.getByLabelText("Start");
+  start.focus();
+  const ev = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+  start.dispatchEvent(ev);
+  expect(ev.defaultPrevented).toBe(false);
+  expect(document.activeElement).toBe(start);
+});

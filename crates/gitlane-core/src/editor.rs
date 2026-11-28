@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub const HELPER_FLAG: &str = "--gitlane-editor";
 
+/// In git's `rebase-merge` dir: the nonce of the Gitlane marker this rebase belongs to.
+pub(crate) const NONCE_FILE: &str = "gitlane-nonce";
+
 const USAGE: &str = "usage: --gitlane-editor sequence <prepared todo> <git todo file>\n       --gitlane-editor message <marker dir> <git message file>";
 
 /// `None` unless `args[1]` is [`HELPER_FLAG`]; otherwise runs the helper and returns its exit code.
@@ -31,10 +34,23 @@ pub fn helper_main(args: &[OsString]) -> Option<i32> {
     })
 }
 
+/// Copies the prepared todo over git's, then ties git's rebase dir to the marker: the
+/// marker's `nonce` (next to the prepared todo) goes to `gitlane-nonce` next to git's todo.
+/// Without a nonce nothing is tied, and the marker is never taken as this rebase's.
 fn sequence(prepared: &Path, target: &Path) -> Result<(), String> {
     std::fs::copy(prepared, target)
-        .map(|_| ())
-        .map_err(|e| format!("cannot copy {} to {}: {e}", prepared.display(), target.display()))
+        .map_err(|e| format!("cannot copy {} to {}: {e}", prepared.display(), target.display()))?;
+    let (Some(marker), Some(rebase_dir)) = (prepared.parent(), target.parent()) else {
+        return Ok(());
+    };
+    let nonce_path = marker.join("nonce");
+    let nonce = match std::fs::read(&nonce_path) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", nonce_path.display())),
+    };
+    let tied = rebase_dir.join(NONCE_FILE);
+    std::fs::write(&tied, nonce).map_err(|e| format!("cannot write {}: {e}", tied.display()))
 }
 
 fn message(marker: &Path, target: &Path) -> Result<(), String> {
@@ -137,6 +153,20 @@ mod tests {
         std::fs::write(&b, "old\n").unwrap();
         assert_eq!(helper_main(&args("sequence", &a, &b)), Some(0));
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "pick abc one\n");
+    }
+
+    #[test]
+    fn sequence_mode_ties_git_rebase_to_the_marker() {
+        let d = tempfile::tempdir().unwrap();
+        let (marker, rm) = (d.path().join("gitlane-rebase"), d.path().join("rebase-merge"));
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::create_dir_all(&rm).unwrap();
+        std::fs::write(marker.join("todo"), "pick abc one\n").unwrap();
+        std::fs::write(marker.join("nonce"), "n-123\n").unwrap();
+        let target = rm.join("git-rebase-todo");
+        assert_eq!(helper_main(&args("sequence", &marker.join("todo"), &target)), Some(0));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "pick abc one\n");
+        assert_eq!(std::fs::read_to_string(rm.join("gitlane-nonce")).unwrap(), "n-123\n");
     }
 
     #[test]

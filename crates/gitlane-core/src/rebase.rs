@@ -2,7 +2,7 @@
 //! `git rebase -i` with the todo and messages supplied by the editor helper.
 
 use crate::diff::check_sha;
-use crate::editor::editor_command;
+use crate::editor::{editor_command, NONCE_FILE};
 use crate::history::{self, short};
 use crate::ops::{head_ref, head_sha, with_restore, OpResult, ResetMode, RestorePoint};
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
@@ -451,14 +451,55 @@ pub struct RebaseRequest {
 /// What a rebase Gitlane started needs after git stops: `<git dir>/gitlane-rebase/` holds
 /// `orig-head`, `branch` (full ref), `label`, `message` (the result text), `refs` (the
 /// branches the rebase is expected to move through `rebase.updateRefs`, with their shas
-/// before it), and for `rebase -i` the `todo` and `msg/<sha>` files the editor helper reads.
+/// before it), `nonce` (this marker's instance id), and for `rebase -i` the `todo` and
+/// `msg/<sha>` files the editor helper reads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Marker {
+    pub(crate) nonce: String,
     pub(crate) orig_head: String,
     pub(crate) branch: String,
     pub(crate) label: String,
     pub(crate) message: String,
     pub(crate) refs: Vec<(String, String)>,
+}
+
+/// A fresh id for one marker: process id, time in nanoseconds and a per-process counter.
+/// Unique enough to tell one rebase from the next; it is not a secret.
+pub(crate) fn new_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The (command, commit) pairs of a todo or `done` file. Assumes the files as git writes them
+/// (`#` comment lines already stripped); comment and blank lines are skipped all the same,
+/// commands normalised from their one-letter forms, lines without a commit (exec, break,
+/// label, reset, merge, update-ref) left out. `fixup -C <sha>`: the flag is skipped.
+fn todo_pairs(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let cmd = match words.next()? {
+                "p" | "pick" => "pick",
+                "r" | "reword" => "reword",
+                "s" | "squash" => "squash",
+                "f" | "fixup" => "fixup",
+                "d" | "drop" => "drop",
+                "e" | "edit" => "edit",
+                "x" | "exec" | "b" | "break" | "l" | "label" | "t" | "reset" | "m" | "merge" | "u"
+                | "update-ref" => return None,
+                other => other,
+            };
+            let sha = words.find(|w| !w.starts_with('-'))?;
+            Some((cmd.to_string(), sha.to_string()))
+        })
+        .collect()
 }
 
 fn io_error(path: &Path, e: std::io::Error) -> GitError {
@@ -479,6 +520,7 @@ impl Marker {
             std::fs::write(&path, text).map_err(|e| io_error(&path, e))
         };
         std::fs::create_dir_all(dir.join("msg")).map_err(|e| io_error(&dir, e))?;
+        put("nonce", &format!("{}\n", self.nonce))?;
         put("orig-head", &format!("{}\n", self.orig_head))?;
         put("branch", &format!("{}\n", self.branch))?;
         put("label", &format!("{}\n", self.label))?;
@@ -507,6 +549,7 @@ impl Marker {
             .filter_map(|l| l.split_once(' ').map(|(sha, name)| (name.to_string(), sha.to_string())))
             .collect();
         Some(Marker {
+            nonce: line("nonce")?,
             orig_head: line("orig-head")?,
             branch: line("branch")?,
             label: line("label")?,
@@ -526,10 +569,31 @@ impl Marker {
         }
     }
 
-    /// The marker belongs to the rebase in progress: same `orig-head`.
+    /// The marker belongs to the rebase in progress: same `orig-head` and, for a marker with
+    /// a todo (`rebase -i`), the same rebase instance (the sequence helper copied this marker's
+    /// nonce into `rebase-merge/gitlane-nonce`, which a terminal rebase never has) and every
+    /// (command, commit) git has run or still has to run is one of the todo's.
+    ///
+    /// A `rebase --onto` marker has no todo and the helper never runs for it, so nothing ties
+    /// git's rebase dir to it: orig-head alone is its check. It carries no messages to misapply.
     pub(crate) fn valid(&self, git_dir: &Path) -> bool {
-        std::fs::read_to_string(git_dir.join("rebase-merge").join("orig-head"))
-            .is_ok_and(|h| h.trim() == self.orig_head)
+        let rm = git_dir.join("rebase-merge");
+        if !std::fs::read_to_string(rm.join("orig-head")).is_ok_and(|h| h.trim() == self.orig_head) {
+            return false;
+        }
+        let Ok(todo) = std::fs::read_to_string(Self::dir(git_dir).join("todo")) else {
+            return true;
+        };
+        if !std::fs::read_to_string(rm.join(NONCE_FILE)).is_ok_and(|n| n.trim() == self.nonce) {
+            return false;
+        }
+        let mine = todo_pairs(&todo);
+        ["done", "git-rebase-todo"].iter().all(|name| {
+            let text = std::fs::read_to_string(rm.join(name)).unwrap_or_default();
+            todo_pairs(&text)
+                .iter()
+                .all(|(cmd, sha)| mine.iter().any(|(c, full)| c == cmd && full.starts_with(sha.as_str())))
+        })
     }
 
     /// The marker of the rebase in progress; a stale or incomplete one is removed.
@@ -737,10 +801,13 @@ fn rewrite(
     let shas: Vec<&str> = plan.commits.iter().map(|c| c.sha.as_str()).collect();
     let targets = update_ref_targets(runner, root, &shas)?;
     let todo = build_todo(&plan.commits, &req.todo, &targets)?;
-    // git drops comment lines from a message; one left empty would stop the rebase.
-    let comment = comment_prefix(runner, root)?;
-    if todo.messages.iter().any(|(_, m)| only_comments(m, &comment)) {
-        return Err(plain_error(EMPTY_MSG));
+    // git drops comment lines from a message (unless `commit.cleanup` keeps them); one left
+    // empty would stop the rebase.
+    if !todo.messages.is_empty() && cleanup_strips_comments(runner, root)? {
+        let comment = comment_prefix(runner, root)?;
+        if todo.messages.iter().any(|(_, m)| only_comments(m, &comment)) {
+            return Err(plain_error(EMPTY_MSG));
+        }
     }
     // git would replace the branch with one empty, parentless commit.
     if plan.base.is_none() && req.todo.iter().all(|i| i.action == RebaseAction::Drop) {
@@ -752,6 +819,7 @@ fn rewrite(
 
     let git_dir = git_dir(runner, root)?;
     let marker = Marker {
+        nonce: new_nonce(),
         orig_head: plan.head.clone(),
         branch: branch_ref,
         label: label.to_string(),
@@ -785,6 +853,16 @@ fn comment_prefix(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
     let text = String::from_utf8_lossy(&out.stdout);
     let value = text.lines().last().and_then(|l| l.split_once(' ')).map(|(_, v)| v).unwrap_or("");
     Ok(if value.is_empty() || value == "auto" { "#".into() } else { value.to_string() })
+}
+
+/// Whether git strips comment lines from an edited message: false for `commit.cleanup`
+/// `verbatim`, `whitespace` and `scissors` (which only cuts at the scissors line), true for
+/// `strip`, `default` or unset.
+fn cleanup_strips_comments(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let out = runner.run_with(root, &["config", "--get", "commit.cleanup"], Access::Read, &ro, None)?;
+    let value = String::from_utf8_lossy(&out.stdout);
+    Ok(!matches!(value.trim(), "verbatim" | "whitespace" | "scissors"))
 }
 
 /// Every non-blank line starts with the comment prefix: git would leave the message empty.
@@ -895,6 +973,7 @@ pub fn rebase_onto(
     let git_dir = git_dir(runner, root)?;
     let shown = display_rev(onto);
     let marker = Marker {
+        nonce: new_nonce(),
         orig_head: head,
         message: format!("Rebased {} onto {shown}.", short_branch(&branch_ref)),
         branch: branch_ref,
@@ -1244,6 +1323,7 @@ mod tests {
         let (r, [a, _b, _c, d]) = linear();
         let gd = r.path().join(".git");
         let m = Marker {
+            nonce: new_nonce(),
             orig_head: a,
             branch: "refs/heads/main".into(),
             label: "interactive rebase".into(),

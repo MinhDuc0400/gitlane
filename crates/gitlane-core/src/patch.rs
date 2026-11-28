@@ -235,9 +235,80 @@ pub fn lines_patch(fp: &FilePatch, hunk: usize, selected: &[u32], dir: Direction
             debug_assert_eq!(l.kind, drop);
         }
     }
-    let cut = RawHunk { old_start: h.old_start, new_start: h.new_start, section: h.section.clone(), lines };
+    let mut cut = RawHunk { old_start: h.old_start, new_start: h.new_start, section: h.section.clone(), lines };
     let mut out = cut_header(fp);
+    // A file created or deleted by the diff that keeps some unchosen lines exists on both
+    // sides of the cut patch, so it is a modification (git refuses a creation that "depends
+    // on old contents" and a deletion that "still has contents"). With no context left it
+    // still creates or deletes the whole file, and the header stays.
+    if cut.lines.iter().any(|l| l.kind == LineKind::Context) && creates_or_deletes(&out) {
+        out = as_modification(&out)?;
+        // `@@ -0,0` / `+0,0`: the empty side is no longer empty. `--recount` fixes only the
+        // counts, so the start is made a real line number here.
+        cut.old_start = cut.old_start.max(1);
+        cut.new_start = cut.new_start.max(1);
+    }
     out.extend(hunk_bytes(&cut));
+    Ok(out)
+}
+
+const DEV_NULL_OLD: &[u8] = b"--- /dev/null";
+const DEV_NULL_NEW: &[u8] = b"+++ /dev/null";
+
+fn header_lines(header: &[u8]) -> impl Iterator<Item = &[u8]> {
+    header.split_inclusive(|&b| b == b'\n')
+}
+
+fn creates_or_deletes(header: &[u8]) -> bool {
+    header_lines(header).any(|l| {
+        let l = l.strip_suffix(b"\n").unwrap_or(l);
+        l == DEV_NULL_OLD || l == DEV_NULL_NEW
+    })
+}
+
+/// `b/<path>` → `a/<path>` (or the reverse), quoted or not, as git writes `---` / `+++` names.
+fn swap_prefix(name: &[u8], from: u8, to: u8) -> Option<Vec<u8>> {
+    let (quote, rest) = match name.strip_prefix(b"\"") {
+        Some(r) => (true, r),
+        None => (false, name),
+    };
+    let rest = rest.strip_prefix(&[from, b'/'])?;
+    let mut out = Vec::with_capacity(name.len());
+    if quote {
+        out.push(b'"');
+    }
+    out.extend_from_slice(&[to, b'/']);
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+/// The header of a creation or deletion rewritten as a modification of the same path, the
+/// way `git add -p` hands a partly chosen addition or deletion to `git apply`: no
+/// `new file mode` / `deleted file mode` line, and `/dev/null` replaced by the path.
+fn as_modification(header: &[u8]) -> Result<Vec<u8>, String> {
+    let name = |marker: &[u8]| {
+        header_lines(header).find_map(|l| l.strip_prefix(marker)).map(|n| n.strip_suffix(b"\n").unwrap_or(n))
+    };
+    let unreadable = || "Unreadable file name in the diff header".to_string();
+    let mut out = Vec::with_capacity(header.len());
+    for l in header_lines(header) {
+        let bare = l.strip_suffix(b"\n").unwrap_or(l);
+        if l.starts_with(b"new file mode ") || l.starts_with(b"deleted file mode ") {
+            continue;
+        } else if bare == DEV_NULL_OLD {
+            let new = name(b"+++ ").ok_or_else(unreadable)?;
+            out.extend_from_slice(b"--- ");
+            out.extend(swap_prefix(new, b'b', b'a').ok_or_else(unreadable)?);
+            out.push(b'\n');
+        } else if bare == DEV_NULL_NEW {
+            let old = name(b"--- ").ok_or_else(unreadable)?;
+            out.extend_from_slice(b"+++ ");
+            out.extend(swap_prefix(old, b'a', b'b').ok_or_else(unreadable)?);
+            out.push(b'\n');
+        } else {
+            out.extend_from_slice(l);
+        }
+    }
     Ok(out)
 }
 
@@ -393,5 +464,55 @@ mod tests {
             );
         }
         assert!(hunk_patch(&fp, 0).is_ok());
+    }
+
+    const NEW_HDR: &[u8] = b"diff --git a/n b/n\nnew file mode 100755\nindex 0000000..1111111\n--- /dev/null\n+++ b/n\n";
+    const DEL_HDR: &[u8] = b"diff --git a/d b/d\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/d\n+++ /dev/null\n";
+
+    #[test]
+    fn new_file_lines_keep_the_new_file_header_forward() {
+        let fp = split_file_patch(&[NEW_HDR, b"@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n"].concat()).unwrap();
+        let out = lines_patch(&fp, 0, &[0, 2], Direction::Forward).unwrap();
+        let want = [NEW_HDR, b"@@ -0,0 +1,2 @@\n+a\n+c\n"].concat();
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&want));
+    }
+
+    #[test]
+    fn new_file_lines_become_a_modification_in_reverse() {
+        let fp = split_file_patch(&[NEW_HDR, b"@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n"].concat()).unwrap();
+        let out = lines_patch(&fp, 0, &[1], Direction::Reverse).unwrap();
+        let want = b"diff --git a/n b/n\nindex 0000000..1111111\n--- a/n\n+++ b/n\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n";
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
+        // All lines: still the whole file.
+        let out = lines_patch(&fp, 0, &[0, 1, 2, 3], Direction::Reverse).unwrap();
+        assert_eq!(out, hunk_patch(&fp, 0).unwrap());
+    }
+
+    #[test]
+    fn deleted_file_lines_become_a_modification_forward() {
+        let fp = split_file_patch(&[DEL_HDR, b"@@ -1,4 +0,0 @@\n-a\n-b\n-c\n-d\n"].concat()).unwrap();
+        let out = lines_patch(&fp, 0, &[1, 2], Direction::Forward).unwrap();
+        let want = b"diff --git a/d b/d\nindex 1111111..0000000\n--- a/d\n+++ b/d\n@@ -1,4 +1,2 @@\n a\n-b\n-c\n d\n";
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
+        let out = lines_patch(&fp, 0, &[0, 1, 2, 3], Direction::Forward).unwrap();
+        assert_eq!(out, hunk_patch(&fp, 0).unwrap());
+        // Reverse keeps the deletion header: only the chosen lines come back.
+        let out = lines_patch(&fp, 0, &[2], Direction::Reverse).unwrap();
+        assert_eq!(out, [DEL_HDR, b"@@ -1 +0,0 @@\n-c\n"].concat());
+    }
+
+    #[test]
+    fn rewritten_header_keeps_quoted_paths() {
+        let hdr: &[u8] = b"diff --git \"a/t\\tq\" \"b/t\\tq\"\ndeleted file mode 100644\nindex 1111111..0000000\n--- \"a/t\\tq\"\n+++ /dev/null\n";
+        let fp = split_file_patch(&[hdr, b"@@ -1,2 +0,0 @@\n-a\n-b\n"].concat()).unwrap();
+        let out = lines_patch(&fp, 0, &[1], Direction::Forward).unwrap();
+        let want = b"diff --git \"a/t\\tq\" \"b/t\\tq\"\nindex 1111111..0000000\n--- \"a/t\\tq\"\n+++ \"b/t\\tq\"\n@@ -1,2 +1 @@\n a\n-b\n";
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
+
+        let hdr: &[u8] = b"diff --git \"a/t\\tq\" \"b/t\\tq\"\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ \"b/t\\tq\"\n";
+        let fp = split_file_patch(&[hdr, b"@@ -0,0 +1,2 @@\n+a\n+b\n"].concat()).unwrap();
+        let out = lines_patch(&fp, 0, &[0], Direction::Reverse).unwrap();
+        let want = b"diff --git \"a/t\\tq\" \"b/t\\tq\"\nindex 0000000..1111111\n--- \"a/t\\tq\"\n+++ \"b/t\\tq\"\n@@ -1 +1,2 @@\n+a\n b\n";
+        assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(want));
     }
 }

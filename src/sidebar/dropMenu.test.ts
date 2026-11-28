@@ -84,3 +84,11 @@ test("a merge with a restore point leaves its toast to the tracked run", async (
   await Promise.resolve();
   expect(toast).not.toHaveBeenCalled();
 });
+
+test("noop_merge_toasts_nothing_to_do", async () => {
+  const { c, run, toast } = ctx();
+  run.mockResolvedValue({ ok: true, result: { message: null, restore: null, open_path: null, skipped: false } });
+  dropMenu(feature, main, "main", c)[0].action!();
+  await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Nothing to do: merge of feature."));
+  expect(toast).toHaveBeenCalledTimes(1);
+});

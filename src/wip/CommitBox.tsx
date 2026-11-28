@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { commitDetails } from "../api";
+import { keyOf, matches } from "../keys/actions";
 
 interface Props {
   root: string;
@@ -64,7 +65,8 @@ export function CommitBox({ root, head, stagedCount, busy, onCommit }: Props) {
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    // ⌘⏎ (the registry's `commit`) runs the button's own submit, so it obeys the same rules.
+    if (matches(e.nativeEvent, keyOf("commit"))) {
       e.preventDefault();
       void submit();
     }

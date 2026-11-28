@@ -148,7 +148,7 @@ test("failed stream op keeps the panel open until closed", async () => {
   });
   await flush();
   expect(hook.result.current.panel).toMatchObject({ running: false, error: "hook failed" });
-  expect(onError).toHaveBeenCalledWith("hook failed");
+  expect(onError).toHaveBeenCalledWith("hook failed", "/repo");
   act(() => {
     vi.advanceTimersByTime(5000);
   });
@@ -185,6 +185,20 @@ test("cancel_calls_opCancel_with_current_id", async () => {
   expect(opCancel).not.toHaveBeenCalled();
 });
 
+test("a cancel after HEAD moved is still a cancel, and carries the restore point", async () => {
+  const restore = { label: "commit", before: "b0", after: "a1", branch: "refs/heads/main", mode: "Soft" as const };
+  runOp.mockRejectedValueOnce({ message: "Cancelled", restore });
+  const { hook, onError } = setup();
+  let out!: Promise<unknown>;
+  act(() => {
+    out = hook.result.current.run({ kind: "Commit", message: "m", amend: false }, { stream: true });
+  });
+  await flush();
+  expect(await out).toEqual({ ok: false, error: "Cancelled", cancelled: true, restore });
+  expect(onError).not.toHaveBeenCalled();
+  expect(hook.result.current.panel).toMatchObject({ running: false, error: "Cancelled" });
+});
+
 test("failure_calls_onError_unless_quiet", async () => {
   runOp.mockRejectedValueOnce("error: pathspec").mockRejectedValueOnce("quiet one");
   const { hook, onError } = setup();
@@ -197,7 +211,7 @@ test("failure_calls_onError_unless_quiet", async () => {
   expect(await a).toEqual({ ok: false, error: "error: pathspec", cancelled: false });
   expect(await b).toEqual({ ok: false, error: "quiet one", cancelled: false });
   expect(onError).toHaveBeenCalledTimes(1);
-  expect(onError).toHaveBeenCalledWith("error: pathspec");
+  expect(onError).toHaveBeenCalledWith("error: pathspec", "/repo");
 });
 
 test("background_bypasses_queue", async () => {
@@ -218,4 +232,182 @@ test("background_bypasses_queue", async () => {
   expect(hook.result.current.panel).toBeNull();
   d.resolve(OK);
   await flush();
+});
+
+function tabs(onError = vi.fn()) {
+  const hook = renderHook(({ root }: { root: string | null }) => useOps(root, onError), {
+    initialProps: { root: "/a" as string | null },
+  });
+  return { hook, onError };
+}
+
+test("queues_are_per_tab", async () => {
+  const slow = deferred<OpResult>();
+  runOp.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(OK);
+  const { hook } = tabs();
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  expect(hook.result.current.busy).toBe(true);
+  hook.rerender({ root: "/b" });
+  // Tab B has its own queue: idle, and its op starts at once although A's is still running.
+  expect(hook.result.current.busy).toBe(false);
+  let b!: Promise<unknown>;
+  act(() => {
+    b = hook.result.current.run({ kind: "UnstageAll" });
+  });
+  await flush();
+  expect(runOp).toHaveBeenCalledTimes(2);
+  expect(runOp.mock.calls[1][0]).toBe("/b");
+  expect(await b).toEqual({ ok: true, result: OK });
+  expect(hook.result.current.busy).toBe(false);
+  hook.rerender({ root: "/a" });
+  expect(hook.result.current.busy).toBe(true);
+  slow.resolve(OK);
+  await flush();
+  expect(hook.result.current.busy).toBe(false);
+});
+
+test("a run keeps the root it was bound to after a tab switch", async () => {
+  const first = deferred<OpResult>();
+  runOp.mockReturnValueOnce(first.promise).mockResolvedValueOnce(OK);
+  const { hook } = tabs();
+  const runA = hook.result.current.run;
+  act(() => {
+    void runA({ kind: "StageAll" });
+  });
+  await flush();
+  hook.rerender({ root: "/b" });
+  act(() => {
+    void runA({ kind: "UnstageAll" });
+  });
+  await flush();
+  // Queued behind A's first op, on A.
+  expect(runOp).toHaveBeenCalledTimes(1);
+  first.resolve(OK);
+  await flush();
+  expect(runOp).toHaveBeenCalledTimes(2);
+  expect(runOp.mock.calls[1][0]).toBe("/a");
+});
+
+test("output_panel_is_per_tab", async () => {
+  runOp.mockReturnValueOnce(new Promise(() => {}));
+  const { hook } = tabs();
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" }, { stream: true, label: "On A" });
+  });
+  await flush();
+  const id = runOp.mock.calls[0][1];
+  output(id, "a1");
+  hook.rerender({ root: "/b" });
+  expect(hook.result.current.panel).toBeNull();
+  // A's op keeps streaming into A's panel while B is shown.
+  output(id, "a2");
+  expect(hook.result.current.panel).toBeNull();
+  hook.rerender({ root: "/a" });
+  expect(hook.result.current.panel).toMatchObject({ label: "On A", running: true });
+  expect(hook.result.current.panel?.lines.map((l) => l.text)).toEqual(["a1", "a2"]);
+});
+
+test("cancel and closePanel act on the active tab only", async () => {
+  runOp.mockReturnValueOnce(new Promise(() => {})).mockRejectedValueOnce("b failed");
+  const { hook } = tabs();
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" }, { stream: true, label: "A" });
+  });
+  await flush();
+  const idA = runOp.mock.calls[0][1];
+  hook.rerender({ root: "/b" });
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" }, { stream: true, label: "B", quietError: true });
+  });
+  await flush();
+  // Nothing runs on B: cancel there does not stop A.
+  act(() => hook.result.current.cancel());
+  expect(opCancel).not.toHaveBeenCalled();
+  act(() => hook.result.current.closePanel());
+  expect(hook.result.current.panel).toBeNull();
+  hook.rerender({ root: "/a" });
+  expect(hook.result.current.panel).toMatchObject({ label: "A" });
+  act(() => hook.result.current.cancel());
+  expect(opCancel).toHaveBeenCalledWith(idA);
+});
+
+test("closing_tab_releases_queue", async () => {
+  const a = deferred<OpResult>();
+  const b = deferred<OpResult>();
+  runOp.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise).mockResolvedValue(OK);
+  const { hook, onError } = tabs();
+  let a1!: Promise<unknown>, a2!: Promise<unknown>, b1!: Promise<unknown>;
+  act(() => {
+    a1 = hook.result.current.run({ kind: "StageAll" }, { stream: true, label: "A" });
+    a2 = hook.result.current.run({ kind: "UnstageAll" });
+  });
+  await flush();
+  const idA = runOp.mock.calls[0][1];
+  hook.rerender({ root: "/b" });
+  act(() => {
+    b1 = hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  const idB = runOp.mock.calls[1][1];
+  act(() => hook.result.current.release("/a"));
+  expect(opCancel).toHaveBeenCalledTimes(1);
+  expect(opCancel).toHaveBeenCalledWith(idA);
+  a.reject("Cancelled");
+  await flush();
+  expect(await a1).toEqual({ ok: false, error: "Cancelled", cancelled: true });
+  // A's queued op is dropped, never run.
+  expect(await a2).toEqual({ ok: false, error: "Cancelled", cancelled: true });
+  expect(runOp).toHaveBeenCalledTimes(2);
+  expect(onError).not.toHaveBeenCalled();
+  // B is untouched.
+  expect(opCancel).not.toHaveBeenCalledWith(idB);
+  expect(hook.result.current.busy).toBe(true);
+  b.resolve(OK);
+  await flush();
+  expect(await b1).toEqual({ ok: true, result: OK });
+  expect(hook.result.current.busy).toBe(false);
+  // A reopened tab starts with an empty queue and no panel.
+  hook.rerender({ root: "/a" });
+  expect(hook.result.current.busy).toBe(false);
+  expect(hook.result.current.panel).toBeNull();
+});
+
+test("onError names the root the failed op ran on", async () => {
+  const a = deferred<OpResult>();
+  runOp.mockReturnValueOnce(a.promise);
+  const { hook, onError } = tabs();
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  hook.rerender({ root: "/b" });
+  a.reject("boom");
+  await flush();
+  expect(onError).toHaveBeenCalledWith("boom", "/a");
+});
+
+test("runningLabel names a root's running op until it ends", async () => {
+  const a = deferred<OpResult>();
+  runOp.mockReturnValueOnce(a.promise).mockReturnValueOnce(new Promise(() => {}));
+  const { hook } = tabs();
+  expect(hook.result.current.runningLabel("/a")).toBeNull();
+  act(() => {
+    void hook.result.current.run({ kind: "Push", force: false }, { stream: true, label: "Push" });
+  });
+  await flush();
+  hook.rerender({ root: "/b" });
+  expect(hook.result.current.runningLabel("/a")).toBe("Push");
+  expect(hook.result.current.runningLabel("/b")).toBeNull();
+  a.resolve(OK);
+  await flush();
+  expect(hook.result.current.runningLabel("/a")).toBeNull();
+  // Without a label the op's kind stands in; a background op is not "running" in the queue.
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  expect(hook.result.current.runningLabel("/b")).toBe("StageAll");
 });

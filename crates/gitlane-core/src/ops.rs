@@ -163,6 +163,8 @@ pub(crate) fn head_sha(runner: &GitRunner, root: &Path) -> Result<String, GitErr
 
 /// Runs `f` and returns a restore point that undoes it with `git reset --<mode> <before>`.
 /// None when HEAD was unborn (there is nothing to go back to) or did not move (nothing to undo).
+/// A cancel that lands after HEAD moved (a slow `post-commit` hook, say) fails with
+/// `GitError::CancelledAfterMove` carrying that restore point.
 pub(crate) fn with_restore(
     runner: &GitRunner,
     root: &Path,
@@ -172,7 +174,18 @@ pub(crate) fn with_restore(
 ) -> Result<OpResult, GitError> {
     let before = head_sha(runner, root)?;
     let branch = head_ref(runner, root)?;
-    f()?;
+    let res = f();
+    if let Err(e) = res {
+        if !matches!(e, GitError::Cancelled) {
+            return Err(e);
+        }
+        return Err(match head_sha(runner, root) {
+            Ok(after) if !before.is_empty() && before != after => {
+                GitError::CancelledAfterMove { restore: RestorePoint { label, before, after, branch, mode } }
+            }
+            _ => e,
+        });
+    }
     let after = head_sha(runner, root)?;
     let restore = (!before.is_empty() && before != after).then_some(RestorePoint { label, before, after, branch, mode });
     Ok(OpResult { restore, ..OpResult::default() })
@@ -222,7 +235,12 @@ fn dispatch(
         Op::Patch { action, path, hunk, lines, hash } => {
             wip::apply_patch_action(runner, root, *action, path, *hunk, lines.as_deref(), hash)?
         }
-        Op::Commit { message, amend: false } => wip::commit(runner, root, message, false, cancel, on_line)?,
+        Op::Commit { message, amend: false } => {
+            // A plain commit offers no undo, except when it was cancelled after HEAD moved.
+            with_restore(runner, root, "commit".into(), ResetMode::Soft, || {
+                wip::commit(runner, root, message, false, cancel, on_line)
+            })?;
+        }
         Op::Commit { message, amend: true } => {
             return with_restore(runner, root, "amend".into(), ResetMode::Soft, || {
                 wip::commit(runner, root, message, true, cancel, on_line)

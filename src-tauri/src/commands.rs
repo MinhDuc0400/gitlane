@@ -6,7 +6,7 @@ use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
 use gitlane_core::git_bin::find_git;
 use gitlane_core::history;
-use gitlane_core::ops::{self, Op, OpClass, OpResult};
+use gitlane_core::ops::{self, Op, OpClass, OpResult, RestorePoint};
 use gitlane_core::rebase::{self, RebasePlan, RewriteInfo};
 use gitlane_core::refs::{self, SidePanelData};
 use gitlane_core::runner::{CancelToken, GitError, GitRunner, StreamLine};
@@ -15,6 +15,7 @@ use gitlane_core::tabs::{save_tabs, SavedTabs};
 use gitlane_core::view::GraphFilter;
 use gitlane_core::wip::{self, WorkingDiff};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -55,6 +56,29 @@ const PREEMPT_POLL: Duration = Duration::from_millis(20);
 /// Whether the `GITLANE_NO_AUTOFETCH` value turns auto-fetch off (only `"1"` does).
 pub fn autofetch_disabled(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+/// A failed `run_op` as the UI receives it: git's error text, or, for an op cancelled after it
+/// had moved HEAD, `{ message: "Cancelled", restore }` so the move can still be undone.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum OpError {
+    Message(String),
+    CancelledAfterMove { message: String, restore: Box<RestorePoint> },
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::Message(m) | OpError::CancelledAfterMove { message: m, .. } => f.write_str(m),
+        }
+    }
+}
+
+impl From<String> for OpError {
+    fn from(m: String) -> Self {
+        OpError::Message(m)
+    }
 }
 
 /// Payload of the `op-output` event: one line of a running op's output.
@@ -154,6 +178,8 @@ impl AppState {
     /// A background fetch never blocks the user: a user's remote op (class Remote or Both)
     /// that finds the lock held by one cancels it and runs once the lock is free (waiting at
     /// most `PREEMPT_WAIT`). The fetch then ends as `"Cancelled"`. Any other `BUSY` stays.
+    ///
+    /// An op cancelled after it moved HEAD fails with `OpError::CancelledAfterMove`.
     pub fn run_op(
         &self,
         runner: &GitRunner,
@@ -161,7 +187,30 @@ impl AppState {
         op_id: u64,
         op: &Op,
         on_line: &mut dyn FnMut(StreamLine),
+    ) -> Result<OpResult, OpError> {
+        let moved = RefCell::new(None);
+        self.run_op_inner(runner, root, op_id, op, on_line, &moved).map_err(|message| match moved.take() {
+            Some(restore) => OpError::CancelledAfterMove { message, restore: Box::new(restore) },
+            None => OpError::Message(message),
+        })
+    }
+
+    /// `run_op` with errors as text; a `CancelledAfterMove`'s restore point goes to `moved`.
+    fn run_op_inner(
+        &self,
+        runner: &GitRunner,
+        root: &Path,
+        op_id: u64,
+        op: &Op,
+        on_line: &mut dyn FnMut(StreamLine),
+        moved: &RefCell<Option<RestorePoint>>,
     ) -> Result<OpResult, String> {
+        let to_text = |e: GitError| {
+            if let GitError::CancelledAfterMove { restore } = &e {
+                *moved.borrow_mut() = Some(restore.clone());
+            }
+            e.to_string()
+        };
         let background = matches!(op, Op::Fetch { background: true });
         let skipped = || OpResult { skipped: true, ..OpResult::default() };
         if background && self.no_autofetch {
@@ -175,7 +224,7 @@ impl AppState {
             let res = self.sessions.write_op(root, &is_open, op.class(), || {
                 // Registered only while it holds the lock, so only then can a user op cancel it.
                 self.background.lock().unwrap().insert(root.to_path_buf(), (op_id, cancel.clone()));
-                ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
+                ops::run_op(runner, root, op, &cancel, on_line).map_err(to_text)
             });
             // After write_op, so the lock (held through its refresh) is free once this is gone.
             let mut bg = self.background.lock().unwrap();
@@ -191,7 +240,7 @@ impl AppState {
         let mut deadline: Option<Instant> = None;
         loop {
             let res = self.sessions.write_op(root, &is_open, op.class(), || {
-                ops::run_op(runner, root, op, &cancel, on_line).map_err(|e| e.to_string())
+                ops::run_op(runner, root, op, &cancel, on_line).map_err(to_text)
             });
             if !preempts || !res.as_ref().is_err_and(|e| e == BUSY) {
                 return res;
@@ -493,14 +542,15 @@ pub async fn run_op(
     root: String,
     op_id: u64,
     op: Op,
-) -> Result<OpResult, String> {
+) -> Result<OpResult, OpError> {
     let st = state.inner().clone();
-    blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         st.run_op(runner()?, Path::new(&root), op_id, &op, &mut |line| {
             let _ = app.emit("op-output", OpOutputEvent::new(&root, op_id, line));
         })
     })
-    .await
+    .await;
+    res.map_err(|e| OpError::Message(e.to_string()))?
 }
 
 #[tauri::command]
@@ -662,12 +712,53 @@ mod tests {
         assert!(!st.cancel_op(8), "unknown id");
         let cancelled_at = std::time::Instant::now();
         assert!(st.cancel_op(7));
-        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        assert_eq!(t.join().unwrap(), Err(OpError::from("Cancelled".to_string())));
         // Not the hook's 30 s: the whole group (hook, sleep) was stopped.
         assert!(cancelled_at.elapsed() < Duration::from_secs(10), "{:?}", cancelled_at.elapsed());
         assert!(st.ops.lock().unwrap().is_empty(), "token not removed");
         assert!(!st.cancel_op(7));
         assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1\n");
+    }
+
+    #[test]
+    fn run_op_cancelled_after_head_moved_hands_back_the_restore_point() {
+        let repo = TestRepo::new();
+        let old = repo.commit("base", &[("a", "1")]);
+        repo.write(&[("a", "2")]);
+        repo.git(&["add", "a"]);
+        let hooks = repo.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), std::slice::from_ref(&root));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = {
+            let (st, root) = (st.clone(), root.clone());
+            std::thread::spawn(move || {
+                let op = Op::Commit { message: "m".into(), amend: false };
+                st.run_op(&test_runner(), &root, 7, &op, &mut |l| {
+                    if matches!(&l, StreamLine::Stdout(s) | StreamLine::Stderr(s) if s == "hook-start") {
+                        let _ = tx.send(());
+                    }
+                })
+            })
+        };
+        rx.recv_timeout(Duration::from_secs(10)).expect("hook never started");
+        assert!(st.cancel_op(7));
+        let err = t.join().unwrap().unwrap_err();
+        let OpError::CancelledAfterMove { message, restore } = &err else { panic!("{err:?}") };
+        assert_eq!(message, "Cancelled");
+        assert_eq!((restore.before.as_str(), restore.after.as_str()), (old.as_str(), repo.head().as_str()));
+        let v = serde_json::to_value(&err).unwrap();
+        assert_eq!(v["message"], "Cancelled");
+        assert_eq!(v["restore"]["before"], old.as_str());
+        // Any other failure still reaches the UI as git's plain text.
+        assert_eq!(serde_json::to_value(OpError::Message("boom".into())).unwrap(), serde_json::json!("boom"));
     }
 
     #[test]
@@ -698,7 +789,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), &[]);
         let res = st.run_op(&test_runner(), &root, 1, &Op::StageAll, &mut |_| {});
-        assert_eq!(res, Err(format!("repository is not open: {}", root.display())));
+        assert_eq!(res, Err(OpError::from(format!("repository is not open: {}", root.display()))));
         assert!(st.ops.lock().unwrap().is_empty());
     }
 
@@ -745,7 +836,7 @@ mod tests {
         assert!(res.skipped);
         // A manual fetch still runs (and fails on the missing remote).
         let e = st.run_op(&test_runner(), &root, 2, &fetch_op(false), &mut |_| {}).unwrap_err();
-        assert!(e.contains("gitlane-test-remote"), "{e}");
+        assert!(e.to_string().contains("gitlane-test-remote"), "{e}");
         // Auto-fetch on: the background fetch runs too.
         let st = state_with(dir.path(), std::slice::from_ref(&root), false);
         assert!(st.run_op(&test_runner(), &root, 3, &fetch_op(true), &mut |_| {}).is_err());
@@ -776,9 +867,9 @@ mod tests {
         let res = st.run_op(&test_runner(), &root, 2, &fetch_op(true), &mut |_| {}).unwrap();
         assert!(res.skipped);
         let e = st.run_op(&test_runner(), &root, 3, &fetch_op(false), &mut |_| {}).unwrap_err();
-        assert_eq!(e, BUSY);
+        assert_eq!(e, OpError::from(BUSY.to_string()));
         assert!(st.cancel_op(1));
-        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        assert_eq!(t.join().unwrap(), Err(OpError::from("Cancelled".to_string())));
     }
 
     #[test]
@@ -811,7 +902,7 @@ mod tests {
         assert_eq!(res.unwrap().message.as_deref(), Some("Pushed main"));
         assert_eq!(origin.git(&["rev-parse", "refs/heads/main"]).trim(), repo.head());
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        assert_eq!(t.join().unwrap(), Err(OpError::from("Cancelled".to_string())));
         assert!(st.background.lock().unwrap().is_empty(), "background registration not removed");
     }
 
@@ -837,9 +928,9 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10)).expect("fetch did not start");
         let started = std::time::Instant::now();
         let e = st.run_op(&test_runner(), &root, 2, &Op::Pull { mode: gitlane_core::remote::PullMode::Default }, &mut |_| {});
-        assert_eq!(e, Err(BUSY.to_string()));
+        assert_eq!(e, Err(OpError::from(BUSY.to_string())));
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         assert!(st.cancel_op(1));
-        assert_eq!(t.join().unwrap(), Err("Cancelled".to_string()));
+        assert_eq!(t.join().unwrap(), Err(OpError::from("Cancelled".to_string())));
     }
 }
