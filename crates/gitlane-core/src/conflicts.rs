@@ -1,6 +1,7 @@
 //! Conflicted files during a merge, rebase, cherry-pick or revert, read from index stages.
 
 use crate::runner::{Access, GitError, GitRunner};
+use crate::wip::plain_error;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,6 +30,28 @@ pub struct ConflictFile {
     pub kind: ConflictKind,
     /// True only for a both-modified conflict whose ours and theirs blobs are NUL-free UTF-8.
     pub text: bool,
+}
+
+pub const REMAINING_MARKERS: &str = "The file still has conflict markers; nothing was changed.";
+/// Contains `{path}`; use [`not_conflicted`].
+pub const NOT_CONFLICTED: &str = "{path} is not in conflict.";
+pub const NOT_TEXT: &str = "This conflict is not a text conflict; pick a side instead.";
+
+/// `NOT_CONFLICTED` for `path`.
+pub fn not_conflicted(path: &str) -> String {
+    NOT_CONFLICTED.replace("{path}", path)
+}
+
+/// A text conflict as the editor opens it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ConflictDoc {
+    pub file: ConflictFile,
+    /// Stage 2 text.
+    pub ours: String,
+    /// Stage 3 text.
+    pub theirs: String,
+    /// The working-tree file, byte-exact, with whatever markers or hand edits it holds.
+    pub output: String,
 }
 
 const GITLINK_MODE: &str = "160000";
@@ -71,6 +94,56 @@ pub fn conflict_files(runner: &GitRunner, root: &Path) -> Result<Vec<ConflictFil
         files.push(ConflictFile { path, kind, text });
     }
     Ok(files)
+}
+
+/// True when any line (split on `\n`, trailing `\r` removed) starts with `<<<<<<<` or
+/// `>>>>>>>` followed by end of line or a space. `=======` and `|||||||` alone are not markers.
+pub fn has_leftover_markers(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        ["<<<<<<<", ">>>>>>>"].iter().any(|m| {
+            line.strip_prefix(m).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+    })
+}
+
+/// The editor document for a text conflict at `path`.
+pub fn conflict_doc(runner: &GitRunner, root: &Path, path: &str) -> Result<ConflictDoc, GitError> {
+    let file = find_conflict(runner, root, path)?;
+    if !file.text {
+        return Err(plain_error(NOT_TEXT));
+    }
+    let ours = stage_text(runner, root, 2, path)?;
+    let theirs = stage_text(runner, root, 3, path)?;
+    let output = std::fs::read_to_string(root.join(path))
+        .map_err(|e| plain_error(format!("Could not read {path}: {e}")))?;
+    Ok(ConflictDoc { file, ours, theirs, output })
+}
+
+/// Write `content` to `path` and stage it, marking the conflict resolved.
+/// Refuses, writing nothing, while `content` still has conflict markers.
+pub fn write_resolution(runner: &GitRunner, root: &Path, path: &str, content: &str) -> Result<(), GitError> {
+    find_conflict(runner, root, path)?;
+    if has_leftover_markers(content) {
+        return Err(plain_error(REMAINING_MARKERS));
+    }
+    std::fs::write(root.join(path), content.as_bytes())
+        .map_err(|e| plain_error(format!("Could not write {path}: {e}")))?;
+    runner.run(root, &["--literal-pathspecs", "add", "--", path], Access::Write)?;
+    Ok(())
+}
+
+fn find_conflict(runner: &GitRunner, root: &Path, path: &str) -> Result<ConflictFile, GitError> {
+    conflict_files(runner, root)?
+        .into_iter()
+        .find(|f| f.path == path)
+        .ok_or_else(|| plain_error(not_conflicted(path)))
+}
+
+/// Stage `n` of `path` as UTF-8 (only called for files `conflict_files` marked as text).
+fn stage_text(runner: &GitRunner, root: &Path, n: u8, path: &str) -> Result<String, GitError> {
+    let out = runner.run(root, &["show", &format!(":{n}:{path}")], Access::Read)?;
+    String::from_utf8(out.stdout).map_err(|_| plain_error(NOT_TEXT))
 }
 
 fn kind_of(st: &Stages) -> ConflictKind {
@@ -202,6 +275,107 @@ mod tests {
                 cf("plain.txt", ConflictKind::BothModified, true),
             ]
         );
+    }
+
+    /// A both-modified conflict on `path` from a real merge of `other` into `main`.
+    fn conflicted(path: &str, base: &str, ours: &str, theirs: &str) -> TestRepo {
+        let repo = TestRepo::new();
+        repo.commit("base", &[(path, base)]);
+        repo.branch("other");
+        repo.commit("ours", &[(path, ours)]);
+        repo.checkout("other");
+        repo.commit("theirs", &[(path, theirs)]);
+        repo.checkout("main");
+        assert!(repo.try_git(&["merge", "other"]).is_err(), "merge should conflict");
+        repo
+    }
+
+    fn unmerged(repo: &TestRepo) -> String {
+        repo.git(&["ls-files", "-u"])
+    }
+
+    #[test]
+    fn editor_source_is_working_file() {
+        let mid = "m1\nm2\nm3\nm4\nm5\n";
+        let (base, ours, theirs) =
+            (format!("a\n{mid}z\n"), format!("A\n{mid}Z1\n"), format!("B\n{mid}Z2\n"));
+        let repo = conflicted("f.txt", &base, &ours, &theirs);
+        let on_disk = std::fs::read_to_string(repo.path().join("f.txt")).unwrap();
+        assert_eq!(on_disk.matches("<<<<<<<").count(), 2, "two marker blocks: {on_disk}");
+        // The user resolves the first block by hand before opening Gitlane.
+        let start = on_disk.find("<<<<<<<").unwrap();
+        let end = on_disk.find(">>>>>>> other\n").unwrap() + ">>>>>>> other\n".len();
+        let edited = format!("{}A\n{}", &on_disk[..start], &on_disk[end..]);
+        repo.write(&[("f.txt", &edited)]);
+
+        let doc = conflict_doc(&rn(), repo.path(), "f.txt").unwrap();
+        assert_eq!(doc.file, cf("f.txt", ConflictKind::BothModified, true));
+        assert_eq!(doc.output, edited);
+        assert_eq!(doc.ours, ours);
+        assert_eq!(doc.theirs, theirs);
+    }
+
+    #[test]
+    fn resolve_keeps_crlf_and_no_final_newline() {
+        let repo = conflicted("w.txt", "a\r\nb\r\nc", "A\r\nb\r\nc", "X\r\nb\r\nc");
+        let resolved: &[u8] = b"A\r\nb\r\nX";
+        repo.write_bytes("w.txt", resolved);
+
+        let doc = conflict_doc(&rn(), repo.path(), "w.txt").unwrap();
+        assert_eq!(doc.output.as_bytes(), resolved);
+        write_resolution(&rn(), repo.path(), "w.txt", &doc.output).unwrap();
+
+        assert_eq!(std::fs::read(repo.path().join("w.txt")).unwrap(), resolved);
+        let want = blob(&repo, resolved);
+        let staged = repo.git(&["ls-files", "-s", "--", "w.txt"]);
+        assert_eq!(staged, format!("100644 {want} 0\tw.txt\n"));
+        assert_eq!(unmerged(&repo), "");
+    }
+
+    #[test]
+    fn markdown_underline_is_not_a_marker() {
+        assert!(!has_leftover_markers("Title\n=======\n"));
+        assert!(!has_leftover_markers("|||||||\r\n"));
+        assert!(!has_leftover_markers("<<<<<<<<< eight\n>>>>>>>x\n"));
+        assert!(has_leftover_markers("a\n<<<<<<< HEAD\r\nb\n"));
+        assert!(has_leftover_markers(">>>>>>>\r\n"));
+        assert!(has_leftover_markers("x\n>>>>>>>"));
+
+        let repo = conflicted("t.md", "base\n", "ours\n", "theirs\n");
+        write_resolution(&rn(), repo.path(), "t.md", "Title\n=======\n").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.path().join("t.md")).unwrap(), "Title\n=======\n");
+        assert_eq!(unmerged(&repo), "");
+    }
+
+    #[test]
+    fn leftover_marker_refused_and_nothing_written() {
+        let repo = conflicted("f.txt", "base\n", "ours\n", "theirs\n");
+        let before = std::fs::read(repo.path().join("f.txt")).unwrap();
+        let err = write_resolution(&rn(), repo.path(), "f.txt", "ok\n<<<<<<< HEAD\nours\n").unwrap_err();
+        assert_eq!(err.to_string(), REMAINING_MARKERS);
+        assert_eq!(std::fs::read(repo.path().join("f.txt")).unwrap(), before);
+        assert!(unmerged(&repo).contains("\tf.txt"), "still unmerged");
+    }
+
+    #[test]
+    fn not_text_and_not_conflicted_errors() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("f", "clean\n")]);
+        let base = blob(&repo, b"base\n");
+        let nul = blob(&repo, b"has\0nul\n");
+        let theirs = blob(&repo, b"theirs\n");
+        index_info(
+            &repo,
+            &format!("100644 {base} 1\tbin.dat\n100644 {nul} 2\tbin.dat\n100644 {theirs} 3\tbin.dat\n"),
+        );
+
+        let err = conflict_doc(&rn(), repo.path(), "bin.dat").unwrap_err();
+        assert_eq!(err.to_string(), NOT_TEXT);
+        let err = write_resolution(&rn(), repo.path(), "f", "x\n").unwrap_err();
+        assert_eq!(err.to_string(), "f is not in conflict.");
+        let err = conflict_doc(&rn(), repo.path(), "f").unwrap_err();
+        assert_eq!(err.to_string(), "f is not in conflict.");
+        assert_eq!(std::fs::read_to_string(repo.path().join("f")).unwrap(), "clean\n");
     }
 
     #[test]
