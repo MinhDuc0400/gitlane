@@ -34,20 +34,27 @@ export function toSplitRows(hunks: Hunk[]): SplitRow[] {
 const NO_EOL_NOTE = " ⏎ no newline at end of file";
 
 /**
- * True for characters a monospace font draws two columns wide: Hangul Jamo, CJK (radicals to
- * Yi, Hangul syllables, compatibility ideographs and forms, the supplementary ideograph planes),
- * the full-width forms block, and emoji. Combining marks and zero-width joiners are left at one
- * column: that over-counts, which costs spare space, never clipped code.
+ * True for characters a monospace font draws two columns wide (or wider than one): Devanagari
+ * (its fallback font is about 9.2 px against 7.2 px), Hangul Jamo, CJK (radicals to Yi, Hangul
+ * syllables, compatibility ideographs and forms, the supplementary ideograph planes), the
+ * full-width forms block, and emoji, including those in Miscellaneous Technical (⌛ ⏩),
+ * Miscellaneous Symbols and Arrows (⭐ ⬛ ⭕) and U+1F000-1F2FF (🀄 🃏 🆎 🈁). Whole blocks are
+ * counted rather than single characters: an over-count costs spare space, never clipped code.
+ * Combining marks and zero-width joiners are left at one column for the same reason.
  */
 function isWide(cp: number): boolean {
   return (
+    (cp >= 0x0900 && cp <= 0x097f) ||
     (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2300 && cp <= 0x23ff) ||
     (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x2b00 && cp <= 0x2bff) ||
     (cp >= 0x2e80 && cp <= 0xa4cf) ||
     (cp >= 0xac00 && cp <= 0xd7a3) ||
     (cp >= 0xf900 && cp <= 0xfaff) ||
     (cp >= 0xfe30 && cp <= 0xfe4f) ||
     (cp >= 0xff00 && cp <= 0xffef) ||
+    (cp >= 0x1f000 && cp <= 0x1f2ff) ||
     (cp >= 0x1f300 && cp <= 0x1faff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );

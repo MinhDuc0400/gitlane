@@ -8,7 +8,8 @@ vi.mock("../dialogs/confirm", () => ({ confirmAction: vi.fn() }));
 import * as api from "../api";
 import { confirmAction } from "../dialogs/confirm";
 import type { OpOutcome } from "../ops/useOps";
-import { DiffView, type DiffSource } from "./DiffView";
+import { readFileSync } from "node:fs";
+import { DiffView, SPLIT_CHROME_PX, type DiffSource } from "./DiffView";
 import { splitRowHeight } from "./split";
 
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
@@ -433,6 +434,10 @@ test("split_wide_characters_count_two_columns", () => {
   expect(splitRowHeight(row("Ａ".repeat(30)), 30, 18)).toBe(2 * 18);
   expect(splitRowHeight(row("🎉".repeat(30)), 30, 18)).toBe(2 * 18);
   expect(splitRowHeight(row("☀".repeat(30)), 30, 18)).toBe(2 * 18);
+  // Emoji outside the main emoji blocks: ⭐ ⬛ ⭕ ⌛ ⏩ 🀄 🃏 🈁 🆎.
+  for (const ch of ["⭐", "⬛", "⭕", "⌛", "⏩", "🀄", "🃏", "🈁", "🆎"]) expect(splitRowHeight(row(ch.repeat(30)), 30, 18)).toBe(2 * 18);
+  // Devanagari falls back to a font about 9.2 px wide against 7.2 px: count it as two columns.
+  expect(splitRowHeight(row("क".repeat(30)), 30, 18)).toBe(2 * 18);
   // Combining marks and zero-width joiners keep their one column (an over-count, never a clip).
   expect(splitRowHeight(row("e\u0301".repeat(15)), 30, 18)).toBe(18);
 });
@@ -445,6 +450,25 @@ test("split_tab_on_a_wrapped_line_adds_a_line", () => {
   expect(splitRowHeight(row("x".repeat(COLS) + "\t"), COLS, 18)).toBe(3 * 18);
   // A tab on a line that does not wrap changes nothing.
   expect(splitRowHeight(row("\tx"), COLS, 18)).toBe(18);
+});
+
+// The chrome constant mirrors App.css by hand; this ties it to the CSS text. (Read from disk:
+// Vitest empties `?raw` CSS imports.)
+test("split_chrome_matches_css: SPLIT_CHROME_PX is .diff-no width + padding-right + divider + .diff-sign width", () => {
+  const css = readFileSync(`${process.cwd()}/src/App.css`, "utf8");
+  const rule = (selector: string) => {
+    const m = new RegExp(`^${selector.replace(/\./g, "\\.")} \\{([^}]*)\\}`, "m").exec(css);
+    expect(m, selector).not.toBeNull();
+    return m![1];
+  };
+  const px = (body: string, prop: string) => {
+    const m = new RegExp(`(?:^|[;\\s])${prop}:\\s*(\\d+)px`).exec(body);
+    expect(m, prop).not.toBeNull();
+    return Number(m![1]);
+  };
+  const no = rule(".diff-no");
+  const sum = px(no, "width") + px(no, "padding-right") + px(rule(".diff-cell.right"), "border-left") + px(rule(".diff-sign"), "width");
+  expect(sum).toBe(SPLIT_CHROME_PX);
 });
 
 test("unified_unchanged: unified rows keep their fixed height with long lines", async () => {

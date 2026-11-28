@@ -39,9 +39,9 @@ const NO_EOL_HUNK = "This hunk changes the end of the file; stage the whole hunk
 /**
  * Pixels of a split half that are not code, matching App.css (content-box sizing): the line
  * number `.diff-no` (48 width + 8 right padding), the right cell's divider `border-left` (1)
- * and the sign `.diff-sign` (14).
+ * and the sign `.diff-sign` (14). `split_chrome_matches_css` checks it against App.css.
  */
-const SPLIT_CHROME_PX = 48 + 8 + 1 + 14;
+export const SPLIT_CHROME_PX = 48 + 8 + 1 + 14;
 /** Characters in the probe that measures the monospace character width. */
 const PROBE_CHARS = 64;
 
