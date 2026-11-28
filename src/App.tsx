@@ -172,7 +172,12 @@ export default function App() {
   const trackedRun = useCallback<RunOp>(
     async (op, opts) => {
       const out = await rawRun(op, opts);
-      if (!out.ok) return out;
+      if (!out.ok) {
+        // Cancelled after HEAD moved: the move can still be undone from the commit menu.
+        const restore = out.restore;
+        if (restore && root !== null) setRestorePoints((m) => ({ ...m, [root]: restore }));
+        return out;
+      }
       const { restore, open_path } = out.result;
       if (restore && root !== null && op.kind !== "Restore") {
         setRestorePoints((m) => ({ ...m, [root]: restore }));

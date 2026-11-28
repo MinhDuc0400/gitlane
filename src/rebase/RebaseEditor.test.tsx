@@ -162,3 +162,13 @@ test("a Reword's typed text does not carry into the combined box when a squash j
   expect(screen.queryByLabelText("Message")).toBeNull();
   expect(box("Combined message").value).toBe("A msg\n\nB msg");
 });
+
+test("dialog_tab_is_trapped", () => {
+  void open();
+  // The first row still takes focus on open.
+  expect(document.activeElement).toBe(items()[0]);
+  fireEvent.keyDown(items()[0], { key: "Tab", shiftKey: true });
+  expect(document.activeElement).toBe(start());
+  fireEvent.keyDown(start(), { key: "Tab" });
+  expect(document.activeElement).toBe(items()[0]);
+});

@@ -27,3 +27,7 @@ required-features = ["testutil"]
 [[test]]
 name = "conflicts"
 required-features = ["testutil"]
+
+[[test]]
+name = "restore"
+required-features = ["testutil"]

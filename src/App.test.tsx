@@ -572,6 +572,23 @@ test("a result with a restore point toasts an action that runs Restore { point }
   expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point });
 });
 
+test("an op cancelled after HEAD moved stores its restore point, with no error banner", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  vi.mocked(api.runOp).mockReset().mockRejectedValueOnce({ message: "Cancelled", restore: point });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  // The panel says "Cancelled"; there is no error banner.
+  expect(screen.getAllByRole("alert").map((a) => a.className)).toEqual(["op-panel-error"]);
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+});
+
 test("a rewrite flow's message and its restore point share one toast", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
   const point = { label: "move commit", before: "b1", after: "a1", branch: "refs/heads/main", mode: "Keep" as const };

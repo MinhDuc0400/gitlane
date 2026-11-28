@@ -84,6 +84,26 @@ test("Stage on a row stages that path; Stage all stages everything", () => {
   expect(run).toHaveBeenCalledWith({ kind: "StageAll" });
 });
 
+test("stage_button_reachable_by_keyboard", () => {
+  panel(status({ unstaged: [file("src/a.ts"), file("b")], staged: [file("c")] }));
+  const stage = screen.getByRole("button", { name: "Stage src/a.ts" });
+  const row = stage.closest(".wip-row") as HTMLElement;
+  // The row is in the tab order, and so is its Stage button (not taken out of it).
+  expect(row.tabIndex).toBe(0);
+  expect(stage.tabIndex).toBe(0);
+  row.focus();
+  fireEvent.keyDown(row, { key: "Enter" });
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenLastCalledWith({ kind: "StageFiles", paths: ["src/a.ts"] });
+  // Enter on the button itself stages once (the browser clicks it; the row does not repeat it).
+  fireEvent.keyDown(stage, { key: "Enter" });
+  expect(run).toHaveBeenCalledTimes(1);
+  // On a staged row, Enter runs its action: Unstage.
+  const staged = screen.getByRole("button", { name: "Unstage c" }).closest(".wip-row") as HTMLElement;
+  fireEvent.keyDown(staged, { key: "Enter" });
+  expect(run).toHaveBeenLastCalledWith({ kind: "UnstageFiles", paths: ["c"] });
+});
+
 test("Unstage and Unstage all", () => {
   panel(status({ staged: [file("a.ts")] }));
   fireEvent.click(screen.getByRole("button", { name: "Unstage a.ts" }));

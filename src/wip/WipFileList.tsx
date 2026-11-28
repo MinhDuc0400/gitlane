@@ -29,7 +29,10 @@ interface Props {
   onContext: (file: WipFile) => void;
 }
 
-/** One section's files; only the visible rows are in the DOM (a working copy can have 10,000). */
+/**
+ * One section's files; only the visible rows are in the DOM (a working copy can have 10,000).
+ * Enter on a focused row runs its action (Stage / Unstage), or opens it when it has none.
+ */
 export function WipFileList({ files, kind, selectedPath, onOpen, onAction, actionLabel, onContext }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const { first, last, totalHeight } = useVirtualRows({
@@ -48,7 +51,16 @@ export function WipFileList({ files, kind, selectedPath, onOpen, onAction, actio
         className={`wip-row${f.path === selectedPath ? " selected" : ""}`}
         style={{ top: i * ROW_HEIGHT, height: ROW_HEIGHT }}
         title={f.path}
+        // Focusable, so the hover button shows (focus-within) and is next in the tab order.
+        tabIndex={0}
         onClick={() => onOpen(f)}
+        onKeyDown={(e) => {
+          // Only the row's own Enter: on the button, the browser's click already ran the action.
+          if (e.key !== "Enter" || e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          if (onAction) onAction(f);
+          else onOpen(f);
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           onContext(f);

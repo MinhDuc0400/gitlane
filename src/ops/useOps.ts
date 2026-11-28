@@ -1,15 +1,18 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { opCancel, runOp } from "../api";
-import type { Op, OpOutputEvent, OpResult } from "../types";
+import type { Op, OpOutputEvent, OpResult, RestorePoint } from "../types";
 
 /**
  * How an op ended. `cancelled` is true exactly when the error is `"Cancelled"`, the Display of
  * the backend's `GitError::Cancelled` (an op stopped through `cancel()`); callers can rely on
  * it to skip reporting a failure the user asked for (`useOps` itself never passes a cancel
- * to `onError`).
+ * to `onError`). `restore` is set on a cancel that landed after the op had moved HEAD (the
+ * backend's `CancelledAfterMove`): it undoes that move.
  */
-export type OpOutcome = { ok: true; result: OpResult } | { ok: false; error: string; cancelled: boolean };
+export type OpOutcome =
+  | { ok: true; result: OpResult }
+  | { ok: false; error: string; cancelled: boolean; restore?: RestorePoint };
 
 export interface RunOpts {
   /** Show the output panel (titled `label`) with the op's streamed output. */
@@ -53,6 +56,12 @@ const CANCELLED = "Cancelled";
 let nextOpId = 0;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+
+/** The backend's `OpError::CancelledAfterMove`: `{ message: "Cancelled", restore }`. */
+const cancelledAfterMove = (e: unknown): RestorePoint | null =>
+  typeof e === "object" && e !== null && !(e instanceof Error) && "restore" in e && "message" in e && e.message === CANCELLED
+    ? (e.restore as RestorePoint)
+    : null;
 
 /** One repo's ops: its queue, the op it is running, and its output panel. */
 interface Lane {
@@ -162,7 +171,8 @@ export function useOps(root: string | null, onError: (message: string) => void) 
           }
           return { ok: true, result };
         } catch (e) {
-          const error = message(e);
+          const restore = cancelledAfterMove(e);
+          const error = restore ? CANCELLED : message(e);
           const cancelled = error === CANCELLED;
           if (mine()) {
             lane.panel = lane.panel && { ...lane.panel, running: false, error };
@@ -170,7 +180,7 @@ export function useOps(root: string | null, onError: (message: string) => void) 
           }
           // A cancel is what the user asked for: the panel says "Cancelled", no banner.
           if (!cancelled && !opts.quietError) onErrorRef.current(error);
-          return { ok: false, error, cancelled };
+          return restore ? { ok: false, error, cancelled, restore } : { ok: false, error, cancelled };
         } finally {
           if (lane.running === id) lane.running = null;
         }

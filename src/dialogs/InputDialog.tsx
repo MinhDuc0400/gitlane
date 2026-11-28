@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { trapTab } from "./focusTrap";
 
 export interface PromptField {
   name: string;
@@ -24,6 +25,7 @@ function InputDialog({ spec, onDone }: { spec: PromptSpec; onDone: (v: PromptVal
   );
   const [checked, setChecked] = useState(spec.checkbox?.initial ?? false);
   const first = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
+  const form = useRef<HTMLFormElement>(null);
   useEffect(() => {
     first.current?.focus();
     first.current?.select();
@@ -40,6 +42,7 @@ function InputDialog({ spec, onDone }: { spec: PromptSpec; onDone: (v: PromptVal
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onDone(null)}>
       <form
+        ref={form}
         className="modal"
         role="dialog"
         aria-modal="true"
@@ -49,6 +52,7 @@ function InputDialog({ spec, onDone }: { spec: PromptSpec; onDone: (v: PromptVal
           submit();
         }}
         onKeyDown={(e) => {
+          trapTab(e, form.current);
           if (e.key === "Escape") {
             e.preventDefault();
             onDone(null);

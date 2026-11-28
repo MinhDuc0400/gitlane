@@ -185,6 +185,20 @@ test("cancel_calls_opCancel_with_current_id", async () => {
   expect(opCancel).not.toHaveBeenCalled();
 });
 
+test("a cancel after HEAD moved is still a cancel, and carries the restore point", async () => {
+  const restore = { label: "commit", before: "b0", after: "a1", branch: "refs/heads/main", mode: "Soft" as const };
+  runOp.mockRejectedValueOnce({ message: "Cancelled", restore });
+  const { hook, onError } = setup();
+  let out!: Promise<unknown>;
+  act(() => {
+    out = hook.result.current.run({ kind: "Commit", message: "m", amend: false }, { stream: true });
+  });
+  await flush();
+  expect(await out).toEqual({ ok: false, error: "Cancelled", cancelled: true, restore });
+  expect(onError).not.toHaveBeenCalled();
+  expect(hook.result.current.panel).toMatchObject({ running: false, error: "Cancelled" });
+});
+
 test("failure_calls_onError_unless_quiet", async () => {
   runOp.mockRejectedValueOnce("error: pathspec").mockRejectedValueOnce("quiet one");
   const { hook, onError } = setup();

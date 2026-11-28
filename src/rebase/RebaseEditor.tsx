@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { trapTab } from "../dialogs/focusTrap";
 import type { RebaseAction, RebasePlan, TodoItem } from "../types";
 import { groupMessage, hasSquash, initialRows, moveRow, problem, reconcile, toTodo, type EditorRow } from "./todo";
 import "./rebase.css";
@@ -56,6 +57,7 @@ function RebaseEditor({ plan, onDone }: { plan: RebasePlan; onDone: (todo: TodoI
         aria-modal="true"
         aria-label={`Interactive rebase of ${plan.branch}`}
         onKeyDown={(e) => {
+          trapTab(e, dialog.current);
           if (e.key === "Escape" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             onDone(null);
