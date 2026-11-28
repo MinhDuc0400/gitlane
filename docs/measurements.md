@@ -277,7 +277,7 @@ Run on a **throwaway clone** of team-repo with a local bare remote, set up as in
 Memory is measured here by the owner, not automated (builder call 9).
 
 Conflict editor
-- [ ] Merge a branch that conflicts: the banner shows the merge and the conflict list shows the file. Open it: three panes (ours, output, theirs). Put the cursor in a block and use Take ours, Take theirs and Take both; Previous / Next move between blocks. Mark resolved stages the file (it leaves the list). Continue from the banner makes the merge commit.
+- [ ] Merge a branch that conflicts: the banner shows the merge and the conflict list shows the file. Open it: three panes (Ours | Theirs | Output). Put the cursor in a block and use Take ours, Take theirs and Take both; Previous / Next move between blocks. Mark resolved stages the file (it leaves the list). Continue from the banner makes the merge commit.
 - [ ] Mark resolved with a marker still in the output: the file is not changed and the message is "The file still has conflict markers; nothing was changed."
 - [ ] Start an interactive rebase from the Gitlane rebase editor that stops on a conflict: resolve it in the conflict editor, Continue from the banner, and the rebase finishes with the toast offering Restore.
 - [ ] Pop a stash that conflicts: there is no banner (no operation is in progress), git's conflict text is shown, the conflict list still works, and after Mark resolved the stash is still listed (pop keeps it on conflict).

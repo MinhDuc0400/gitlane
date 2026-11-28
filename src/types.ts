@@ -297,11 +297,15 @@ export type ConflictKind =
   | "AddedByThem"
   | "Submodule";
 
-/** `text`: a both-modified conflict with UTF-8 sides, so the editor applies; otherwise pick a side. */
+/**
+ * `text`: a both-modified conflict of regular files with UTF-8 sides, so the editor applies;
+ * otherwise pick a side. `submodule`: a stage is a gitlink; `kind` still says which sides exist.
+ */
 export interface ConflictFile {
   path: string;
   kind: ConflictKind;
   text: boolean;
+  submodule: boolean;
 }
 
 /** `ours` / `theirs`: stage 2 / 3 text. `output`: the working-tree file as it is now. */

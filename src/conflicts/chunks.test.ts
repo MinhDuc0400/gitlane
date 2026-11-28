@@ -94,3 +94,13 @@ test("block_at_offsets", () => {
   expect(blockAt(blocks, blocks[0].to)).toBe(-1);
   expect(blockAt(blocks, TWO.length)).toBe(-1);
 });
+
+test("a second <<<<<<< inside a block ends the first as malformed", () => {
+  const text = "<<<<<<< a\nx\n<<<<<<< b\ny\n=======\nz\n>>>>>>> c\n";
+  const blocks = parseBlocks(text);
+  expect(blocks).toHaveLength(2);
+  expect(blocks[0].malformed).toBe(true);
+  expect(blocks[0].to).toBe(blocks[1].from);
+  expect(blocks[1].from).toBe(text.indexOf("<<<<<<< b"));
+  expect(blocks[1]).toMatchObject({ ours: "y\n", theirs: "z\n", malformed: false, to: text.length });
+});

@@ -31,12 +31,16 @@ export function ConflictView(props: ConflictViewProps) {
 function SideChooser({ file, run, onClose }: ConflictViewProps) {
   const [busy, setBusy] = useState(false);
 
+  // Busy from the first click, so a second click cannot open another confirmation.
   const choose = async (side: Side, deletes: boolean) => {
-    if (deletes && !(await confirmAction(`Delete ${file.path}? The file is removed from the working copy and the index.`, "Delete"))) return;
     setBusy(true);
-    const out = await run({ kind: "TakeSide", path: file.path, side }, { stream: false });
-    if (out.ok) onClose();
-    else setBusy(false);
+    try {
+      if (deletes && !(await confirmAction(`Delete ${file.path}? The file is removed from the working copy and the index.`, "Delete"))) return;
+      const out = await run({ kind: "TakeSide", path: file.path, side }, { stream: false });
+      if (out.ok) onClose();
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (

@@ -14,14 +14,16 @@ export const KIND_LABEL: Record<ConflictKind, string> = {
 
 /** One line saying what happened on each side, shown above the pick-a-side buttons. */
 export const KIND_EXPLANATION: Record<ConflictKind, string> = {
-  BothModified: "Both sides changed this file.",
+  // Only shown when the file is binary, not UTF-8 or a symlink; a text file opens the editor.
+  BothModified: "Both sides changed this file, and it isn't plain text, so pick a side.",
   BothAdded: "Both sides added this file with different content.",
   BothDeleted: "Both sides deleted this file.",
   ModifiedByUsDeletedByThem: "Ours modified it; theirs deleted it.",
   DeletedByUsModifiedByThem: "Ours deleted it; theirs modified it.",
   AddedByUs: "Ours added it; theirs has no such file.",
   AddedByThem: "Theirs added it; ours has no such file.",
-  Submodule: "Both sides moved this submodule to different commits.",
+  // Only when ours and theirs both exist; a submodule missing a side has that side's stage kind.
+  Submodule: "Both sides changed this submodule.",
 };
 
 const NO_OURS: ConflictKind[] = ["DeletedByUsModifiedByThem", "AddedByThem", "BothDeleted"];

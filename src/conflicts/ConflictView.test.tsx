@@ -72,7 +72,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const file: ConflictFile = { path: "src/a.txt", kind: "BothModified", text: true };
+const file: ConflictFile = { path: "src/a.txt", kind: "BothModified", text: true, submodule: false };
 const block = (ours: string, theirs: string, nl = "\n") =>
   `<<<<<<< HEAD${nl}${ours}${nl}=======${nl}${theirs}${nl}>>>>>>> topic${nl}`;
 const TWO = `top\n${block("o1", "t1")}mid\n${block("o2", "t2")}end\n`;
@@ -211,7 +211,7 @@ test("unmounting destroys the panes", async () => {
   expect(panes.every((p) => p.destroyed)).toBe(true);
 });
 
-const binary: ConflictFile = { path: "img/logo.png", kind: "ModifiedByUsDeletedByThem", text: false };
+const binary: ConflictFile = { path: "img/logo.png", kind: "ModifiedByUsDeletedByThem", text: false, submodule: false };
 
 test("a binary conflict shows the pick-a-side panel and no editor", () => {
   render(<ConflictView root="/r" file={binary} run={vi.fn()} onClose={vi.fn()} />);
@@ -256,7 +256,32 @@ test("a failed side pick keeps the view open", async () => {
 });
 
 test("BothModified that is not text gets the panel", () => {
-  render(<ConflictView root="/r" file={{ path: "b.bin", kind: "BothModified", text: false }} run={vi.fn()} onClose={vi.fn()} />);
+  render(<ConflictView root="/r" file={{ path: "b.bin", kind: "BothModified", text: false, submodule: false }} run={vi.fn()} onClose={vi.fn()} />);
   expect(screen.getByRole("button", { name: "Keep theirs" })).toBeTruthy();
   expect(panes).toHaveLength(0);
+});
+
+test("a failed or declined side pick re-enables the buttons", async () => {
+  const run = vi.fn(async () => ({ ok: false, error: "boom", cancelled: false }) as OpOutcome);
+  render(<ConflictView root="/r" file={binary} run={run} onClose={vi.fn()} />);
+  await act(async () => fireEvent.click(button("Keep ours")));
+  expect(button("Keep ours").disabled).toBe(false);
+  expect(button("Delete").disabled).toBe(false);
+  vi.mocked(confirmAction).mockResolvedValueOnce(false);
+  await act(async () => fireEvent.click(button("Delete")));
+  expect(button("Keep ours").disabled).toBe(false);
+  expect(button("Delete").disabled).toBe(false);
+});
+
+test("a double click on Delete opens one confirmation", async () => {
+  let answer!: (v: boolean) => void;
+  vi.mocked(confirmAction).mockReturnValueOnce(new Promise<boolean>((r) => (answer = r)));
+  const run = vi.fn(async () => ok);
+  render(<ConflictView root="/r" file={binary} run={run} onClose={vi.fn()} />);
+  fireEvent.click(button("Delete"));
+  fireEvent.click(button("Delete"));
+  expect(confirmAction).toHaveBeenCalledTimes(1);
+  expect(button("Keep ours").disabled).toBe(true);
+  await act(async () => answer(true));
+  expect(run).toHaveBeenCalledTimes(1);
 });
