@@ -102,6 +102,25 @@ fn cancelled_cherry_pick_keeps_restore_point() {
 }
 
 #[test]
+fn cancelled_revert_keeps_restore_point() {
+    let r = TestRepo::new();
+    r.commit("base", &[("a", "1")]);
+    let undo = r.commit("change", &[("a", "2")]);
+    let old = r.head();
+    sleeping_hook(&r, "post-commit");
+
+    let err = run_cancelled_in_hook(&r, Op::Revert { sha: undo.clone() }).unwrap_err();
+    let new = r.head();
+    assert_ne!(new, old, "the revert commit was made before the cancel");
+    let GitError::CancelledAfterMove { restore } = &err else { panic!("expected CancelledAfterMove, got {err:?}") };
+    assert_eq!((restore.before.as_str(), restore.after.as_str()), (old.as_str(), new.as_str()));
+    assert_eq!(restore.branch.as_deref(), Some("refs/heads/main"));
+    assert_eq!(restore.mode, ResetMode::Keep);
+    assert_eq!(restore.label, format!("revert of {}", &undo[..7]));
+    assert_eq!(err.to_string(), "Cancelled");
+}
+
+#[test]
 fn cancel_before_head_moved_stays_plain_cancelled() {
     let r = TestRepo::new();
     let old = r.commit("base", &[("a", "1")]);
