@@ -34,9 +34,9 @@ const data: SidePanelData = {
 };
 const none: GraphFilter = { solo: [], hidden: [] };
 
-function setup(filter: GraphFilter = none, panelData: SidePanelData | null = data, panelError: string | null = null) {
+function setup(filter: GraphFilter = none, panelData: SidePanelData | null = data, panelError: string | null = null, root = "/repo") {
   const props = {
-    root: "/repo",
+    root,
     filter,
     onJump: vi.fn(),
     onShowCommit: vi.fn(),
@@ -323,4 +323,60 @@ test("a filter shows matching branches inside collapsed folders without forgetti
   expect(ref("feature/x")).toBeTruthy();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
   expect(ref("feature/x")).toBeNull();
+});
+
+test("a folder click while the filter has text changes nothing", () => {
+  setup();
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "feature" } });
+  fireEvent.click(folder(/^feature \(1\)/));
+  expect(ref("feature/x")).toBeTruthy();
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  // The folder is still open, as it was before the filter.
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+  expect(ref("feature/x")).toBeTruthy();
+  cleanup();
+  setup();
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+  // Enter and Space do nothing under a filter either.
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "feature" } });
+  fireEvent.keyDown(folder(/^feature \(1\)/), { key: "Enter" });
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+});
+
+test("folder state is kept per repo", () => {
+  setup(none, data, null, "/repo-a");
+  fireEvent.click(folder(/^feature \(1\)/));
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("false");
+  cleanup();
+  setup(none, data, null, "/repo-b");
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+  expect(ref("feature/x")).toBeTruthy();
+  cleanup();
+  setup(none, data, null, "/repo-a");
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("false");
+});
+
+test("old unprefixed folder state reads as empty", () => {
+  localStorage.setItem("gitlane.sidebar.folders", JSON.stringify({ "local:feature": true }));
+  setup();
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+});
+
+test("a Local feature folder and a Remote feature folder keep separate state", () => {
+  setup();
+  fireEvent.click(folder(/^feature \(1\)/, 0));
+  expect(folder(/^feature \(1\)/, 0).getAttribute("aria-expanded")).toBe("false");
+  expect(folder(/^feature \(1\)/, 1).getAttribute("aria-expanded")).toBe("true");
+  expect(ref("origin/feature/x")).toBeTruthy();
+  cleanup();
+  setup();
+  expect(folder(/^feature \(1\)/, 0).getAttribute("aria-expanded")).toBe("false");
+  expect(folder(/^feature \(1\)/, 1).getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(folder(/^feature \(1\)/, 1));
+  expect(folder(/^feature \(1\)/, 0).getAttribute("aria-expanded")).toBe("false");
+  expect(folder(/^feature \(1\)/, 1).getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(folder(/^feature \(1\)/, 0));
+  expect(folder(/^feature \(1\)/, 0).getAttribute("aria-expanded")).toBe("true");
+  expect(folder(/^feature \(1\)/, 1).getAttribute("aria-expanded")).toBe("false");
 });

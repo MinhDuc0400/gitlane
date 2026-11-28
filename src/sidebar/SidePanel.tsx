@@ -146,7 +146,9 @@ export function SidePanel({
     );
   };
   const [closed, setClosed] = useState(loadClosed);
-  const toggleFolder = (id: string) =>
+  const toggleFolder = (id: string) => {
+    // While a filter is typed every folder shows open, so a click would only change hidden state.
+    if (query.trim() !== "") return;
     setClosed((c) => {
       const next = { ...c };
       if (next[id]) delete next[id];
@@ -154,6 +156,7 @@ export function SidePanel({
       saveClosed(next);
       return next;
     });
+  };
   const [collapsed, setCollapsed] = useState<Partial<Record<Key, boolean>>>({});
   const q = query.trim().toLowerCase();
 
@@ -234,14 +237,24 @@ export function SidePanel({
   const dropClass = (id: string) => (over === id ? " sp-drop" : "");
 
   /**
-   * Folder rows and their children. `scope` keeps the Local and Remote folders' saved state apart.
-   * While a filter is typed every folder shows, so a match is never hidden in a closed one.
+   * A folder's saved-state key: the section (`local` or `remote`), then this repo's root, then the
+   * folder's path, so one repo's closed folders never close another's.
    */
-  const tree = (nodes: BranchNode[], scope: string, leaf: (full: string, name: string) => React.ReactNode, depth = 0): React.ReactNode =>
+  const folderKey = (section: "local" | "remote", path: string) => `${section}:${root}\u0000${path}`;
+  /**
+   * Folder rows and their children. `keyOf` turns a folder path into its saved-state key, which
+   * keeps the Local and Remote folders apart. While a filter is typed every folder shows, so a
+   * match is never hidden in a closed one.
+   */
+  const tree = (
+    nodes: BranchNode[],
+    keyOf: (path: string) => string,
+    leaf: (full: string, name: string) => React.ReactNode,
+    depth = 0,
+  ): React.ReactNode =>
     nodes.map((n) => {
       if (n.kind === "branch") return leaf(n.full, n.name);
-      const id = `${scope}:${n.path}`;
-      return folderRow(id, n.name, countBranches(n), depth, tree(n.children, scope, leaf, depth + 1));
+      return folderRow(keyOf(n.path), n.name, countBranches(n), depth, tree(n.children, keyOf, leaf, depth + 1));
     });
   const folderRow = (id: string, name: string, count: number, depth: number, children: React.ReactNode) => {
     const open = q !== "" || !closed[id];
@@ -293,7 +306,7 @@ export function SidePanel({
           "local",
           "Local",
           local.length,
-          tree(groupBranches(local.map((b) => b.name)), "local", (full, leafName) => {
+          tree(groupBranches(local.map((b) => b.name)), (path) => folderKey("local", path), (full, leafName) => {
             const b = localByName.get(full)!;
             return (
               <div
@@ -329,13 +342,13 @@ export function SidePanel({
           remote.length,
           remoteRemotes.map(([name, branches]) =>
             folderRow(
-              `remote:${name}`,
+              folderKey("remote", name),
               name,
               branches.length,
               0,
               tree(
                 groupBranches(branches.map((b) => b.name.slice(name.length + 1))),
-                `remote:${name}`,
+                (path) => folderKey("remote", `${name}/${path}`),
                 (full, leafName) => {
                   const b = remoteByName.get(`${name}/${full}`)!;
                   return (
