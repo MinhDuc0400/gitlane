@@ -338,6 +338,7 @@ fn fake_marker(r: &TestRepo, orig_head: &str, todo: &str, msgs: &[(&str, &str)])
     std::fs::write(m.join("branch"), "refs/heads/main\n").unwrap();
     std::fs::write(m.join("label"), "interactive rebase\n").unwrap();
     std::fs::write(m.join("message"), "Rebased main.\n").unwrap();
+    std::fs::write(m.join("nonce"), "fake-nonce\n").unwrap();
     std::fs::write(m.join("todo"), todo).unwrap();
     for (sha, msg) in msgs {
         std::fs::write(m.join("msg").join(sha), msg).unwrap();
@@ -378,6 +379,8 @@ fn stale_marker_with_changed_command_ignored() {
     // A marker with the same orig-head, but D as a pick that carries a message.
     let mine: String = s[1..].iter().map(|c| format!("pick {c}\n")).collect();
     fake_marker(&r, &s[5], &mine, &[(&s[3], "WRONG\n")]);
+    // Same instance as far as the nonce goes: only the command pairs differ.
+    std::fs::write(r.path().join(".git/rebase-merge/gitlane-nonce"), "fake-nonce\n").unwrap();
 
     r.write(&[("f", "3\n")]);
     r.git(&["add", "f"]);
@@ -387,6 +390,55 @@ fn stale_marker_with_changed_command_ignored() {
     assert!(!rebasing(&r));
     assert!(!marker(&r));
     assert_eq!(subjects(&r), ["H", "E", "D", "C", "A"]);
+}
+
+#[test]
+fn stale_marker_from_aborted_rebase_not_reused() {
+    let (r, s) = conflict_repo();
+    let p = plan(&r, Some(&s[0]));
+    // A Gitlane rebase (D reworded to R2, E+H squashed to EH) stops on C's conflict and is
+    // aborted in the terminal: git's state goes, the marker stays.
+    run(&r, rebase(&p, conflicting_todo(&s), false)).unwrap_err();
+    r.git(&["rebase", "--abort"]);
+    assert!(!rebasing(&r) && marker(&r));
+    // A terminal rebase from the same HEAD with the very same commands.
+    let todo = r.dir.path().join("todo");
+    std::fs::write(
+        &todo,
+        format!("pick {}\ndrop {}\nreword {}\npick {}\nsquash {}\n", s[2], s[1], s[3], s[4], s[5]),
+    )
+    .unwrap();
+    let seq = format!("sequence.editor=cp '{}'", todo.display());
+    assert!(r.try_git(&["-c", &seq, "rebase", "-i", &s[0]]).is_err());
+    assert!(rebasing(&r));
+
+    r.write(&[("f", "3\n")]);
+    r.git(&["add", "f"]);
+    let res = run(&r, Op::Continue).unwrap();
+    assert_eq!(res, OpResult::default());
+    assert!(!rebasing(&r));
+    assert!(!marker(&r));
+    // git's own messages, not the old marker's R2 / EH.
+    assert_eq!(subjects(&r), ["E", "D", "C", "A"]);
+}
+
+#[test]
+fn gitlane_rebase_still_applies_its_messages() {
+    let (r, s) = conflict_repo();
+    let p = plan(&r, Some(&s[0]));
+    run(&r, rebase(&p, conflicting_todo(&s), false)).unwrap_err();
+    // The sequence helper tied git's rebase to this marker.
+    let nonce = std::fs::read_to_string(r.path().join(".git/gitlane-rebase/nonce")).unwrap();
+    let tied = std::fs::read_to_string(r.path().join(".git/rebase-merge/gitlane-nonce")).unwrap();
+    assert!(!nonce.trim().is_empty());
+    assert_eq!(tied.trim(), nonce.trim());
+
+    r.write(&[("f", "3\n")]);
+    r.git(&["add", "f"]);
+    let res = run(&r, Op::Continue).unwrap();
+    assert_eq!(subjects(&r), ["EH", "R2", "C", "A"]);
+    assert_eq!(res.message.as_deref(), Some("Rebased main."));
+    assert!(!marker(&r));
 }
 
 #[test]
