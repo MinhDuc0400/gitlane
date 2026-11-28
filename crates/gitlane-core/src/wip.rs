@@ -295,15 +295,19 @@ pub fn commit(
         // "nothing to commit" / "no changes added to commit" go to stdout, so git's stdout is
         // part of the error too (after stderr, which holds hook output).
         Err(GitError::Failed { code, stderr, args }) => {
-            let stdout = stdout_lines.join("\n");
-            let text = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
-                (_, true) => stderr,
-                (true, false) => stdout,
-                (false, false) => format!("{}\n{stdout}", stderr.trim_end()),
-            };
-            Err(GitError::Failed { code, stderr: text, args })
+            Err(GitError::Failed { code, stderr: with_stdout(stderr, stdout_lines.join("\n")), args })
         }
         Err(e) => Err(e),
+    }
+}
+
+/// A failed git's error text for commands that report the reason on stdout: stderr, then
+/// stdout, whichever is not blank.
+pub(crate) fn with_stdout(stderr: String, stdout: String) -> String {
+    match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+        (_, true) => stderr,
+        (true, false) => stdout,
+        (false, false) => format!("{}\n{stdout}", stderr.trim_end()),
     }
 }
 

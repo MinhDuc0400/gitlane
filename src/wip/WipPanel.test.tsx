@@ -41,8 +41,17 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const panel = (s: WorkingStatus, root = "/repo") =>
-  render(<WipPanel root={root} status={s} ops={{ run, busy: false }} onOpenFile={vi.fn()} onError={vi.fn()} />);
+const panel = (s: WorkingStatus, root = "/repo", onOpenFile = vi.fn(), onOpenConflict = vi.fn()) =>
+  render(
+    <WipPanel
+      root={root}
+      status={s}
+      ops={{ run, busy: false }}
+      onOpenFile={onOpenFile}
+      onOpenConflict={onOpenConflict}
+      onError={vi.fn()}
+    />,
+  );
 const section = (name: RegExp) => screen.getByRole("region", { name });
 
 test("sections show their counts; conflicted only when non-empty", () => {
@@ -53,7 +62,18 @@ test("sections show their counts; conflicted only when non-empty", () => {
   cleanup();
   panel(status({ conflicted: [file("x", "Conflicted")] }));
   expect(section(/Conflicted \(1\)/)).toBeInTheDocument();
-  expect(screen.getByText("Resolve these in your editor or terminal, then stage them")).toBeInTheDocument();
+  expect(screen.getByText("Open a file to resolve it")).toBeInTheDocument();
+  expect(screen.queryByText(/your editor or terminal/)).toBeNull();
+});
+
+test("clicking a conflicted row opens it as a conflict, not a diff", () => {
+  const onOpenFile = vi.fn();
+  const onOpenConflict = vi.fn();
+  const c = file("x.txt", "Conflicted");
+  panel(status({ conflicted: [c] }), "/repo", onOpenFile, onOpenConflict);
+  fireEvent.click(screen.getByTitle("x.txt"));
+  expect(onOpenConflict).toHaveBeenCalledWith(c);
+  expect(onOpenFile).not.toHaveBeenCalled();
 });
 
 test("Stage on a row stages that path; Stage all stages everything", () => {

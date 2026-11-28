@@ -13,13 +13,15 @@ interface Props {
   status: WorkingStatus;
   ops: { run: RunOp; busy: boolean };
   onOpenFile: (file: WipFile, staged: boolean) => void;
+  /** A conflicted file opens the conflict editor instead of a diff. */
+  onOpenConflict: (file: WipFile) => void;
   onError: (message: string) => void;
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
 /** The working copy: unstaged, staged and conflicted files, and the commit box. */
-export function WipPanel({ root, status, ops, onOpenFile, onError }: Props) {
+export function WipPanel({ root, status, ops, onOpenFile, onOpenConflict, onError }: Props) {
   const { run, busy } = ops;
   const [selected, setSelected] = useState<string | null>(null);
   const { staged, unstaged, conflicted } = status;
@@ -27,7 +29,8 @@ export function WipPanel({ root, status, ops, onOpenFile, onError }: Props) {
   // Selection is per section: the same path can be both staged and unstaged.
   const open = (f: WipFile, section: "c" | "u" | "s") => {
     setSelected(`${section}:${f.path}`);
-    onOpenFile(f, section === "s");
+    if (section === "c") onOpenConflict(f);
+    else onOpenFile(f, section === "s");
   };
   const selectedIn = (prefix: string) => (selected?.startsWith(prefix) ? selected.slice(2) : null);
 
@@ -65,7 +68,7 @@ export function WipPanel({ root, status, ops, onOpenFile, onError }: Props) {
             <header>
               <h3>Conflicted ({conflicted.length})</h3>
             </header>
-            <p className="wip-note">Resolve these in your editor or terminal, then stage them</p>
+            <p className="wip-note">Open a file to resolve it</p>
             <WipFileList
               files={conflicted}
               kind="conflicted"

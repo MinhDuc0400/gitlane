@@ -269,3 +269,22 @@ Drag and drop (real webview; `dragDropEnabled` is `false` in `tauri.conf.json`, 
 - [ ] In the rebase editor, drag a row up and down with the mouse: the row moves and the drop position is clear.
 - [ ] In the side panel, drag a branch onto the checked-out branch: the menu offers "Merge `<source>` into `<current>`", and Merge makes a merge commit. Try a local and a remote row.
 - [ ] Drag the checked-out branch onto another branch: the menu offers "Rebase `<current>` onto `<target>`". Between two other branches, one disabled line asks to check one of them out.
+
+## Phase 4 owner checklist
+
+Run on a **throwaway clone** of team-repo with a local bare remote, set up as in the Phase 2 section (never `~/code/team-repo`), in the built app with a fresh `GITLANE_DATA_DIR`. Make conflicts with two branches that change the same lines, and check each result against `git status` and `git log --graph` in a terminal.
+
+Memory is measured here by the owner, not automated (builder call 9).
+
+Conflict editor
+- [ ] Merge a branch that conflicts: the banner shows the merge and the conflict list shows the file. Open it: three panes (Ours | Theirs | Output). Put the cursor in a block and use Take ours, Take theirs and Take both; Previous / Next move between blocks. Mark resolved stages the file (it leaves the list). Continue from the banner makes the merge commit.
+- [ ] Mark resolved with a marker still in the output: the file is not changed and the message is "The file still has conflict markers; nothing was changed."
+- [ ] Start an interactive rebase from the Gitlane rebase editor that stops on a conflict: resolve it in the conflict editor, Continue from the banner, and the rebase finishes with the toast offering Restore.
+- [ ] Pop a stash that conflicts: there is no banner (no operation is in progress), git's conflict text is shown, the conflict list still works, and after Mark resolved the stash is still listed (pop keeps it on conflict).
+- [ ] A binary file conflict: the pick-a-side panel opens instead of the text editor. Keep ours / Keep theirs writes that side.
+- [ ] Modified-vs-deleted: the pick-a-side panel offers keep / delete. Delete asks for confirmation first (Cancel leaves the file in conflict).
+- [ ] A file with CRLF line endings: the output keeps CRLF after Take ours/theirs and Mark resolved (`git diff --cached` shows no line-ending churn).
+- [ ] Drag and drop plays no part in this phase; nothing to check.
+
+Memory
+- [ ] With the conflict editor open on a large file, run `pnpm measure` and record the peak; target ≤ 450 MB; back under 300 MB idle within a minute of closing.

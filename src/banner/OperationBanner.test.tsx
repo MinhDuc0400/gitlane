@@ -27,11 +27,21 @@ test("titles per kind", () => {
   }
 });
 
-test("conflicts add the resolve hint", () => {
-  render(<OperationBanner op={op({})} conflicted={3} busy={false} {...handlers()} />);
-  expect(
-    screen.getByText("3 conflicted files — resolve them in your editor or terminal, stage them, then Continue."),
-  ).toBeInTheDocument();
+test("conflicts show their count and a Resolve… button that calls onResolve", () => {
+  const onResolve = vi.fn();
+  render(<OperationBanner op={op({})} conflicted={2} busy={false} {...handlers()} onResolve={onResolve} />);
+  expect(screen.getByText("2 conflicted files")).toBeInTheDocument();
+  expect(screen.queryByText(/your editor or terminal/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Resolve…" }));
+  expect(onResolve).toHaveBeenCalledTimes(1);
+});
+
+test("one conflicted file is singular; no conflicts, no Resolve…", () => {
+  const { rerender } = render(<OperationBanner op={op({})} conflicted={1} busy={false} {...handlers()} onResolve={vi.fn()} />);
+  expect(screen.getByText("1 conflicted file")).toBeInTheDocument();
+  rerender(<OperationBanner op={op({})} conflicted={0} busy={false} {...handlers()} onResolve={vi.fn()} />);
+  expect(screen.queryByText(/conflicted/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Resolve…" })).toBeNull();
 });
 
 test("no Skip for a merge, Skip for the others", () => {

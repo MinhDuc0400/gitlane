@@ -1,5 +1,6 @@
 use crate::session::{FindResult, GraphSummary, RowsPage, Sessions, BUSY};
 use crate::state::{apply_cli_once, apply_open, open_info, rekey, restore_failed, TabCache, TabsView};
+use gitlane_core::conflicts::{self, ConflictDoc, ConflictFile};
 use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
@@ -401,6 +402,18 @@ pub async fn rewrite_info(root: String, sha: String) -> Result<RewriteInfo, Stri
     blocking(move || rebase::rewrite_info(runner()?, Path::new(&root), &sha).map_err(|e| e.to_string())).await
 }
 
+/// The unmerged paths with their conflict type.
+#[tauri::command]
+pub async fn conflict_files(root: String) -> Result<Vec<ConflictFile>, String> {
+    blocking(move || conflicts::conflict_files(runner()?, Path::new(&root)).map_err(|e| e.to_string())).await
+}
+
+/// One text conflict as the editor opens it: both sides and the working-tree file.
+#[tauri::command]
+pub async fn conflict_doc(root: String, path: String) -> Result<ConflictDoc, String> {
+    blocking(move || conflicts::conflict_doc(runner()?, Path::new(&root), &path).map_err(|e| e.to_string())).await
+}
+
 /// The commits an interactive rebase onto `base` (None = from the root) would list, oldest first.
 #[tauri::command]
 pub async fn rebase_plan(root: String, base: Option<String>) -> Result<RebasePlan, String> {
@@ -588,6 +601,34 @@ mod tests {
         let plan = serde_json::to_value(plan).unwrap();
         assert_eq!(keys(&plan), ["base", "branch", "commits", "head"]);
         assert_eq!(keys(&plan["commits"][0]), ["author", "message", "sha", "summary", "time"]);
+    }
+
+    #[test]
+    fn commands_serialize_conflict_types() {
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.branch("other");
+        r.commit("ours", &[("f", "ours\n")]);
+        r.checkout("other");
+        r.commit("theirs", &[("f", "theirs\n")]);
+        r.checkout("main");
+        assert!(r.try_git(&["merge", "other"]).is_err());
+        let root = std::fs::canonicalize(r.path()).unwrap().to_string_lossy().into_owned();
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let files = tauri::async_runtime::block_on(conflict_files(root.clone())).unwrap();
+        let files = serde_json::to_value(files).unwrap();
+        assert_eq!(keys(&files[0]), ["kind", "path", "submodule", "text"]);
+        assert_eq!(files[0]["kind"], "BothModified");
+        assert_eq!(files[0]["submodule"], false);
+        let doc = tauri::async_runtime::block_on(conflict_doc(root, "f".into())).unwrap();
+        let doc = serde_json::to_value(doc).unwrap();
+        assert_eq!(keys(&doc), ["file", "ours", "output", "theirs"]);
+        assert_eq!(keys(&doc["file"]), ["kind", "path", "submodule", "text"]);
+        assert_eq!(doc["file"]["kind"], "BothModified");
     }
 
     #[test]

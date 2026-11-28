@@ -23,3 +23,7 @@ tempfile = "3"
 [[test]]
 name = "rebase"
 required-features = ["testutil"]
+
+[[test]]
+name = "conflicts"
+required-features = ["testutil"]

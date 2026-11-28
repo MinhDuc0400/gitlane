@@ -6,6 +6,7 @@ import {
   closeTab,
   commitDetails,
   commitFiles,
+  conflictFiles,
   createPatch,
   getTabs,
   graphSetFilter,
@@ -22,6 +23,7 @@ import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
 import { DiffView, type DiffSource } from "./diff/DiffView";
+import { ConflictView } from "./conflicts/ConflictView";
 import { OperationBanner } from "./banner/OperationBanner";
 import { commitMenu, patchFileName } from "./graph/commitMenu";
 import { GraphPane } from "./graph/GraphPane";
@@ -47,7 +49,7 @@ import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
-import type { FileChange, GraphFilter, GraphRow, GraphSummary, Op, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
+import type { ConflictFile, FileChange, GraphFilter, GraphRow, GraphSummary, Op, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
 import "./App.css";
 
 const TOAST_MS = 4000;
@@ -76,6 +78,10 @@ export default function App() {
 
   // The file whose diff replaces the graph in the centre area.
   const [diff, setDiff] = useState<{ source: DiffSource; initialForce?: boolean } | null>(null);
+  // The conflicted file whose editor replaces the graph; it and a diff are never shown together.
+  const [conflict, setConflict] = useState<ConflictFile | null>(null);
+  // Bumped on every open, so re-opening the same file remounts its view and reloads it.
+  const [conflictNonce, setConflictNonce] = useState(0);
 
   // The graph's filter, mirrored here for the side panel; `pushed` hands a new summary back to the graph.
   const [filter, setFilter] = useState<GraphFilter>(NO_FILTER);
@@ -182,8 +188,14 @@ export default function App() {
   const ops = { ...rawOps, run: trackedRun };
   // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
   // restore point, which trackedRun shows) or any other message git's step returned.
+  // Either one moves the operation on (or ends it), so an open conflict view is stale: close it.
+  // Skip is a confirmed discard and closes first; Continue closes only once git accepts it, so a
+  // refusal leaves the view (and its unsaved Output edits) open.
   const step = async (op: Op, label: string) => {
-    const text = noteText(await ops.run(op, { stream: true, label }));
+    if (op.kind !== "Continue") setConflict(null);
+    const out = await ops.run(op, { stream: true, label });
+    if (op.kind === "Continue" && out.ok) setConflict(null);
+    const text = noteText(out);
     if (text) toast(text);
   };
 
@@ -221,6 +233,11 @@ export default function App() {
 
   // A diff belongs to the selected commit.
   useEffect(() => setDiff(null), [root, selectedSha]);
+  // A conflict belongs to its repo; opening a diff replaces it.
+  useEffect(() => setConflict(null), [root]);
+  useEffect(() => {
+    if (diff) setConflict(null);
+  }, [diff]);
 
   // Perf hook: with `GITLANE_PERF_DIFF=<sha>:<path>` the first repo shown opens that commit's file
   // diff (forced past the size cap), reports how long it took to load, and closes it again.
@@ -321,6 +338,47 @@ export default function App() {
     ? { label: wipCount > 0 ? `${wipCount} ${wipCount === 1 ? "change" : "changes"}` : "Working copy clean", selected: wipSelected, onSelect: selectWip }
     : null;
 
+  // The conflicted files with their kinds, reloaded with the working status. Listed whether or not
+  // an operation is in progress: a stash pop can conflict without one.
+  const [conflicts, setConflicts] = useState<{ root: string; files: ConflictFile[] } | null>(null);
+  const conflictedCount = wipStatus?.conflicted.length ?? 0;
+  const wipStatusLoaded = wipStatus !== null;
+  const conflictSeq = useRef(0);
+  useEffect(() => {
+    const mine = ++conflictSeq.current;
+    if (!root || conflictedCount === 0) {
+      setConflicts(null);
+      // Nothing is in conflict any more (a root change clears the view on its own).
+      if (root && wipStatusLoaded) setConflict(null);
+      return;
+    }
+    conflictFiles(root).then(
+      (files) => {
+        if (mine !== conflictSeq.current) return;
+        setConflicts({ root, files });
+        // A file that is no longer in conflict closes its view; one still listed gets its fresh entry.
+        setConflict((open) => (open ? (files.find((f) => f.path === open.path) ?? null) : null));
+      },
+      (e) => {
+        if (mine !== conflictSeq.current) return;
+        // The error is shown; the list counts as loaded (empty) so clicks don't claim it is loading.
+        setConflicts({ root, files: [] });
+        toast(message(e));
+      },
+    );
+  }, [root, wipVersion, conflictedCount, wipStatusLoaded, toast]);
+  const listLoaded = conflicts !== null && conflicts.root === root;
+  const conflictList = listLoaded ? conflicts.files : [];
+  const openConflict = (file: ConflictFile | undefined) => {
+    if (!file) {
+      toast(listLoaded ? "That file is no longer in conflict." : "Conflict list is still loading.");
+      return;
+    }
+    setDiff(null);
+    setConflict(file);
+    setConflictNonce((n) => n + 1);
+  };
+
   // A working-copy diff follows its file's current status (staging part of an untracked file makes it tracked).
   const diffSource = ((): DiffSource | null => {
     if (!diff) return null;
@@ -397,7 +455,11 @@ export default function App() {
           busy={ops.busy}
           onContinue={() => void step({ kind: "Continue" }, "Continue")}
           onSkip={() => void step({ kind: "Skip" }, "Skip")}
-          onAbort={() => void ops.run({ kind: "Abort" }, { stream: false })}
+          onAbort={() => {
+            setConflict(null);
+            void ops.run({ kind: "Abort" }, { stream: false });
+          }}
+          onResolve={() => openConflict(conflictList[0])}
         />
       )}
       {error && (
@@ -433,7 +495,7 @@ export default function App() {
             </aside>
             <div className="centre">
               {/* Stays mounted (just hidden) while a diff is open, so its scroll position survives. */}
-              <div className={`centre-graph${diff ? " hidden" : ""}`}>
+              <div className={`centre-graph${diff || conflict ? " hidden" : ""}`}>
                 <GraphPane
                   root={root}
                   selectedSha={selectedSha}
@@ -445,7 +507,7 @@ export default function App() {
                   }
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
-                  shortcuts={!diff}
+                  shortcuts={!diff && !conflict}
                   rowMenu={rowMenu}
                 />
               </div>
@@ -463,6 +525,15 @@ export default function App() {
                   onLoaded={onPerfDiffLoaded}
                 />
               )}
+              {conflict && !diff && (
+                <ConflictView
+                  key={`${root}:${conflict.path}:${conflictNonce}`}
+                  root={root}
+                  file={conflict}
+                  run={ops.run}
+                  onClose={() => setConflict(null)}
+                />
+              )}
               {ops.panel && <OpPanel state={ops.panel} onCancel={ops.cancel} onClose={ops.closePanel} />}
             </div>
             <aside className="details-panel" aria-label="Details">
@@ -473,6 +544,7 @@ export default function App() {
                   status={wipStatus}
                   ops={ops}
                   onOpenFile={(file, staged) => setDiff({ source: { kind: "wip", file, staged } })}
+                  onOpenConflict={(file) => openConflict(conflictList.find((c) => c.path === file.path))}
                   onError={toast}
                 />
               )}
