@@ -39,6 +39,8 @@ vi.mock("./api", () => ({
   rewriteInfo: vi.fn(),
   commitDetails: vi.fn(),
   rebasePlan: vi.fn(),
+  conflictFiles: vi.fn(),
+  conflictDoc: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
@@ -48,9 +50,9 @@ vi.mock("./details/CommitDetails", () => ({
     return <div data-testid="details" />;
   },
 }));
-const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void }[] = [];
+const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void }[] = [];
 vi.mock("./wip/WipPanel", () => ({
-  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void }) => {
+  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void }) => {
     wipPanelProps.push(props);
     return <div data-testid="wip-panel">{props.root}</div>;
   },
@@ -60,6 +62,13 @@ vi.mock("./diff/DiffView", () => ({
   DiffView: (props: { onClose: () => void; source: unknown; run?: unknown; reloadKey?: number; initialForce?: boolean; onLoaded?: () => void }) => {
     diffProps.push(props);
     return <button data-testid="diff" onClick={props.onClose} />;
+  },
+}));
+const conflictProps: { root: string; file: unknown; run: unknown; onClose: () => void }[] = [];
+vi.mock("./conflicts/ConflictView", () => ({
+  ConflictView: (props: (typeof conflictProps)[number]) => {
+    conflictProps.push(props);
+    return <button data-testid="conflict" onClick={props.onClose} />;
   },
 }));
 const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
@@ -111,6 +120,7 @@ const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
 
 beforeEach(() => {
   vi.mocked(api.workingStatus).mockResolvedValue(wipStatus());
+  vi.mocked(api.conflictFiles).mockReset().mockResolvedValue([]);
   vi.mocked(api.rewriteInfo).mockResolvedValue({
     branch: "main", is_head: false, children: 1,
     edit_blocked: null, move_down_blocked: null, children_blocked: null, onto_blocked: null,
@@ -691,4 +701,56 @@ test("perf_diff_target_opens_and_closes", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+const conflictedStatus = (operation: WorkingStatus["operation"]) =>
+  wipStatus({
+    conflicted: [
+      { path: "a.txt", old_path: null, status: "Conflicted" },
+      { path: "b.bin", old_path: null, status: "Conflicted" },
+    ],
+    operation,
+  });
+const conflictList = [
+  { path: "a.txt", kind: "BothModified" as const, text: true },
+  { path: "b.bin", kind: "BothModified" as const, text: false },
+];
+
+test("clicking a conflicted WIP row opens its conflict over the graph, even with no operation; closing returns", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  // A stash pop can conflict with no operation in progress.
+  vi.mocked(api.workingStatus).mockResolvedValue(conflictedStatus(null));
+  vi.mocked(api.conflictFiles).mockResolvedValue(conflictList);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(api.conflictFiles).toHaveBeenCalledWith("/r"));
+  await flushAll();
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenConflict({ path: "b.bin", old_path: null, status: "Conflicted" }));
+  expect(screen.getByTestId("conflict")).toBeInTheDocument();
+  const last = conflictProps[conflictProps.length - 1];
+  expect(last.root).toBe("/r");
+  expect(last.file).toEqual(conflictList[1]);
+  expect(typeof last.run).toBe("function");
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(false);
+
+  fireEvent.click(screen.getByTestId("conflict")); // onClose
+  expect(screen.queryByTestId("conflict")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("the banner's Resolve… opens the first conflicted file", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(conflictedStatus({ kind: "Merge", step: null, total: null, head_name: null }));
+  vi.mocked(api.conflictFiles).mockResolvedValue(conflictList);
+  render(<App />);
+  expect(await screen.findByText("2 conflicted files")).toBeInTheDocument();
+  await vi.waitFor(() => expect(api.conflictFiles).toHaveBeenCalledWith("/r"));
+  await flushAll();
+  fireEvent.click(screen.getByRole("button", { name: "Resolve…" }));
+  expect(screen.getByTestId("conflict")).toBeInTheDocument();
+  expect(conflictProps[conflictProps.length - 1].file).toEqual(conflictList[0]);
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
 });

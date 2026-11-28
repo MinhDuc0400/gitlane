@@ -9,6 +9,8 @@ interface Props {
   onContinue: () => void;
   onSkip: () => void;
   onAbort: () => void;
+  /** Opens the conflict editor on the first conflicted file. */
+  onResolve?: () => void;
 }
 
 function title(op: Operation): string {
@@ -21,7 +23,7 @@ function title(op: Operation): string {
 }
 
 /** Shown under the toolbar while a merge, rebase, cherry-pick or revert is in progress. */
-export function OperationBanner({ op, conflicted, busy, onContinue, onSkip, onAbort }: Props) {
+export function OperationBanner({ op, conflicted, busy, onContinue, onSkip, onAbort, onResolve }: Props) {
   const abort = async () => {
     if (await confirmAction(`Abort the ${OPERATION_LABEL[op.kind]}? Its changes so far are undone.`, "Abort")) onAbort();
   };
@@ -34,14 +36,10 @@ export function OperationBanner({ op, conflicted, busy, onContinue, onSkip, onAb
     <div className="op-banner" role="region" aria-label="Operation in progress">
       <div className="op-banner-text">
         <strong>{title(op)}</strong>
-        {conflicted > 0 && (
-          <span>
-            {conflicted} conflicted {conflicted === 1 ? "file" : "files"} — resolve them in your editor or terminal, stage
-            them, then Continue.
-          </span>
-        )}
+        {conflicted > 0 && <span>{`${conflicted} conflicted ${conflicted === 1 ? "file" : "files"}`}</span>}
       </div>
       <div className="op-banner-actions">
+        {conflicted > 0 && onResolve && <button onClick={onResolve}>Resolve…</button>}
         <button disabled={busy} onClick={onContinue}>
           Continue
         </button>
