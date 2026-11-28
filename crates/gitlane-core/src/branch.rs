@@ -4,7 +4,7 @@
 use crate::diff::check_sha;
 use crate::refs::stash_list;
 use crate::runner::{Access, CancelToken, GitError, GitRunner, RunOptions, StreamLine};
-use crate::wip::plain_error;
+use crate::wip::{plain_error, with_stdout};
 use std::path::Path;
 
 fn sha_ok(sha: &str) -> Result<(), GitError> {
@@ -185,14 +185,30 @@ fn stash_name(runner: &GitRunner, root: &Path, sha: &str) -> Result<String, GitE
         .ok_or_else(|| plain_error("That stash no longer exists."))
 }
 
-pub fn stash_apply(runner: &GitRunner, root: &Path, sha: &str) -> Result<(), GitError> {
+/// `git stash apply|pop`: a conflict is reported on stdout only, so stdout joins the error.
+fn stash_restore(runner: &GitRunner, root: &Path, cmd: &str, sha: &str) -> Result<(), GitError> {
     let name = stash_name(runner, root, sha)?;
-    write(runner, root, &["stash", "apply", &name])
+    let mut stdout: Vec<String> = Vec::new();
+    let mut keep = |l: StreamLine| {
+        if let StreamLine::Stdout(s) = l {
+            stdout.push(s);
+        }
+    };
+    match runner.run_with(root, &["stash", cmd, &name], Access::Write, &RunOptions::default(), Some(&mut keep)) {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { code, stderr, args }) => {
+            Err(GitError::Failed { code, stderr: with_stdout(stderr, stdout.join("\n")), args })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn stash_apply(runner: &GitRunner, root: &Path, sha: &str) -> Result<(), GitError> {
+    stash_restore(runner, root, "apply", sha)
 }
 
 pub fn stash_pop(runner: &GitRunner, root: &Path, sha: &str) -> Result<(), GitError> {
-    let name = stash_name(runner, root, sha)?;
-    write(runner, root, &["stash", "pop", &name])
+    stash_restore(runner, root, "pop", sha)
 }
 
 pub fn stash_drop(runner: &GitRunner, root: &Path, sha: &str) -> Result<(), GitError> {
@@ -476,6 +492,24 @@ mod tests {
         run(&r, Op::StashPop { sha: newer }).unwrap();
         assert!(stash_list(&rn(), r.path()).unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(r.path().join("f")).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn stash_conflict_error_keeps_git_stdout() {
+        // git prints a stash conflict to stdout only; stderr is empty.
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "base\n")]);
+        r.write(&[("f", "stashed\n")]);
+        run(&r, Op::StashSave { message: None }).unwrap();
+        let sha = stash_list(&rn(), r.path()).unwrap()[0].sha.clone();
+        r.commit("moved on", &[("f", "committed\n")]);
+        let e = run(&r, Op::StashApply { sha: sha.clone() }).unwrap_err().to_string();
+        assert!(e.contains("CONFLICT (content): Merge conflict in f"), "{e}");
+        r.git(&["reset", "-q", "--hard"]);
+        let e = run(&r, Op::StashPop { sha }).unwrap_err().to_string();
+        assert!(e.contains("CONFLICT (content): Merge conflict in f"), "{e}");
+        assert!(e.ends_with("The stash entry is kept in case you need it again."), "{e}");
+        assert_eq!(stash_list(&rn(), r.path()).unwrap().len(), 1);
     }
 
     #[test]
