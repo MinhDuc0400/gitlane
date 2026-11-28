@@ -998,6 +998,30 @@ mod staging_tests {
         assert_eq!(r.head(), head);
     }
 
+    #[test]
+    fn commit_comment_char_auto_matches_git() {
+        // git decides what is empty; Gitlane adds no check of its own. With `-F` and `auto`,
+        // git picks a comment char the message does not use, so `#123 fix` is kept.
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.git(&["config", "core.commentChar", "auto"]);
+        for cleanup in [None, Some("strip")] {
+            if let Some(c) = cleanup {
+                r.git(&["config", "commit.cleanup", c]);
+            }
+            r.write(&[("f", &format!("{cleanup:?}\n"))]);
+            r.git(&["add", "f"]);
+            let (res, _) = commit_msg(&r, "#123 fix", false);
+            res.unwrap();
+            assert_eq!(r.git(&["log", "-1", "--format=%B"]), "#123 fix\n\n", "{cleanup:?}");
+        }
+        // A blank message is still git's own refusal, verbatim.
+        r.write(&[("f", "blank\n")]);
+        r.git(&["add", "f"]);
+        let msg = commit_msg(&r, "  \n", false).0.unwrap_err().to_string();
+        assert!(msg.contains("Aborting commit due to empty commit message."), "{msg:?}");
+    }
+
     fn commit_msg(r: &TestRepo, msg: &str, amend: bool) -> (Result<(), GitError>, Vec<StreamLine>) {
         let mut lines = Vec::new();
         let res = commit(&rn(), r.path(), msg, amend, &CancelToken::new(), &mut |l| lines.push(l));

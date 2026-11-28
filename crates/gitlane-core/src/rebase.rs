@@ -461,6 +461,32 @@ pub(crate) struct Marker {
     pub(crate) refs: Vec<(String, String)>,
 }
 
+/// The (command, commit) pairs of a todo or `done` file: comments and blank lines skipped,
+/// commands normalised from their one-letter forms, lines without a commit (exec, break,
+/// label, reset, merge, update-ref) left out. `fixup -C <sha>`: the flag is skipped.
+fn todo_pairs(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let cmd = match words.next()? {
+                "p" | "pick" => "pick",
+                "r" | "reword" => "reword",
+                "s" | "squash" => "squash",
+                "f" | "fixup" => "fixup",
+                "d" | "drop" => "drop",
+                "e" | "edit" => "edit",
+                "x" | "exec" | "b" | "break" | "l" | "label" | "t" | "reset" | "m" | "merge" | "u"
+                | "update-ref" => return None,
+                other => other,
+            };
+            let sha = words.find(|w| !w.starts_with('-'))?;
+            Some((cmd.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
 fn io_error(path: &Path, e: std::io::Error) -> GitError {
     plain_error(format!("Can't prepare the rebase in {}: {e}", path.display()))
 }
@@ -526,10 +552,23 @@ impl Marker {
         }
     }
 
-    /// The marker belongs to the rebase in progress: same `orig-head`.
+    /// The marker belongs to the rebase in progress: same `orig-head` and, for a marker with
+    /// a todo, every (command, commit) git has run or still has to run is one of the todo's.
     pub(crate) fn valid(&self, git_dir: &Path) -> bool {
-        std::fs::read_to_string(git_dir.join("rebase-merge").join("orig-head"))
-            .is_ok_and(|h| h.trim() == self.orig_head)
+        let rm = git_dir.join("rebase-merge");
+        if !std::fs::read_to_string(rm.join("orig-head")).is_ok_and(|h| h.trim() == self.orig_head) {
+            return false;
+        }
+        let Ok(todo) = std::fs::read_to_string(Self::dir(git_dir).join("todo")) else {
+            return true; // rebase --onto: no todo, orig-head is the check
+        };
+        let mine = todo_pairs(&todo);
+        ["done", "git-rebase-todo"].iter().all(|name| {
+            let text = std::fs::read_to_string(rm.join(name)).unwrap_or_default();
+            todo_pairs(&text)
+                .iter()
+                .all(|(cmd, sha)| mine.iter().any(|(c, full)| c == cmd && full.starts_with(sha.as_str())))
+        })
     }
 
     /// The marker of the rebase in progress; a stale or incomplete one is removed.
@@ -737,10 +776,13 @@ fn rewrite(
     let shas: Vec<&str> = plan.commits.iter().map(|c| c.sha.as_str()).collect();
     let targets = update_ref_targets(runner, root, &shas)?;
     let todo = build_todo(&plan.commits, &req.todo, &targets)?;
-    // git drops comment lines from a message; one left empty would stop the rebase.
-    let comment = comment_prefix(runner, root)?;
-    if todo.messages.iter().any(|(_, m)| only_comments(m, &comment)) {
-        return Err(plain_error(EMPTY_MSG));
+    // git drops comment lines from a message (unless `commit.cleanup` keeps them); one left
+    // empty would stop the rebase.
+    if cleanup_strips_comments(runner, root)? {
+        let comment = comment_prefix(runner, root)?;
+        if todo.messages.iter().any(|(_, m)| only_comments(m, &comment)) {
+            return Err(plain_error(EMPTY_MSG));
+        }
     }
     // git would replace the branch with one empty, parentless commit.
     if plan.base.is_none() && req.todo.iter().all(|i| i.action == RebaseAction::Drop) {
@@ -785,6 +827,15 @@ fn comment_prefix(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
     let text = String::from_utf8_lossy(&out.stdout);
     let value = text.lines().last().and_then(|l| l.split_once(' ')).map(|(_, v)| v).unwrap_or("");
     Ok(if value.is_empty() || value == "auto" { "#".into() } else { value.to_string() })
+}
+
+/// Whether git strips comment lines from an edited message: false for `commit.cleanup`
+/// `verbatim` and `whitespace`, true for `strip`, `scissors`, `default` or unset.
+fn cleanup_strips_comments(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
+    let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
+    let out = runner.run_with(root, &["config", "--get", "commit.cleanup"], Access::Read, &ro, None)?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+    Ok(!matches!(value.as_str(), "verbatim" | "whitespace"))
 }
 
 /// Every non-blank line starts with the comment prefix: git would leave the message empty.
