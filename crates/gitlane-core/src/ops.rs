@@ -1,6 +1,7 @@
 //! Repository operations the UI can request, as one serializable `Op` type.
 
 use crate::branch;
+use crate::conflicts::{self, Side};
 use crate::history::{self, Step};
 use crate::rebase::{self, CommitEdit, RebaseRequest, TodoItem};
 use crate::remote::{self, PullMode};
@@ -80,6 +81,10 @@ pub enum Op {
     /// `git merge --no-edit <name>`: a local or remote-tracking branch name. `branch`: the
     /// branch it was offered for (full ref); refused when HEAD is elsewhere.
     Merge { name: String, branch: Option<String> },
+    /// Write the conflict editor's result to `path` and stage it (refused with markers left).
+    ResolveFile { path: String, content: String },
+    /// Resolve the conflict at `path` with one side, or remove it when that side deleted it.
+    TakeSide { path: String, side: Side },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +129,9 @@ impl Op {
             | Op::Rebase { .. }
             | Op::EditCommit { .. }
             | Op::RebaseOnto { .. }
-            | Op::Merge { .. } => OpClass::Local,
+            | Op::Merge { .. }
+            | Op::ResolveFile { .. }
+            | Op::TakeSide { .. } => OpClass::Local,
             Op::Fetch { .. } | Op::Push { .. } | Op::DeleteRemoteBranch { .. } => OpClass::Remote,
             Op::Pull { .. } => OpClass::Both,
         }
@@ -291,6 +298,8 @@ fn dispatch(
             return rebase::rebase_onto(runner, root, onto, *autostash, branch.as_deref(), cancel, on_line);
         }
         Op::Merge { name, branch } => return rebase::merge(runner, root, name, branch.as_deref(), cancel, on_line),
+        Op::ResolveFile { path, content } => conflicts::write_resolution(runner, root, path, content)?,
+        Op::TakeSide { path, side } => conflicts::take_side(runner, root, path, *side)?,
     }
     Ok(OpResult::default())
 }
@@ -391,6 +400,18 @@ mod tests {
         let op: Op = serde_json::from_str(json).unwrap();
         assert_eq!(op, Op::RebaseOnto { onto: "main".into(), autostash: false, branch: None });
         assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        let json = r#"{"kind":"ResolveFile","path":"f","content":"a\n"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::ResolveFile { path: "f".into(), content: "a\n".into() });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let json = r#"{"kind":"TakeSide","path":"f","side":"Ours"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(op, Op::TakeSide { path: "f".into(), side: Side::Ours });
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        assert_eq!(op.class(), OpClass::Local);
+        let op: Op = serde_json::from_str(r#"{"kind":"TakeSide","path":"f","side":"Theirs"}"#).unwrap();
+        assert_eq!(op, Op::TakeSide { path: "f".into(), side: Side::Theirs });
     }
 
     #[test]

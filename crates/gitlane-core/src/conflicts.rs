@@ -133,6 +133,30 @@ pub fn write_resolution(runner: &GitRunner, root: &Path, path: &str, content: &s
     Ok(())
 }
 
+/// Resolve the conflict at `path` with one side's version. When that side has no stage (it
+/// deleted the file), the path is removed from the index and the working copy.
+pub fn take_side(runner: &GitRunner, root: &Path, path: &str, side: Side) -> Result<(), GitError> {
+    find_conflict(runner, root, path)?;
+    let (stage, flag) = match side {
+        Side::Ours => (2, "--ours"),
+        Side::Theirs => (3, "--theirs"),
+    };
+    if has_stage(runner, root, path, stage)? {
+        runner.run(root, &["--literal-pathspecs", "checkout", flag, "--", path], Access::Write)?;
+        runner.run(root, &["--literal-pathspecs", "add", "--", path], Access::Write)?;
+    } else {
+        runner.run(root, &["--literal-pathspecs", "rm", "-q", "-f", "--", path], Access::Write)?;
+    }
+    Ok(())
+}
+
+/// True when the index holds stage `n` of `path`.
+fn has_stage(runner: &GitRunner, root: &Path, path: &str, n: u8) -> Result<bool, GitError> {
+    let out = runner.run(root, &["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], Access::Read)?;
+    let want = format!(" {n}\t{path}");
+    Ok(out.stdout.split(|&b| b == 0).any(|rec| String::from_utf8_lossy(rec).ends_with(&want)))
+}
+
 fn find_conflict(runner: &GitRunner, root: &Path, path: &str) -> Result<ConflictFile, GitError> {
     conflict_files(runner, root)?
         .into_iter()
