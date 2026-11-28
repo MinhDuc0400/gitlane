@@ -856,12 +856,13 @@ fn comment_prefix(runner: &GitRunner, root: &Path) -> Result<String, GitError> {
 }
 
 /// Whether git strips comment lines from an edited message: false for `commit.cleanup`
-/// `verbatim` and `whitespace`, true for `strip`, `scissors`, `default` or unset.
+/// `verbatim`, `whitespace` and `scissors` (which only cuts at the scissors line), true for
+/// `strip`, `default` or unset.
 fn cleanup_strips_comments(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
     let ro = RunOptions { ok_codes: &[1], ..RunOptions::default() };
     let out = runner.run_with(root, &["config", "--get", "commit.cleanup"], Access::Read, &ro, None)?;
     let value = String::from_utf8_lossy(&out.stdout);
-    Ok(!matches!(value.trim(), "verbatim" | "whitespace"))
+    Ok(!matches!(value.trim(), "verbatim" | "whitespace" | "scissors"))
 }
 
 /// Every non-blank line starts with the comment prefix: git would leave the message empty.

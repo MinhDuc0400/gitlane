@@ -479,7 +479,8 @@ fn abbreviated_commands_and_shas_match() {
 
 #[test]
 fn comment_only_message_allowed_with_verbatim_cleanup() {
-    for cleanup in ["verbatim", "whitespace"] {
+    // `scissors` only cuts at the scissors line; it keeps `#` lines, so git accepts the message.
+    for cleanup in ["verbatim", "whitespace", "scissors"] {
         let r = TestRepo::new();
         r.git(&["config", "commit.cleanup", cleanup]);
         let s = commits(&r, &["A", "B", "C"]);
@@ -488,8 +489,8 @@ fn comment_only_message_allowed_with_verbatim_cleanup() {
         run(&r, rebase(&p, todo, false)).unwrap();
         assert_eq!(subjects(&r), ["C", "#123 fix", "A"], "{cleanup}");
     }
-    // `strip`, `scissors` and `default` keep the refusal.
-    for cleanup in ["strip", "scissors", "default"] {
+    // `strip` and `default` keep the refusal.
+    for cleanup in ["strip", "default"] {
         let r = TestRepo::new();
         r.git(&["config", "commit.cleanup", cleanup]);
         let s = commits(&r, &["A", "B", "C"]);
