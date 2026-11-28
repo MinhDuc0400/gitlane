@@ -163,6 +163,8 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .sp-filter { margin: 8px; padding: 4px 8px; background: #1f2229; border: 1px solid #2a2d35; border-radius: 4px; color: inherit; font: inherit; }
 .sp-scroll { flex: 1; overflow-y: auto; }
 .sp-title { display: block; width: 100%; text-align: left; padding: 4px 8px; background: none; border: 0; color: #8b909a; font: inherit; font-weight: 600; text-transform: uppercase; font-size: 11px; cursor: pointer; }
+.sp-folder-title { display: block; width: 100%; text-align: left; padding: 2px 8px 2px 10px; height: 22px; background: none; border: 0; color: #c3c7d0; font: inherit; cursor: pointer; white-space: nowrap; }
+.sp-folder-title:hover, .sp-folder-title:focus-visible { background: #23262e; outline: none; }
 .sp-row { display: flex; align-items: center; gap: 6px; padding: 2px 8px 2px 18px; height: 22px; white-space: nowrap; cursor: default; }
 .sp-row:hover, .sp-row:focus { background: #23262e; outline: none; }
 .sp-row.sp-drop { background: #2c3e57; outline: 1px dashed #5b8ac4; outline-offset: -1px; }

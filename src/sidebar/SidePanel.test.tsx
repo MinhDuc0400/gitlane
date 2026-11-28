@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { GraphFilter, SidePanelData } from "../types";
 import { SidePanel } from "./SidePanel";
 
+beforeEach(() => {
+  try {
+    localStorage.clear();
+  } catch {
+    // no storage in this environment
+  }
+});
 afterEach(cleanup);
 
 const data: SidePanelData = {
@@ -48,6 +55,9 @@ function setup(filter: GraphFilter = none, panelData: SidePanelData | null = dat
   return props;
 }
 
+/** A branch's name element by full branch name; rows show only the part after the last folder. */
+const ref = (full: string) =>
+  [...document.querySelectorAll<HTMLElement>(".sp-name")].find((e) => e.title.split(" → ")[0] === full) ?? null;
 const section = (name: RegExp) => screen.getByRole("button", { name });
 
 test("sections show counts and rows", () => {
@@ -68,9 +78,9 @@ test("typing filters rows case-insensitively and updates counts", () => {
   expect(section(/^Local \(1\)/)).toBeTruthy();
   expect(section(/^Remote \(1\)/)).toBeTruthy();
   expect(section(/^Tags \(0\)/)).toBeTruthy();
-  expect(screen.queryByText("origin/other")).toBeNull();
+  expect(ref("origin/other")).toBeNull();
   expect(screen.queryByText("old")).toBeNull();
-  expect(screen.getByText("feature/x")).toBeTruthy();
+  expect(ref("feature/x")!).toBeTruthy();
 });
 
 test("Solo and Hide toggle filter membership", () => {
@@ -128,7 +138,7 @@ test("an active Solo or Hide is marked and a second click removes it", () => {
 
 test("clicking a branch, tag or stash reveals its commit", () => {
   const p = setup();
-  fireEvent.click(screen.getByText("feature/x"));
+  fireEvent.click(ref("feature/x")!);
   expect(p.onJump).toHaveBeenLastCalledWith("b2");
   fireEvent.click(screen.getByText("v1"));
   expect(p.onJump).toHaveBeenLastCalledWith("e5");
@@ -151,20 +161,20 @@ test("sections collapse", () => {
 
 test("the checked-out branch is marked", () => {
   setup();
-  const row = screen.getByText("main", { selector: ".sp-name" }).closest(".sp-row") as HTMLElement;
+  const row = ref("main")!.closest(".sp-row") as HTMLElement;
   expect(within(row).getByLabelText("Checked out")).toBeTruthy();
 });
 
 test("double-click a remote branch opens it; right-click rows ask for their menus", () => {
   const p = setup();
-  fireEvent.doubleClick(screen.getByText("origin/other"));
+  fireEvent.doubleClick(ref("origin/other")!);
   expect(p.onRemoteOpen).toHaveBeenCalledWith(data.remote[2]);
-  fireEvent.doubleClick(screen.getByText("feature/x"));
+  fireEvent.doubleClick(ref("feature/x")!);
   expect(p.onLocalOpen).toHaveBeenCalledWith(data.local[1]);
 
-  fireEvent.contextMenu(screen.getByText("feature/x"));
+  fireEvent.contextMenu(ref("feature/x")!);
   expect(p.onLocalMenu).toHaveBeenCalledWith(data.local[1]);
-  fireEvent.contextMenu(screen.getByText("origin/other"));
+  fireEvent.contextMenu(ref("origin/other")!);
   expect(p.onRemoteMenu).toHaveBeenCalledWith(data.remote[2]);
   fireEvent.contextMenu(screen.getByText("v1"));
   expect(p.onTagMenu).toHaveBeenCalledWith(data.tags[0]);
@@ -212,7 +222,7 @@ function dragTo(from: HTMLElement, to: HTMLElement) {
   fireEvent.drop(to, { dataTransfer });
   fireEvent.dragEnd(from, { dataTransfer });
 }
-const row = (name: string) => screen.getByText(name, { selector: ".sp-name" }).closest(".sp-row") as HTMLElement;
+const row = (name: string) => ref(name)!.closest(".sp-row") as HTMLElement;
 
 test("dragging a local row onto another reports both refs", () => {
   const p = setup();
@@ -245,4 +255,72 @@ test("a drag over another row highlights it", () => {
   expect(row("main").classList.contains("sp-drop")).toBe(true);
   fireEvent.dragLeave(row("main"), { dataTransfer });
   expect(row("main").classList.contains("sp-drop")).toBe(false);
+});
+
+// Local and Remote can each hold a `feature` folder; `nth` picks one in page order (0 = Local).
+const folder = (name: RegExp, nth = 0) => screen.getAllByRole("button", { name })[nth];
+
+test("folder_collapses_and_remembers", () => {
+  setup();
+  const f = folder(/^feature \(1\)/);
+  expect(f.getAttribute("aria-expanded")).toBe("true");
+  expect(ref("feature/x")).toBeTruthy();
+  fireEvent.click(f);
+  expect(ref("feature/x")).toBeNull();
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("false");
+  // The other branches stay.
+  expect(ref("main")).toBeTruthy();
+  cleanup();
+  setup();
+  expect(ref("feature/x")).toBeNull();
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(folder(/^feature \(1\)/));
+  expect(ref("feature/x")).toBeTruthy();
+});
+
+test("branch_row_keeps_solo_and_hide", () => {
+  const p = setup();
+  fireEvent.click(screen.getByRole("button", { name: "Solo feature/x" }));
+  expect(p.onSetFilter).toHaveBeenLastCalledWith({
+    solo: ["refs/heads/feature/x"],
+    hidden: [],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Hide feature/x" }));
+  expect(p.onSetFilter).toHaveBeenLastCalledWith({
+    solo: [],
+    hidden: ["refs/heads/feature/x"],
+  });
+  // Clicking the folder does not touch the filter or jump.
+  fireEvent.click(folder(/^feature \(1\)/));
+  expect(p.onSetFilter).toHaveBeenCalledTimes(2);
+  expect(p.onJump).not.toHaveBeenCalled();
+});
+
+test("Enter and Space on a focused folder toggle it", () => {
+  setup();
+  const f = folder(/^feature \(1\)/);
+  fireEvent.keyDown(f, { key: "Enter" });
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("false");
+  fireEvent.keyDown(f, { key: " " });
+  expect(folder(/^feature \(1\)/).getAttribute("aria-expanded")).toBe("true");
+});
+
+test("remote branches group under their remote, then by slash", () => {
+  const p = setup();
+  expect(folder(/^origin \(3\)/)).toBeTruthy();
+  expect(folder(/^feature \(1\)/, 1)).toBeTruthy();
+  expect(ref("origin/feature/x")).toBeTruthy();
+  fireEvent.doubleClick(ref("origin/other")!);
+  expect(p.onRemoteOpen).toHaveBeenCalledWith(data.remote[2]);
+});
+
+test("a filter shows matching branches inside collapsed folders without forgetting the state", () => {
+  setup();
+  fireEvent.click(folder(/^feature \(1\)/));
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "feature" },
+  });
+  expect(ref("feature/x")).toBeTruthy();
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  expect(ref("feature/x")).toBeNull();
 });

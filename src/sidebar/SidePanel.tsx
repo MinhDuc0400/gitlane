@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { type BranchNode, countBranches, groupBranches } from "./branchTree";
 import type { DragRef } from "./dropMenu";
 import type { GraphFilter, LocalBranch, RemoteBranch, SidePanelData, StashEntry, TagRef } from "../types";
 
@@ -30,6 +31,27 @@ const sameRef = (a: DragRef, b: DragRef) => a.name === b.name && a.local === b.l
 type Key = "local" | "remote" | "tags" | "stashes" | "worktrees";
 
 const without = (list: string[], full: string) => list.filter((f) => f !== full);
+
+const FOLDER_KEY = "gitlane.sidebar.folders";
+
+/** Folders the user closed, by path; anything not listed is open. */
+function loadClosed(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(FOLDER_KEY);
+    const v: unknown = raw ? JSON.parse(raw) : null;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveClosed(closed: Record<string, boolean>) {
+  try {
+    localStorage.setItem(FOLDER_KEY, JSON.stringify(closed));
+  } catch {
+    // The state just is not remembered.
+  }
+}
 
 const matches = (text: string, q: string) => text.toLowerCase().includes(q);
 
@@ -123,6 +145,15 @@ export function SidePanel({
       },
     );
   };
+  const [closed, setClosed] = useState(loadClosed);
+  const toggleFolder = (id: string) =>
+    setClosed((c) => {
+      const next = { ...c };
+      if (next[id]) delete next[id];
+      else next[id] = true;
+      saveClosed(next);
+      return next;
+    });
   const [collapsed, setCollapsed] = useState<Partial<Record<Key, boolean>>>({});
   const q = query.trim().toLowerCase();
 
@@ -142,6 +173,15 @@ export function SidePanel({
   const hit = (...texts: string[]) => q === "" || texts.some((t) => matches(t, q));
   const local = data.local.filter((b) => hit(b.name));
   const remote = data.remote.filter((b) => hit(b.name));
+  const localByName = new Map(local.map((b) => [b.name, b]));
+  // Remote names read `origin/feature/x`: the remote is the first folder, and the rest groups on "/".
+  const remoteByName = new Map(remote.map((b) => [b.name, b]));
+  const remoteRemotes: [string, RemoteBranch[]][] = [];
+  for (const b of remote) {
+    const group = remoteRemotes.find(([name]) => name === b.remote);
+    if (group) group[1].push(b);
+    else remoteRemotes.push([b.remote, [b]]);
+  }
   const tags = data.tags.filter((t) => hit(t.name));
   const stashes = data.stashes.filter((s) => hit(s.name, s.message));
   const worktrees = data.worktrees.filter((w) => hit(w.path, w.branch ?? ""));
@@ -193,6 +233,41 @@ export function SidePanel({
   });
   const dropClass = (id: string) => (over === id ? " sp-drop" : "");
 
+  /**
+   * Folder rows and their children. `scope` keeps the Local and Remote folders' saved state apart.
+   * While a filter is typed every folder shows, so a match is never hidden in a closed one.
+   */
+  const tree = (nodes: BranchNode[], scope: string, leaf: (full: string, name: string) => React.ReactNode, depth = 0): React.ReactNode =>
+    nodes.map((n) => {
+      if (n.kind === "branch") return leaf(n.full, n.name);
+      const id = `${scope}:${n.path}`;
+      return folderRow(id, n.name, countBranches(n), depth, tree(n.children, scope, leaf, depth + 1));
+    });
+  const folderRow = (id: string, name: string, count: number, depth: number, children: React.ReactNode) => {
+    const open = q !== "" || !closed[id];
+    return (
+      <div className="sp-folder" key={`folder:${id}`} style={depth > 0 ? { paddingLeft: 12 } : undefined}>
+        <button
+          className="sp-folder-title"
+          aria-expanded={open}
+          onClick={() => toggleFolder(id)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              toggleFolder(id);
+            }
+          }}
+          onKeyUp={(e) => {
+            if (e.key === " ") e.preventDefault();
+          }}
+        >
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span> {name} ({count})
+        </button>
+        {open && children}
+      </div>
+    );
+  };
+
   const section = (key: Key, title: string, count: number, rows: React.ReactNode) => (
     <section className="sp-section" key={key}>
       <button className="sp-title" aria-expanded={!collapsed[key]} onClick={() => setCollapsed((c) => ({ ...c, [key]: !c[key] }))}>
@@ -218,55 +293,74 @@ export function SidePanel({
           "local",
           "Local",
           local.length,
-          local.map((b) => (
-            <div
-              key={b.full}
-              className={refClass(b.full) + dropClass(b.full)}
-              {...dragProps(b.full, { name: b.name, local: true })}
-              tabIndex={0}
-              onClick={() => onJump(b.sha)}
-              onDoubleClick={() => onLocalOpen(b)}
-              onContextMenu={(e) => menuAt(e, () => onLocalMenu(b))}
-              onKeyDown={onKey(() => onJump(b.sha))}
-            >
-              {b.is_head && (
-                <span className="sp-check" role="img" aria-label="Checked out">
-                  ✓
+          tree(groupBranches(local.map((b) => b.name)), "local", (full, leafName) => {
+            const b = localByName.get(full)!;
+            return (
+              <div
+                key={b.full}
+                className={refClass(b.full) + dropClass(b.full)}
+                {...dragProps(b.full, { name: b.name, local: true })}
+                tabIndex={0}
+                onClick={() => onJump(b.sha)}
+                onDoubleClick={() => onLocalOpen(b)}
+                onContextMenu={(e) => menuAt(e, () => onLocalMenu(b))}
+                onKeyDown={onKey(() => onJump(b.sha))}
+              >
+                {b.is_head && (
+                  <span className="sp-check" role="img" aria-label="Checked out">
+                    ✓
+                  </span>
+                )}
+                <span className={`sp-name${b.is_head ? " head" : ""}`} title={b.upstream ? `${b.name} → ${b.upstream}` : b.name}>
+                  {leafName}
                 </span>
-              )}
-              <span className={`sp-name${b.is_head ? " head" : ""}`} title={b.upstream ? `${b.name} → ${b.upstream}` : b.name}>
-                {b.name}
-              </span>
-              {soloMark(b.full)}
-              {b.ahead > 0 && <span className="sp-track">↑{b.ahead}</span>}
-              {b.behind > 0 && <span className="sp-track">↓{b.behind}</span>}
-              {b.gone && <span className="sp-gone">gone</span>}
-              <RefActions full={b.full} name={b.name} filter={filter} update={update} />
-            </div>
-          )),
+                {soloMark(b.full)}
+                {b.ahead > 0 && <span className="sp-track">↑{b.ahead}</span>}
+                {b.behind > 0 && <span className="sp-track">↓{b.behind}</span>}
+                {b.gone && <span className="sp-gone">gone</span>}
+                <RefActions full={b.full} name={b.name} filter={filter} update={update} />
+              </div>
+            );
+          }),
         )}
         {section(
           "remote",
           "Remote",
           remote.length,
-          remote.map((b) => (
-            <div
-              key={b.full}
-              className={refClass(b.full) + dropClass(b.full)}
-              {...dragProps(b.full, { name: b.name, local: false })}
-              tabIndex={0}
-              onClick={() => onJump(b.sha)}
-              onDoubleClick={() => onRemoteOpen(b)}
-              onContextMenu={(e) => menuAt(e, () => onRemoteMenu(b))}
-              onKeyDown={onKey(() => onJump(b.sha))}
-            >
-              <span className="sp-name" title={b.name}>
-                {b.name}
-              </span>
-              {soloMark(b.full)}
-              <RefActions full={b.full} name={b.name} filter={filter} update={update} />
-            </div>
-          )),
+          remoteRemotes.map(([name, branches]) =>
+            folderRow(
+              `remote:${name}`,
+              name,
+              branches.length,
+              0,
+              tree(
+                groupBranches(branches.map((b) => b.name.slice(name.length + 1))),
+                `remote:${name}`,
+                (full, leafName) => {
+                  const b = remoteByName.get(`${name}/${full}`)!;
+                  return (
+                    <div
+                      key={b.full}
+                      className={refClass(b.full) + dropClass(b.full)}
+                      {...dragProps(b.full, { name: b.name, local: false })}
+                      tabIndex={0}
+                      onClick={() => onJump(b.sha)}
+                      onDoubleClick={() => onRemoteOpen(b)}
+                      onContextMenu={(e) => menuAt(e, () => onRemoteMenu(b))}
+                      onKeyDown={onKey(() => onJump(b.sha))}
+                    >
+                      <span className="sp-name" title={b.name}>
+                        {leafName}
+                      </span>
+                      {soloMark(b.full)}
+                      <RefActions full={b.full} name={b.name} filter={filter} update={update} />
+                    </div>
+                  );
+                },
+                1,
+              ),
+            ),
+          ),
         )}
         {section(
           "tags",
