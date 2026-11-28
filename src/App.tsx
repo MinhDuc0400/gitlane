@@ -162,9 +162,9 @@ export default function App() {
   const current = view.active !== null ? view.tabs[view.active] : undefined;
   const root = current?.repo?.root ?? null;
 
-  // Every write runs through here, one at a time; failures show git's error in the banner.
+  // Every write runs through here, one at a time per repo; failures show git's error in the banner.
   const rawOps = useOps(root, setError);
-  const rawRun = rawOps.run;
+  const { run: rawRun, release } = rawOps;
 
   // The newest restore point per repo; one is valid only while HEAD is still where the op left it
   // (the commit menu checks that, and core refuses otherwise).
@@ -188,6 +188,19 @@ export default function App() {
     [rawRun, root, toast, run],
   );
   const ops = { ...rawOps, run: trackedRun };
+
+  // Closing a tab ends its repo's ops: the running one is cancelled, queued ones dropped, and its
+  // restore point forgotten. Another tab on the same repo keeps them.
+  const closeRepoTab = (path: string) =>
+    run(async () => {
+      const closing = view.tabs.find((t) => t.path === path)?.repo?.root ?? null;
+      const next = await closeTab(path);
+      if (closing !== null && !next.tabs.some((t) => t.repo?.root === closing)) {
+        release(closing);
+        setRestorePoints(({ [closing]: _, ...rest }) => rest);
+      }
+      return next;
+    });
   // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
   // restore point, which trackedRun shows) or any other message git's step returned.
   // Either one moves the operation on (or ends it), so an open conflict view is stale: close it.
@@ -451,7 +464,7 @@ export default function App() {
               setSideReload((n) => n + 1);
             }
           : undefined,
-      closeTab: tabPath !== null ? () => void run(() => closeTab(tabPath)) : undefined,
+      closeTab: tabPath !== null ? () => void closeRepoTab(tabPath) : undefined,
     },
     true,
   );
@@ -462,7 +475,7 @@ export default function App() {
     void showContextMenu([
       { label: "Open in editor", action: () => void report(openInEditor(path)) },
       { label: "Reveal in Finder", action: () => void report(revealInFinder(path)) },
-      { label: "Close tab", action: () => void run(() => closeTab(tab.path)) },
+      { label: "Close tab", action: () => void closeRepoTab(tab.path) },
     ]).catch((e) => toast(message(e)));
   };
 
@@ -472,7 +485,7 @@ export default function App() {
         tabs={view.tabs}
         active={view.active}
         onSelect={(p) => void run(() => setActiveTab(p))}
-        onClose={(p) => void run(() => closeTab(p))}
+        onClose={(p) => void closeRepoTab(p)}
         onAdd={() => void onAdd()}
         onContextMenu={onTabMenu}
       />

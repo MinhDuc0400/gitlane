@@ -997,3 +997,58 @@ test("toolbar shortcuts run fetch, pull (repo default) and push", async () => {
     expect.objectContaining({ kind: "Push", force: false }),
   ]);
 });
+
+test("each tab has its own op queue, panel and busy toolbar; closing a tab cancels its op and drops its restore point", async () => {
+  const sTab = { path: "/s", repo: { root: "/s", git_dir: "/s/.git", name: "s", head: { kind: "Branch" as const, name: "main" } }, error: null };
+  const both: TabsView = { tabs: [repoTab.tabs[0], sTab], active: 0 };
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(both);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  let finishPush!: (e: unknown) => void;
+  vi.mocked(api.runOp)
+    .mockReset()
+    .mockResolvedValueOnce(done({ restore: point }))
+    .mockReturnValueOnce(new Promise((_, rej) => (finishPush = rej)));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+
+  // A restore point on /r, then a push that keeps running there.
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await flushAll();
+  const pushId = vi.mocked(api.runOp).mock.calls[1][1];
+  expect(screen.getByRole("region", { name: "Operation output" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Fetch" })).toBeDisabled();
+
+  // On /s: its own idle queue, no panel.
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...both, active: 1 });
+  fireEvent.click(screen.getByRole("tab", { name: /^s/ }));
+  await flushAll();
+  await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
+  expect(screen.queryByRole("region", { name: "Operation output" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Fetch" })).toBeEnabled();
+
+  // Closing /r cancels its push; /s is left alone.
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  expect(api.closeTab).toHaveBeenCalledWith("/r");
+  expect(api.opCancel).toHaveBeenCalledTimes(1);
+  expect(api.opCancel).toHaveBeenCalledWith(pushId);
+  await act(async () => finishPush("Cancelled"));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Reopened, /r has no restore point and an idle toolbar.
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(both);
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+  expect(screen.getByRole("button", { name: "Fetch" })).toBeEnabled();
+});

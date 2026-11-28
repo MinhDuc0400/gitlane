@@ -65,7 +65,8 @@ const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error 
 interface Props {
   root: string;
   status: WorkingStatus | null;
-  ops: { run: RunOp };
+  /** `busy`: this tab's queue has an op running or waiting; fetch, pull, push and branch wait. */
+  ops: { run: RunOp; busy: boolean };
   toast: ToastFn;
   /** Newest first; `Pop` takes the first. */
   stashes: StashEntry[];
@@ -76,7 +77,7 @@ interface Props {
 export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
   const [minutes, setMinutes] = useState(storedMinutes);
   const [pullMode, setPullMode] = useState(storedPullMode);
-  const { run } = ops;
+  const { run, busy } = ops;
 
   const backgroundFetch = useCallback(
     () => run({ kind: "Fetch", background: true }, { background: true, quietError: true }),
@@ -167,13 +168,14 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
     if (newest) done(await run({ kind: "StashPop", sha: newest.sha }));
   };
 
-  // The registry's toolbar keys run the same functions as the buttons (pull uses the repo default).
+  // The registry's toolbar keys run the same functions as the buttons (pull uses the repo default);
+  // a key whose button is disabled does nothing.
   useShortcuts(
     {
-      fetch: () => void fetch(),
-      pull: () => void pull("Default"),
-      push: () => void push(false),
-      newBranch: () => void branch(),
+      fetch: busy ? undefined : () => void fetch(),
+      pull: busy ? undefined : () => void pull("Default"),
+      push: busy ? undefined : () => void push(false),
+      newBranch: busy ? undefined : () => void branch(),
       stash: () => void stash(),
     },
     true,
@@ -187,6 +189,7 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
       <div className="tool">
         <button
           className="tool-main"
+          disabled={busy}
           title={lastError ? `Background fetch failed:\n${lastError}` : undefined}
           onClick={() => void fetch()}
         >
@@ -198,25 +201,25 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
         </button>
       </div>
       <div className="tool">
-        <button className="tool-main" onClick={() => void pull(pullMode)}>
+        <button className="tool-main" disabled={busy} onClick={() => void pull(pullMode)}>
           Pull
           {behind > 0 && <span className="badge">↓{behind}</span>}
         </button>
-        <button className="tool-more" aria-label="Pull options" onClick={pullMenu}>
+        <button className="tool-more" aria-label="Pull options" disabled={busy} onClick={pullMenu}>
           ▾
         </button>
       </div>
       <div className="tool">
-        <button className="tool-main" onClick={() => void push(false)}>
+        <button className="tool-main" disabled={busy} onClick={() => void push(false)}>
           Push
           {ahead > 0 && <span className="badge">↑{ahead}</span>}
         </button>
-        <button className="tool-more" aria-label="Push options" onClick={pushMenu}>
+        <button className="tool-more" aria-label="Push options" disabled={busy} onClick={pushMenu}>
           ▾
         </button>
       </div>
       <div className="tool">
-        <button className="tool-main" onClick={() => void branch()}>
+        <button className="tool-main" disabled={busy} onClick={() => void branch()}>
           Branch
         </button>
       </div>

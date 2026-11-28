@@ -51,8 +51,8 @@ afterEach(cleanup);
 
 let prompt: Mock<Prompt>;
 const stash0 = { index: 0, name: "stash@{0}", sha: "s0", message: "WIP" };
-const bar = (s: WorkingStatus | null = status(), stashes: StashEntry[] = []) =>
-  render(<Toolbar root="/repo" status={s} ops={{ run }} toast={toast} stashes={stashes} prompt={prompt} />);
+const bar = (s: WorkingStatus | null = status(), stashes: StashEntry[] = [], busy = false) =>
+  render(<Toolbar root="/repo" status={s} ops={{ run, busy }} toast={toast} stashes={stashes} prompt={prompt} />);
 const click = (name: string | RegExp) => act(async () => void fireEvent.click(screen.getByRole("button", { name })));
 
 /** Opens the ▾ menu `name` and returns its entries. */
@@ -227,4 +227,21 @@ test("Pop is disabled without stashes and pops the newest by sha otherwise", asy
   bar(status(), [stash0, { ...stash0, index: 1, name: "stash@{1}", sha: "s1" }]);
   await click("Pop");
   expect(run).toHaveBeenCalledWith({ kind: "StashPop", sha: "s0" });
+});
+
+test("toolbar_disabled_while_busy", async () => {
+  const view = bar(status(), [], true);
+  const names = [FETCH, PULL, PUSH, /^Branch$/, "Pull options", "Push options"];
+  for (const name of names) expect(screen.getByRole("button", { name })).toBeDisabled();
+  // Auto-fetch settings and the stash buttons stay usable.
+  expect(screen.getByRole("button", { name: "Fetch options" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^Stash$/ })).toBeEnabled();
+  // A disabled action's shortcut does not fire either.
+  await act(async () => void fireEvent.keyDown(window, { key: "f", metaKey: true, shiftKey: true }));
+  await act(async () => void fireEvent.keyDown(window, { key: "p", metaKey: true, shiftKey: true }));
+  expect(run).not.toHaveBeenCalled();
+  view.rerender(<Toolbar root="/repo" status={status()} ops={{ run, busy: false }} toast={toast} stashes={[]} prompt={prompt} />);
+  for (const name of names) expect(screen.getByRole("button", { name })).toBeEnabled();
+  await act(async () => void fireEvent.keyDown(window, { key: "f", metaKey: true, shiftKey: true }));
+  expect(run).toHaveBeenCalledWith({ kind: "Fetch", background: false }, expect.objectContaining({ stream: true }));
 });

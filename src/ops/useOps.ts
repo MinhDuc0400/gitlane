@@ -49,33 +49,67 @@ let nextOpId = 0;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
+/** One repo's ops: its queue, the op it is running, and its output panel. */
+interface Lane {
+  queue: Promise<unknown>;
+  pending: number;
+  // The queued op now running (what `cancel` stops) and the op the panel shows.
+  running: number | null;
+  streamed: number | null;
+  panel: OpPanelState | null;
+  hideTimer?: ReturnType<typeof setTimeout>;
+  // Set when its tab closed: ops still queued on it are dropped.
+  released: boolean;
+}
+
+const newLane = (): Lane => ({
+  queue: Promise.resolve(),
+  pending: 0,
+  running: null,
+  streamed: null,
+  panel: null,
+  released: false,
+});
+
 /**
- * Runs ops for `root` strictly one after another (background ops excepted), with an output
- * panel for streamed ones. Failures go to `onError` (git's error, verbatim) unless quiet.
+ * Runs ops strictly one after another per repo root (background ops excepted), with an output
+ * panel per root for streamed ones. `run`, `busy`, `panel`, `cancel` and `closePanel` are those
+ * of `root` (the active tab); a `run` keeps acting on the root it was created for, so an op
+ * queued before a tab switch still runs on its own repo. `release(root)` is for a closed tab: it
+ * cancels the running op and drops the queued ones. Failures go to `onError` (git's error,
+ * verbatim) unless quiet.
  */
 export function useOps(root: string | null, onError: (message: string) => void) {
-  const [panel, setPanel] = useState<OpPanelState | null>(null);
-  const [pending, setPending] = useState(0);
-
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  // The queued op now running (what `cancel` stops) and the op the panel shows.
-  const running = useRef<number | null>(null);
-  const streamed = useRef<number | null>(null);
-  const hideTimer = useRef<ReturnType<typeof setTimeout>>();
+  const lanes = useRef(new Map<string, Lane>());
+  // Lanes are mutated in place; this re-renders the hook's user when one changes.
+  const [, setVersion] = useState(0);
+  const changed = useCallback(() => setVersion((v) => v + 1), []);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+
+  const laneOf = useCallback((r: string) => {
+    let lane = lanes.current.get(r);
+    if (!lane) {
+      lane = newLane();
+      lanes.current.set(r, lane);
+    }
+    return lane;
+  }, []);
 
   useEffect(() => {
     let off: (() => void) | undefined;
     let disposed = false;
+    const all = lanes.current;
     void listen<OpOutputEvent>("op-output", (e) => {
       const { op_id, line, stderr } = e.payload;
-      if (op_id !== streamed.current) return;
-      setPanel((p) => {
-        if (!p) return p;
+      for (const lane of all.values()) {
+        const p = lane.panel;
+        if (lane.streamed !== op_id || !p) continue;
         const keep = p.lines.length >= MAX_PANEL_LINES ? p.lines.slice(p.lines.length - MAX_PANEL_LINES + 1) : p.lines;
-        return { ...p, lines: [...keep, { text: line, stderr }] };
-      });
+        lane.panel = { ...p, lines: [...keep, { text: line, stderr }] };
+        changed();
+        return;
+      }
     }).then((un) => {
       if (disposed) un();
       else off = un;
@@ -83,71 +117,104 @@ export function useOps(root: string | null, onError: (message: string) => void) 
     return () => {
       disposed = true;
       off?.();
-      clearTimeout(hideTimer.current);
+      for (const lane of all.values()) clearTimeout(lane.hideTimer);
     };
-  }, []);
+  }, [changed]);
 
   const run = useCallback<RunOp>(
     (op, opts = {}) => {
       const background = opts.background ?? false;
       const stream = (opts.stream ?? false) && !background;
+      if (root === null) {
+        const error = "No repository is open.";
+        if (!opts.quietError) onErrorRef.current(error);
+        return Promise.resolve({ ok: false, error, cancelled: false });
+      }
+      const lane = laneOf(root);
       const exec = async (): Promise<OpOutcome> => {
-        if (root === null) {
-          const error = "No repository is open.";
-          if (!opts.quietError) onErrorRef.current(error);
-          return { ok: false, error, cancelled: false };
-        }
+        // Its tab closed while this op waited: drop it, as if cancelled.
+        if (lane.released) return { ok: false, error: CANCELLED, cancelled: true };
         const id = ++nextOpId;
-        if (!background) running.current = id;
+        if (!background) lane.running = id;
         if (stream) {
-          clearTimeout(hideTimer.current);
-          streamed.current = id;
-          setPanel({ label: opts.label ?? "", lines: [], running: true, error: null });
+          clearTimeout(lane.hideTimer);
+          lane.streamed = id;
+          lane.panel = { label: opts.label ?? "", lines: [], running: true, error: null };
+          changed();
         }
-        const mine = () => stream && streamed.current === id;
+        const mine = () => stream && lane.streamed === id;
         try {
           const result = await runOp(root, id, op);
           if (mine()) {
-            setPanel((p) => p && { ...p, running: false });
-            hideTimer.current = setTimeout(() => {
-              if (streamed.current !== id) return;
-              streamed.current = null;
-              setPanel(null);
+            lane.panel = lane.panel && { ...lane.panel, running: false };
+            changed();
+            lane.hideTimer = setTimeout(() => {
+              if (lane.streamed !== id) return;
+              lane.streamed = null;
+              lane.panel = null;
+              changed();
             }, PANEL_HIDE_MS);
           }
           return { ok: true, result };
         } catch (e) {
           const error = message(e);
           const cancelled = error === CANCELLED;
-          if (mine()) setPanel((p) => p && { ...p, running: false, error });
+          if (mine()) {
+            lane.panel = lane.panel && { ...lane.panel, running: false, error };
+            changed();
+          }
           // A cancel is what the user asked for: the panel says "Cancelled", no banner.
           if (!cancelled && !opts.quietError) onErrorRef.current(error);
           return { ok: false, error, cancelled };
         } finally {
-          if (running.current === id) running.current = null;
+          if (lane.running === id) lane.running = null;
         }
       };
       if (background) return exec();
-      setPending((n) => n + 1);
-      const next = queue.current.then(exec);
+      lane.pending += 1;
+      changed();
+      const next = lane.queue.then(exec);
       // `exec` never rejects; the catch only keeps the chain alive if that ever changes.
-      queue.current = next.catch(() => undefined);
-      void next.finally(() => setPending((n) => n - 1));
+      lane.queue = next.catch(() => undefined);
+      void next.finally(() => {
+        lane.pending -= 1;
+        changed();
+      });
       return next;
     },
-    [root],
+    [root, laneOf, changed],
   );
 
   const cancel = useCallback(() => {
-    const id = running.current;
+    const id = root !== null ? (lanes.current.get(root)?.running ?? null) : null;
     if (id !== null) void opCancel(id).catch(() => undefined);
-  }, []);
+  }, [root]);
 
   const closePanel = useCallback(() => {
-    clearTimeout(hideTimer.current);
-    streamed.current = null;
-    setPanel(null);
-  }, []);
+    const lane = root !== null ? lanes.current.get(root) : undefined;
+    if (!lane) return;
+    clearTimeout(lane.hideTimer);
+    lane.streamed = null;
+    lane.panel = null;
+    changed();
+  }, [root, changed]);
 
-  return { run, busy: pending > 0, panel, cancel, closePanel };
+  /** A tab of `r` closed: stop its running op, drop its queue and panel. */
+  const release = useCallback(
+    (r: string) => {
+      const lane = lanes.current.get(r);
+      if (!lane) return;
+      lanes.current.delete(r);
+      lane.released = true;
+      clearTimeout(lane.hideTimer);
+      lane.streamed = null;
+      lane.panel = null;
+      if (lane.running !== null) void opCancel(lane.running).catch(() => undefined);
+      changed();
+    },
+    [changed],
+  );
+
+  const lane = root !== null ? lanes.current.get(root) : undefined;
+  return { run, busy: (lane?.pending ?? 0) > 0, panel: lane?.panel ?? null, cancel, closePanel, release };
 }
