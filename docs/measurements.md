@@ -315,3 +315,90 @@ Findings:
 - **The high runs did not reproduce**: 0 of 10 launches over 300 MiB, 0 over 160. Runs 1 and 10 are the highest (140.9, 156.1), with WebContent at about 92 instead of 77 and, in run 10, GPU at 28; the rest sit at 119-128.
 - **Cause: not found.** The conditions differ from Phase 2 in one known way: Phase 2 measured `~/code/team-repo` itself, which the owner uses (590+ refs, 29 stashes, a worktree, and other tools touching it), while this clone has 46 refs, no stashes and no other writers. A ref change from another tool would fire `repo-changed` and a live refresh in `~/code/team-repo`; this was not tested because the task may not read `~/code/team-repo` directly. The next step, if the owner wants one, is to repeat these 10 launches on `~/code/team-repo` with the same counters (read only) and see whether the high runs come with `repo-changed` events.
 - The idle target stays **open as a known issue**: met on every run here, unverified on the owner's real `~/code/team-repo`.
+
+## Phase 5
+
+Date: 2026-11-28. Git sha: e1a1a91 (release build of exactly that commit, `pnpm tauri build --no-bundle`, executable `target/release/gitlane`, copied to the scratch directory before measuring). Method as in Phase 2: `node scripts/measure-memory.mjs gitlane`, fresh `GITLANE_DATA_DIR` and `GITLANE_NO_AUTOFETCH=1` per launch (so these are without background fetch). The team-repo repo is a **throwaway clone** (`git clone ~/code/team-repo` into the scratch directory); `~/code/team-repo` itself was not measured or written. The 100k repo is `~/code/.gitlane-fixtures/synthetic-100k`. One tab. Sizes are MiB, per-process footprint with the process's peak in brackets. Raw script output is not kept in the repo; the tables below carry it.
+
+### Idle: Gitlane on a clone of team-repo (10 launches, settle 60 s)
+
+| run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint |
+|---|---|---|---|---|---|---|---|
+| 1 | 77.5 (171.6) | 27.8 (28.2) | 16.1 (81.9) | 6.6 (7.2) | **128.0** | 288.9 | 148 ms |
+| 2 | 77.6 (156.3) | 27.4 (28.0) | 16.9 (90.5) | 6.2 (7.0) | **127.3** | 281.8 | 150 ms |
+| 3 | 77.3 (136.7) | 26.4 (27.3) | 15.6 (79.5) | 6.3 (7.0) | **126.6** | 251.2 | 154 ms |
+| 4 | 77.1 (134.1) | 26.5 (28.0) | 16.2 (87.3) | 6.5 (7.2) | **125.3** | 257.8 | 161 ms |
+| 5 | 77.0 (135.5) | 25.5 (29.1) | 16.5 (84.3) | 6.4 (7.2) | **125.3** | 255.6 | 158 ms |
+| 6 | 76.6 (135.0) | 25.4 (28.6) | 9.9 (95.0) | 6.4 (7.2) | **118.2** | 264.6 | 160 ms |
+| 7 | 76.5 (134.7) | 26.0 (28.4) | 15.6 (80.7) | 6.3 (7.8) | **124.5** | 252.3 | 149 ms |
+| 8 | 154.8 (278.0) | 25.3 (27.4) | 88.9 (89.0) | 6.5 (7.1) | **276.2** | 402.5 | 154 ms |
+| 9 | 77.6 (135.1) | 26.0 (27.2) | 16.5 (87.3) | 6.7 (8.5) | **126.8** | 258.1 | 157 ms |
+| 10 | 78.0 (143.4) | 26.0 (29.0) | 17.1 (87.9) | 6.9 (8.4) | **128.3** | 267.1 | 179 ms |
+
+Median TOTAL **126.7**, worst **276.2** (run 8), best 118.2. Nine of ten runs sit at 118-128. Run 8 is the intermittent high mode seen in Phase 2 (WebContent about 155 instead of 77, GPU 89 instead of 16): it reappeared, on a clone with one tab and no other writers, though smaller than Phase 2's worst (359.6). It is below 300 here, so the target is met on every run measured, but the cause is still not found (see "Phase 5: idle memory investigation" above, where 10 launches of a build with counters showed no high run).
+
+### Idle: Gitlane on `synthetic-100k` (3 launches, settle 20 s)
+
+| run | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL | first_paint |
+|---|---|---|---|---|---|---|---|
+| 1 | 81.5 (146.5) | 46.6 (57.2) | 15.9 (82.4) | 6.7 (7.5) | **150.7** | 293.5 | 540 ms |
+| 2 | 81.8 (150.5) | 40.7 (57.2) | 16.6 (87.7) | 6.8 (8.0) | **145.9** | 303.4 | 530 ms |
+| 3 | 82.5 (148.1) | 55.0 (55.7) | 16.5 (92.8) | 6.6 (7.8) | **160.6** | 304.4 | 537 ms |
+
+The settle was shortened to 20 s here because this repo was only needed for first paint; idle on it is a sanity figure, not a target measurement.
+
+### Peak: clone of team-repo with the `package-lock.json` diff open (3 runs)
+
+Commit `2639c0785016039ff723dcc5d94c6a7bed94e534` (the Phase 2 peak commit, +22,214 / -51 lines). Sample A is 20 s after `diff_open`; sample B is 60 s after `diff_closed`.
+
+| run | sample | WebContent | gitlane | GPU | Networking | TOTAL | PEAK TOTAL |
+|---|---|---|---|---|---|---|---|
+| 1 | A | 93.4 (172.5) | 34.1 (36.7) | 16.4 (87.7) | 6.5 (7.6) | **150.3** | 304.5 |
+| 1 | B | 90.8 (172.5) | 26.5 (36.7) | 17.0 (87.7) | 6.5 (7.6) | **140.8** | 304.5 |
+| 2 | A | 119.7 (168.7) | 26.1 (35.2) | 80.7 (85.7) | 6.6 (7.6) | **233.1** | 297.1 |
+| 2 | B | 95.5 (168.7) | 26.1 (35.2) | 17.6 (85.7) | 6.5 (7.6) | **145.7** | 297.1 |
+| 3 | A | 94.7 (174.5) | 26.3 (35.8) | 17.1 (90.3) | 6.2 (7.5) | **144.3** | 308.0 |
+| 3 | B | 90.1 (174.5) | 26.4 (35.8) | 17.5 (90.3) | 6.4 (7.5) | **140.3** | 308.0 |
+
+`diff_open`: 44, 85 and 51 ms; first_paint 201, 167 and 171 ms; `diff_closed` was reported in every run. Run 2 sample A shows the same GPU jump (80.7) as the idle high runs; it was back to 17.6 at sample B. The check measures memory, not what is drawn; the large-diff look is on the Phase 2 owner checklist.
+
+### GitKraken
+
+**Not measured by Claude.** `node scripts/measure-memory.mjs gitkraken` reads GitKraken's processes and GitKraken belongs to the owner (builder call 6); it is the first item of the owner checklist below. The "at most one third of GitKraken" half of the idle target is therefore unverified; the earlier read-only figure (1323.3 MiB, repos open unknown) is in the Phase 2 section.
+
+### Target check
+
+| target | result |
+|---|---|
+| idle <= 300 MiB, team-repo clone, every one of 10 launches | PASS: median 126.7, worst 276.2. One of ten launches was in the high mode (276.2); the intermittent issue is not root-caused and the margin on that run is 24 MiB |
+| idle <= 300 MiB, synthetic-100k | PASS, worst 160.6 (settle 20 s) |
+| peak <= 450 MiB (diff open) | PASS, worst sample A 233.1 (worst PEAK TOTAL, an upper bound, 308.0) |
+| back under idle target within a minute of closing | PASS, worst sample B 145.7 |
+| first paint < 500 ms, team-repo clone | PASS, worst 179 ms (idle runs), 201 ms (peak runs, which load a diff afterwards) |
+| first paint < 1 s, synthetic-100k | PASS, 530-540 ms (Phase 2: 502-526 ms) |
+| idle <= 1/3 of GitKraken | **Not measured** (owner checklist) |
+
+Not tested: the conflict editor open on a large file (the spec's other peak condition; Phase 4 left it as an owner item), the default configuration with background fetch on, and the owner's real `~/code/team-repo`.
+
+## Phase 5 owner checklist
+
+Gitlane is the app under test; GitKraken and `~/code/team-repo` belong to the owner, so nothing here was run by Claude.
+
+- [ ] **GitKraken comparison.** With only team-repo open in GitKraken, idle for 60 s, run `node scripts/measure-memory.mjs gitkraken` and record the TOTAL here: ______ MiB. Then Gitlane's idle median (126.7 on the clone) against it: the target is Gitlane at most one third of GitKraken's figure and at most 300 MiB. Record PASS or FAIL.
+- [ ] **A normal working day in Gitlane instead of GitKraken.** Commit, fetch, push, create and switch branches, stash and pop, a rebase, and a conflict. Write every rough edge below (what you did, what you expected, what happened):
+  - ______
+- [ ] **Each shortcut in the help overlay (open it with ⌘/).** Try each in the built app; a shortcut must do its action, must be ignored while typing in a field (except the ⌘ ones), and must not fire for an action that is disabled in the UI:
+  - [ ] ⌘/ opens and closes the overlay, and the overlay lists every row below
+  - [ ] ⌘F find commits
+  - [ ] ⌘R reload the tab
+  - [ ] ⌘⇧F fetch
+  - [ ] ⌘⇧L pull (repo default mode)
+  - [ ] ⌘⇧P push
+  - [ ] ⌘B new branch
+  - [ ] ⌘⇧S stash changes
+  - [ ] ⌘W close tab
+  - [ ] Esc closes the open diff view and the conflict view
+  - [ ] ⌘⏎ commits from the commit box
+  - [ ] With a toolbar button disabled (for example while an op runs in this tab), its shortcut does nothing
+- [ ] **Idle memory on the real repo, read-only.** With only `~/code/team-repo` open in Gitlane (it is never written to: auto-fetch is off for the measuring script), run `node scripts/measure-memory.mjs gitlane --binary target/release/gitlane --repo ~/code/team-repo --settle 60` several times and record each TOTAL: ______. Phase 2's high runs (182-360 MiB) happened on the real repo and the Phase 5 clone showed one high run in 10 (276.2), so note any run above 160 and whether the app printed a second `first_paint` line. If the high runs come with `repo-changed` events, that is the lead the investigation section describes.
+- [ ] **Uninstall GitKraken.** This is the success test for Phase 5. Do it only after the items above; record the date and anything that made you hesitate: ______.
