@@ -1,3 +1,59 @@
 # Gitlane
 
-Gitlane is a personal macOS (Apple Silicon) Git GUI, a GitKraken replacement, built with Tauri 2, React/TypeScript and Vite, with Git logic in a Rust core crate (`crates/gitlane-core`). Prerequisites: Rust via Homebrew `rustup`, Node 22, and pnpm 9. Run `pnpm install` once, then `pnpm tauri dev` to launch the app, and `cargo test --workspace` (plus `pnpm test`) to run the tests.
+Gitlane is a personal Git GUI for macOS (Apple Silicon), built to replace GitKraken for everyday work: commit graph, staging (file, hunk and line), commit, fetch, pull, push, branches, stashes, tags, worktrees, interactive rebase, conflicts, and a keyboard-driven workflow. It is built with Tauri 2, React and TypeScript, with all Git logic in a Rust core crate (`crates/gitlane-core`). It runs your system `git`, so your existing SSH keys and credential helpers are used unchanged.
+
+## Requirements
+
+- macOS on Apple Silicon (arm64)
+- Git (Xcode Command Line Tools is enough)
+- Rust, installed with Homebrew: `brew install rustup`, then `rustup-init -y`
+- Node 22: `brew install node@22`
+- pnpm 9.15.9 (the install script enables it through Corepack when available)
+
+## Install on a Mac
+
+From a clone of this repository:
+
+```bash
+scripts/install.sh
+```
+
+The script checks the requirements, installs the locked JavaScript dependencies, builds `Gitlane.app` in release mode, and copies it to `/Applications` (or `~/Applications` if `/Applications` is not writable). It does not change your shell profile.
+
+If `cargo` is not found after installing rustup, open a new terminal, or add rustup's bin directory to your `PATH` yourself. The first time you open the app, right-click it in Finder and choose **Open**: it is built locally and is not notarized, so macOS asks once.
+
+To remove it: `rm -rf /Applications/Gitlane.app`. Gitlane keeps its own data (the list of open tabs and view state) in the app's data folder; deleting that folder resets it. No repository is changed by uninstalling.
+
+## Develop
+
+```bash
+pnpm install
+pnpm tauri dev          # run the app with hot reload
+```
+
+Tests:
+
+```bash
+cargo test --workspace  # Rust core and integration tests (real git on throwaway repositories)
+cargo clippy --workspace --all-targets -- -D warnings
+pnpm test               # UI tests (Vitest)
+pnpm build              # type-check and production build
+```
+
+Cargo needs the rustup bin directory on `PATH` in every shell (for example `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"`).
+
+## Layout
+
+- `src/` — React UI (graph, side panel, diff, WIP and commit box, rebase editor, conflict editor, keyboard shortcuts)
+- `src-tauri/` — Tauri shell: commands, the per-repo session that wraps every write, the window
+- `crates/gitlane-core/` — Git logic: status, diffs, staging and patches, branches, remotes, history rewriting, conflicts, the editor helper used for rebase messages
+- `scripts/` — `install.sh`, and the memory measurement script (`pnpm measure`)
+- `docs/` — the design spec, the implementation plans for each phase, and `measurements.md` (performance results and the owner checklists)
+
+## Keyboard
+
+Press **⌘/** in the app to see every shortcut. Shortcuts are defined in one table (`src/keys/actions.ts`). Keys are ignored while you type in a text field, except the few that are safe there.
+
+## Status
+
+Phases 0 to 5 of the design spec are implemented. The owner's checks that need the real app are listed in `docs/measurements.md` (one checklist per phase). Known open items are listed at the end of the Phase 5 section there.
