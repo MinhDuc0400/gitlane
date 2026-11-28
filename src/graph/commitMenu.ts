@@ -52,13 +52,13 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx & CommitMenuRewrite
   const busy = ctx.status?.operation != null;
   const target = ctx.status?.branch ?? "HEAD";
 
-  const runNote = async (op: Op, opts?: RunOpts): Promise<OpOutcome> => {
+  const runNote = async (op: Op, opts?: RunOpts, what?: string): Promise<OpOutcome> => {
     const out = await ctx.run(op, opts);
-    const text = noteText(out);
+    const text = noteText(out, what);
     if (text) ctx.toast(text);
     return out;
   };
-  const reset = (mode: ResetMode): (() => void) => () => void runNote({ kind: "Reset", sha: row.sha, mode });
+  const reset = (mode: ResetMode): (() => void) => () => void runNote({ kind: "Reset", sha: row.sha, mode }, undefined, `reset to ${sha7}`);
   const act = (label: string, fn: () => void | Promise<unknown>): MenuEntry => ({
     label,
     enabled: !busy,
@@ -152,7 +152,7 @@ export function commitMenu(row: GraphRow, ctx: CommitMenuCtx & CommitMenuRewrite
           action: () =>
             void (async () => {
               if (await ctx.confirm(`Hard reset ${target} to ${sha7}? Uncommitted changes will be lost.`, "Hard reset")) {
-                await runNote({ kind: "Reset", sha: row.sha, mode: "Hard" });
+                await runNote({ kind: "Reset", sha: row.sha, mode: "Hard" }, undefined, `reset to ${sha7}`);
               }
             })(),
         },

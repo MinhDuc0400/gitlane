@@ -27,9 +27,14 @@ export type RunOp = (op: Op, opts?: RunOpts) => Promise<OpOutcome>;
 /**
  * The message a caller should toast for `out`, if any. A result with a restore point gets its
  * toast (message plus the Restore action) from the app's tracked run, so callers leave it alone.
+ * `what` (e.g. "merge of side") is for ops that can succeed without changing anything: a success
+ * with neither a restore point nor a message then says "Nothing to do: {what}."
  */
-export const noteText = (out: OpOutcome): string | null =>
-  out.ok && out.result.message && !out.result.restore ? out.result.message : null;
+export const noteText = (out: OpOutcome, what?: string): string | null => {
+  if (!out.ok || out.result.restore) return null;
+  if (out.result.message) return out.result.message;
+  return what ? `Nothing to do: ${what}.` : null;
+};
 
 export interface OpPanelState {
   label: string;

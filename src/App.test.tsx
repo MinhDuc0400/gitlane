@@ -1052,3 +1052,63 @@ test("each tab has its own op queue, panel and busy toolbar; closing a tab cance
   expect((await lastPane().rowMenu!(row)).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
   expect(screen.getByRole("button", { name: "Fetch" })).toBeEnabled();
 });
+
+test("restored_toast_says_restored", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ restore: point }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({ message: "Restored main to before1." }));
+  fireEvent.click(screen.getByRole("button", { name: "Restore previous state" }));
+  await flushAll();
+  await flushAll();
+  expect(screen.getByRole("status")).toHaveTextContent("Restored main to before1.");
+});
+
+test("banner_result_toasts", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(
+    wipStatus({ operation: { kind: "Rebase", step: 1, total: 2, head_name: "main" } }),
+  );
+  vi.mocked(ask).mockResolvedValue(true);
+  render(<App />);
+  await screen.findByRole("button", { name: "Continue" });
+  for (const [name, msg] of [["Continue", "Continued."], ["Skip…", "Skipped."], ["Abort…", "Aborted."]]) {
+    vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ message: msg }));
+    fireEvent.click(screen.getByRole("button", { name }));
+    await flushAll();
+    await flushAll();
+    expect(screen.getByRole("status"), name).toHaveTextContent(msg);
+  }
+});
+
+test("close_tab_prunes_restore_point", async () => {
+  const sTab = { path: "/s", repo: { root: "/s", git_dir: "/s/.git", name: "s", head: { kind: "Branch" as const, name: "main" } }, error: null };
+  const both: TabsView = { tabs: [repoTab.tabs[0], sTab], active: 0 };
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(both);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  const point = { label: "Reset main", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+  vi.mocked(api.runOp).mockReset().mockResolvedValueOnce(done({ restore: point }));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  const row = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).toContain("Restore previous state (Reset main)");
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(both);
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  expect((await lastPane().rowMenu!(row)).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+});

@@ -179,7 +179,10 @@ export default function App() {
         // The one toast for this result: callers skip their own when there is a restore point.
         toast(out.result.message ?? `${restore.label} done.`, {
           label: "Restore previous state",
-          run: () => void rawRun({ kind: "Restore", point: restore }, { stream: false }),
+          run: () =>
+            void rawRun({ kind: "Restore", point: restore }, { stream: false }).then((r) => {
+              if (r.ok && r.result.message) toast(r.result.message);
+            }),
         });
       }
       if (open_path) void run(() => openRepoTab(open_path));
@@ -206,9 +209,9 @@ export default function App() {
   // Either one moves the operation on (or ends it), so an open conflict view is stale: close it.
   // Skip is a confirmed discard and closes first; Continue closes only once git accepts it, so a
   // refusal leaves the view (and its unsaved Output edits) open.
-  const step = async (op: Op, label: string) => {
+  const step = async (op: Op, label: string, stream = true) => {
     if (op.kind !== "Continue") setConflict(null);
-    const out = await ops.run(op, { stream: true, label });
+    const out = await ops.run(op, { stream, label });
     if (op.kind === "Continue" && out.ok) setConflict(null);
     const text = noteText(out);
     if (text) toast(text);
@@ -497,10 +500,7 @@ export default function App() {
           busy={ops.busy}
           onContinue={() => void step({ kind: "Continue" }, "Continue")}
           onSkip={() => void step({ kind: "Skip" }, "Skip")}
-          onAbort={() => {
-            setConflict(null);
-            void ops.run({ kind: "Abort" }, { stream: false });
-          }}
+          onAbort={() => void step({ kind: "Abort" }, "Abort", false)}
           onResolve={() => openConflict(conflictList[0])}
         />
       )}
