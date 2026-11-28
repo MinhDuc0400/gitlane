@@ -23,3 +23,16 @@ test("closed overlay renders nothing; the close button closes it", () => {
   fireEvent.click(screen.getByRole("button", { name: "Close shortcuts" }));
   expect(onClose).toHaveBeenCalledTimes(1);
 });
+
+test("opening moves focus into the overlay; Escape there closes it", () => {
+  const onClose = vi.fn();
+  const view = render(<HelpOverlay open={false} onClose={onClose} />);
+  view.rerender(<HelpOverlay open onClose={onClose} />);
+  const dialog = screen.getByRole("dialog", { name: "Keyboard shortcuts" });
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  document.activeElement!.dispatchEvent(ev);
+  expect(onClose).toHaveBeenCalledTimes(1);
+  // Handled here, so the app-wide Esc does not close a view behind it as well.
+  expect(ev.defaultPrevented).toBe(true);
+});

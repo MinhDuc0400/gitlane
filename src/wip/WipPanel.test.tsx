@@ -169,3 +169,20 @@ test("committing runs a streamed Commit op", async () => {
     ),
   );
 });
+
+test("a commit cancelled after HEAD moved clears the box (the commit exists); a plain cancel keeps it", async () => {
+  const point = { label: "commit", before: "b1", after: "a1", branch: "refs/heads/main", mode: "Soft" as const };
+  run.mockResolvedValueOnce({ ok: false, error: "Cancelled", cancelled: true, restore: point });
+  panel(status({ staged: [file("a.ts")] }));
+  const summary = screen.getByPlaceholderText("Summary") as HTMLInputElement;
+  fireEvent.change(summary, { target: { value: "Hello" } });
+  fireEvent.click(screen.getByRole("button", { name: "Commit changes to 1 file" }));
+  await waitFor(() => expect(summary.value).toBe(""));
+
+  run.mockResolvedValueOnce({ ok: false, error: "Cancelled", cancelled: true });
+  fireEvent.change(summary, { target: { value: "Again" } });
+  fireEvent.click(screen.getByRole("button", { name: "Commit changes to 1 file" }));
+  await waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(summary.value).toBe("Again");
+});

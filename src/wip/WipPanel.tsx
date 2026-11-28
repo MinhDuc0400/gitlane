@@ -57,8 +57,11 @@ export function WipPanel({ root, status, ops, onOpenFile, onOpenConflict, onErro
     ]).catch((e) => onError(message(e)));
   };
 
-  const commit = async (msg: string, amend: boolean) =>
-    (await run({ kind: "Commit", message: msg, amend }, { stream: true, label: "Commit" })).ok;
+  // A cancel that landed after HEAD moved still made the commit, so the box clears then too.
+  const commit = async (msg: string, amend: boolean) => {
+    const out = await run({ kind: "Commit", message: msg, amend }, { stream: true, label: "Commit" });
+    return out.ok || (out.cancelled && out.restore !== undefined);
+  };
 
   return (
     <div className="wip-panel">

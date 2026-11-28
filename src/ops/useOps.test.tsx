@@ -148,7 +148,7 @@ test("failed stream op keeps the panel open until closed", async () => {
   });
   await flush();
   expect(hook.result.current.panel).toMatchObject({ running: false, error: "hook failed" });
-  expect(onError).toHaveBeenCalledWith("hook failed");
+  expect(onError).toHaveBeenCalledWith("hook failed", "/repo");
   act(() => {
     vi.advanceTimersByTime(5000);
   });
@@ -211,7 +211,7 @@ test("failure_calls_onError_unless_quiet", async () => {
   expect(await a).toEqual({ ok: false, error: "error: pathspec", cancelled: false });
   expect(await b).toEqual({ ok: false, error: "quiet one", cancelled: false });
   expect(onError).toHaveBeenCalledTimes(1);
-  expect(onError).toHaveBeenCalledWith("error: pathspec");
+  expect(onError).toHaveBeenCalledWith("error: pathspec", "/repo");
 });
 
 test("background_bypasses_queue", async () => {
@@ -373,4 +373,41 @@ test("closing_tab_releases_queue", async () => {
   hook.rerender({ root: "/a" });
   expect(hook.result.current.busy).toBe(false);
   expect(hook.result.current.panel).toBeNull();
+});
+
+test("onError names the root the failed op ran on", async () => {
+  const a = deferred<OpResult>();
+  runOp.mockReturnValueOnce(a.promise);
+  const { hook, onError } = tabs();
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  hook.rerender({ root: "/b" });
+  a.reject("boom");
+  await flush();
+  expect(onError).toHaveBeenCalledWith("boom", "/a");
+});
+
+test("runningLabel names a root's running op until it ends", async () => {
+  const a = deferred<OpResult>();
+  runOp.mockReturnValueOnce(a.promise).mockReturnValueOnce(new Promise(() => {}));
+  const { hook } = tabs();
+  expect(hook.result.current.runningLabel("/a")).toBeNull();
+  act(() => {
+    void hook.result.current.run({ kind: "Push", force: false }, { stream: true, label: "Push" });
+  });
+  await flush();
+  hook.rerender({ root: "/b" });
+  expect(hook.result.current.runningLabel("/a")).toBe("Push");
+  expect(hook.result.current.runningLabel("/b")).toBeNull();
+  a.resolve(OK);
+  await flush();
+  expect(hook.result.current.runningLabel("/a")).toBeNull();
+  // Without a label the op's kind stands in; a background op is not "running" in the queue.
+  act(() => {
+    void hook.result.current.run({ kind: "StageAll" });
+  });
+  await flush();
+  expect(hook.result.current.runningLabel("/b")).toBe("StageAll");
 });

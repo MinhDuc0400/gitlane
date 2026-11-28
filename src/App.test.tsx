@@ -1051,7 +1051,8 @@ test("each tab has its own op queue, panel and busy toolbar; closing a tab cance
   expect(screen.queryByRole("region", { name: "Operation output" })).toBeNull();
   expect(screen.getByRole("button", { name: "Fetch" })).toBeEnabled();
 
-  // Closing /r cancels its push; /s is left alone.
+  // Closing /r cancels its push (after asking); /s is left alone.
+  vi.mocked(ask).mockResolvedValueOnce(true);
   vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
   fireEvent.click(screen.getByRole("button", { name: "Close r" }));
   await flushAll();
@@ -1128,4 +1129,178 @@ test("close_tab_prunes_restore_point", async () => {
   await act(async () => listeners["tabs-changed"]());
   await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
   expect((await lastPane().rowMenu!(row)).map((i) => i.label)).not.toContain("Restore previous state (Reset main)");
+});
+
+const sTab = { path: "/s", repo: { root: "/s", git_dir: "/s/.git", name: "s", head: { kind: "Branch" as const, name: "main" } }, error: null };
+const rAndS: TabsView = { tabs: [repoTab.tabs[0], sTab], active: 0 };
+const resetPoint = { label: "reset to before1", before: "before1", after: "after1", branch: "refs/heads/main", mode: "Mixed" as const };
+const fRow = { sha: "f".repeat(40), summary: "s" } as GraphRow;
+const restoreItem = "Restore previous state (reset to before1)";
+
+test("⌘ shortcuts other than help stop at an open dialog", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.closeTab).mockReset().mockResolvedValue({ tabs: [], active: null });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await flushAll();
+  fireEvent.keyDown(document.body, { key: "b", metaKey: true });
+  const dialog = await screen.findByRole("dialog", { name: "Create branch" });
+  // ⌘W from the dialog's field and from outside it: the tab stays.
+  fireEvent.keyDown(document.activeElement!, { key: "w", metaKey: true });
+  fireEvent.keyDown(document.body, { key: "w", metaKey: true });
+  expect(api.closeTab).not.toHaveBeenCalled();
+  // ⌘B again does not stack a second prompt.
+  fireEvent.keyDown(document.body, { key: "b", metaKey: true });
+  await flushAll();
+  expect(screen.getAllByRole("dialog")).toEqual([dialog]);
+  // ⌘/ still opens the shortcut list.
+  fireEvent.keyDown(document.body, { key: "/", metaKey: true });
+  expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+});
+
+test("closing a tab whose repo has a running op asks first; declining keeps the tab and the op", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  vi.mocked(api.closeTab).mockReset().mockResolvedValue({ tabs: [], active: null });
+  vi.mocked(api.runOp).mockReset().mockReturnValueOnce(new Promise(() => {}));
+  vi.mocked(ask).mockReset().mockResolvedValue(false);
+  vi.mocked(showContextMenu).mockReset().mockResolvedValue(undefined);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await flushAll();
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await flushAll();
+  const question = ["Close this tab? The running push will be cancelled.", expect.objectContaining({ okLabel: "Close tab" })];
+
+  fireEvent.keyDown(document.body, { key: "w", metaKey: true });
+  await flushAll();
+  expect(ask).toHaveBeenCalledWith(...question);
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  fireEvent.contextMenu(screen.getByRole("tab", { name: /^r/ }));
+  await flushAll();
+  const menuCalls = vi.mocked(showContextMenu).mock.calls;
+  const items = menuCalls[menuCalls.length - 1][0];
+  act(() => items.find((i) => i.label === "Close tab")!.action!());
+  await flushAll();
+  expect(ask).toHaveBeenCalledTimes(3);
+  expect(api.closeTab).not.toHaveBeenCalled();
+  expect(api.opCancel).not.toHaveBeenCalled();
+  expect(screen.getByRole("region", { name: "Operation output" })).toBeInTheDocument();
+
+  vi.mocked(ask).mockResolvedValueOnce(true);
+  fireEvent.keyDown(document.body, { key: "w", metaKey: true });
+  await flushAll();
+  expect(api.closeTab).toHaveBeenCalledWith("/r");
+  expect(api.opCancel).toHaveBeenCalledTimes(1);
+});
+
+test("a cancel after HEAD moved toasts that the change was made, with Restore", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  vi.mocked(api.runOp).mockReset().mockRejectedValueOnce({ message: "Cancelled", restore: resetPoint });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  expect(screen.getByRole("status")).toHaveTextContent("Cancelled, but the reset to before1 was already made.");
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({}));
+  fireEvent.click(screen.getByRole("button", { name: "Restore previous state" }));
+  await flushAll();
+  expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point: resetPoint });
+});
+
+test("an op's error and toast name its repo when another tab is active", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
+  let failPull!: (e: unknown) => void;
+  let rejectPush!: (e: unknown) => void;
+  vi.mocked(api.runOp)
+    .mockReset()
+    .mockReturnValueOnce(new Promise((_, rej) => (failPull = rej)))
+    .mockReturnValueOnce(new Promise((_, rej) => (rejectPush = rej)));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await flushAll();
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: 1 });
+  fireEvent.click(screen.getByRole("tab", { name: /^s/ }));
+  await flushAll();
+  await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
+  await act(async () => failPull("fatal: no upstream"));
+  expect(screen.getByRole("alert")).toHaveTextContent("r: fatal: no upstream");
+
+  // Back on /r a push is rejected after switching to /s again: the toast names r.
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce(rAndS);
+  fireEvent.click(screen.getByRole("tab", { name: /^r/ }));
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  await flushAll();
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await flushAll();
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: 1 });
+  fireEvent.click(screen.getByRole("tab", { name: /^s/ }));
+  await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
+  await act(async () => rejectPush(" ! [rejected]        main -> main (non-fast-forward)"));
+  await flushAll();
+  expect(screen.getByRole("status")).toHaveTextContent("r: Push was rejected.");
+});
+
+test("a late success after its tab closed stores no restore point and toasts nothing", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  vi.mocked(ask).mockReset().mockResolvedValue(true);
+  let finish!: (v: unknown) => void;
+  vi.mocked(api.runOp).mockReset().mockReturnValueOnce(new Promise((res) => (finish = res)) as never);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  expect(api.opCancel).toHaveBeenCalledTimes(1);
+  // The cancel came too late: the op still succeeded, with a restore point.
+  await act(async () => finish(done({ restore: resetPoint })));
+  await flushAll();
+  expect(screen.queryByRole("status")).toBeNull();
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  expect((await lastPane().rowMenu!(fRow)).map((i) => i.label)).not.toContain(restoreItem);
+});
+
+test("closing one of two tabs on the same repo keeps its running op and restore point", async () => {
+  const twin = { ...repoTab.tabs[0], path: "/r/sub" };
+  const twins: TabsView = { tabs: [repoTab.tabs[0], twin], active: 0 };
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(twins);
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ head: "after1" }));
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  vi.mocked(ask).mockReset().mockResolvedValue(false);
+  vi.mocked(api.runOp)
+    .mockReset()
+    .mockResolvedValueOnce(done({ restore: resetPoint }))
+    .mockReturnValueOnce(new Promise(() => {}));
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().wip).toBeTruthy());
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+  await flushAll();
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await flushAll();
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [twin], active: 0 });
+  fireEvent.click(screen.getAllByRole("button", { name: "Close r" })[0]);
+  await flushAll();
+  // Not the last tab on /r: nothing is cancelled, so there is nothing to ask.
+  expect(ask).not.toHaveBeenCalled();
+  expect(api.closeTab).toHaveBeenCalledWith("/r");
+  expect(api.opCancel).not.toHaveBeenCalled();
+  expect(screen.getByRole("region", { name: "Operation output" })).toBeInTheDocument();
+  expect((await lastPane().rowMenu!(fRow)).map((i) => i.label)).toContain(restoreItem);
 });

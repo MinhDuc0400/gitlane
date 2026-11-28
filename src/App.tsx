@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   closeTab,
   commitDetails,
@@ -67,6 +67,9 @@ const diffKey = (s: DiffSource) =>
   s.kind === "commit" ? `c:${s.sha}:${s.parent}:${s.file.path}` : `w:${s.staged}:${s.file.path}`;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+
+/** The repo's name for a message: the last component of its root. */
+const repoName = (root: string) => root.replace(/\/+$/, "").split("/").pop() || root;
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
@@ -162,9 +165,28 @@ export default function App() {
   const current = view.active !== null ? view.tabs[view.active] : undefined;
   const root = current?.repo?.root ?? null;
 
+  // The active root and the roots with an open tab, read by ops that finish later. A closing
+  // tab's root leaves `openRoots` as soon as it is released, before the new tab list renders.
+  const activeRoot = useRef<string | null>(root);
+  activeRoot.current = root;
+  const openRoots = useRef(new Set<string>());
+  openRoots.current = new Set(view.tabs.flatMap((t) => (t.repo ? [t.repo.root] : [])));
+  // A message about a repo that is not the active tab says which repo it is ("team-repo: …").
+  const named = useCallback(
+    (r: string | null, text: string) => (r !== null && r !== activeRoot.current ? `${repoName(r)}: ${text}` : text),
+    [],
+  );
+  const toastFor = useCallback(
+    (r: string | null) => (text: string, action?: ToastAction) => toast(named(r, text), action),
+    [toast, named],
+  );
+  // The toast every root-bound caller gets: its later messages still name their repo.
+  const rootToast = useMemo(() => toastFor(root), [toastFor, root]);
+
   // Every write runs through here, one at a time per repo; failures show git's error in the banner.
-  const rawOps = useOps(root, setError);
-  const { run: rawRun, release } = rawOps;
+  const opError = useCallback((text: string, r: string | null) => setError(named(r, text)), [named]);
+  const rawOps = useOps(root, opError);
+  const { run: rawRun, release, runningLabel } = rawOps;
 
   // The newest restore point per repo; one is valid only while HEAD is still where the op left it
   // (the commit menu checks that, and core refuses otherwise).
@@ -172,43 +194,55 @@ export default function App() {
   const trackedRun = useCallback<RunOp>(
     async (op, opts) => {
       const out = await rawRun(op, opts);
-      if (!out.ok) {
-        // Cancelled after HEAD moved: the move can still be undone from the commit menu.
-        const restore = out.restore;
-        if (restore && root !== null) setRestorePoints((m) => ({ ...m, [root]: restore }));
-        return out;
-      }
-      const { restore, open_path } = out.result;
-      if (restore && root !== null && op.kind !== "Restore") {
+      // Its tab closed while the op ran (a cancel that came too late): it must not bring the
+      // repo's restore point or a toast back.
+      if (root === null || !openRoots.current.has(root)) return out;
+      const say = toastFor(root);
+      const keep = (restore: RestorePoint, text: string) => {
         setRestorePoints((m) => ({ ...m, [root]: restore }));
         // The one toast for this result: callers skip their own when there is a restore point.
-        toast(out.result.message ?? `${restore.label} done.`, {
+        say(text, {
           label: "Restore previous state",
           run: () =>
             void rawRun({ kind: "Restore", point: restore }, { stream: false }).then((r) => {
-              if (r.ok && r.result.message) toast(r.result.message);
+              if (r.ok && r.result.message) say(r.result.message);
             }),
         });
+      };
+      if (!out.ok) {
+        // Cancelled after HEAD moved: the change exists, and can still be undone.
+        if (out.restore) keep(out.restore, `Cancelled, but the ${out.restore.label} was already made.`);
+        return out;
       }
+      const { restore, open_path } = out.result;
+      if (restore && op.kind !== "Restore") keep(restore, out.result.message ?? `${restore.label} done.`);
       if (open_path) void run(() => openRepoTab(open_path));
       return out;
     },
-    [rawRun, root, toast, run],
+    [rawRun, root, toastFor, run],
   );
   const ops = { ...rawOps, run: trackedRun };
 
   // Closing a tab ends its repo's ops: the running one is cancelled, queued ones dropped, and its
-  // restore point forgotten. Another tab on the same repo keeps them.
-  const closeRepoTab = (path: string) =>
-    run(async () => {
-      const closing = view.tabs.find((t) => t.path === path)?.repo?.root ?? null;
+  // restore point forgotten. Another tab on the same repo keeps them. Cancelling a running op
+  // asks first.
+  const closeRepoTab = async (path: string) => {
+    const closing = view.tabs.find((t) => t.path === path)?.repo?.root ?? null;
+    const last = closing !== null && view.tabs.filter((t) => t.repo?.root === closing).length === 1;
+    const label = last ? runningLabel(closing) : null;
+    if (label !== null && !(await confirmAction(`Close this tab? The running ${label.toLowerCase()} will be cancelled.`, "Close tab"))) {
+      return;
+    }
+    await run(async () => {
       const next = await closeTab(path);
       if (closing !== null && !next.tabs.some((t) => t.repo?.root === closing)) {
+        openRoots.current.delete(closing);
         release(closing);
         setRestorePoints(({ [closing]: _, ...rest }) => rest);
       }
       return next;
     });
+  };
   // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
   // restore point, which trackedRun shows) or any other message git's step returned.
   // Either one moves the operation on (or ends it), so an open conflict view is stale: close it.
@@ -219,7 +253,7 @@ export default function App() {
     const out = await ops.run(op, { stream, label });
     if (op.kind === "Continue" && out.ok) setConflict(null);
     const text = noteText(out);
-    if (text) toast(text);
+    if (text) rootToast(text);
   };
 
   // Refs changed outside the app (terminal, agents): refresh the active tab's HEAD label and
@@ -340,7 +374,7 @@ export default function App() {
       onGraphFilter(summary.filter);
       return true;
     } catch (e) {
-      toast(message(e));
+      rootToast(message(e));
       return false;
     }
   };
@@ -414,7 +448,7 @@ export default function App() {
   const side = useSidePanelData(root, `${JSON.stringify(filter)}#${sideReload}`);
   const { prompt, host: promptHost } = usePrompt();
   const { openEditor, host: rebaseHost } = useRebaseEditor();
-  const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast };
+  const refCtx: RefMenuCtx = { run: ops.run, prompt, confirm: confirmAction, toast: rootToast };
   const refMenu = (items: MenuEntry[]) => void showContextMenu(items).catch((e) => toast(message(e)));
 
   const savePatch = async (sha: string, summary: string) => {
@@ -426,9 +460,9 @@ export default function App() {
       });
       if (!dest) return;
       await createPatch(root, sha, dest);
-      toast("Patch saved.");
+      rootToast("Patch saved.");
     } catch (e) {
-      toast(message(e));
+      rootToast(message(e));
     }
   };
   const rowMenu = async (row: GraphRow): Promise<MenuEntry[]> => {
@@ -444,7 +478,7 @@ export default function App() {
       run: ops.run,
       prompt,
       confirm: confirmAction,
-      toast,
+      toast: rootToast,
       savePatch,
       copy: (text) => void writeText(text).catch((e) => toast(message(e))),
     });
@@ -497,7 +531,7 @@ export default function App() {
         onAdd={() => void onAdd()}
         onContextMenu={onTabMenu}
       />
-      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={toast} stashes={side.data?.stashes ?? []} prompt={prompt} />}
+      {root && <Toolbar root={root} status={wipStatus} ops={ops} toast={rootToast} stashes={side.data?.stashes ?? []} prompt={prompt} />}
       {root && wipStatus?.operation && (
         <OperationBanner
           op={wipStatus.operation}
@@ -592,7 +626,7 @@ export default function App() {
                   ops={ops}
                   onOpenFile={(file, staged) => setDiff({ source: { kind: "wip", file, staged } })}
                   onOpenConflict={(file) => openConflict(conflictList.find((c) => c.path === file.path))}
-                  onError={toast}
+                  onError={rootToast}
                 />
               )}
               {selectedSha && (
@@ -602,7 +636,7 @@ export default function App() {
                   sha={selectedSha}
                   onOpenFile={(file, parent) => setDiff({ source: { kind: "commit", sha: selectedSha, parent, file } })}
                   onJump={jump}
-                  onError={toast}
+                  onError={rootToast}
                 />
               )}
             </aside>

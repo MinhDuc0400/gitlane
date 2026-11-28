@@ -89,3 +89,34 @@ test("the newest handlers are used without re-subscribing", () => {
   expect(first).not.toHaveBeenCalled();
   expect(second).toHaveBeenCalledTimes(1);
 });
+
+const modal = () => {
+  const el = document.createElement("div");
+  el.setAttribute("role", "dialog");
+  el.setAttribute("aria-modal", "true");
+  document.body.appendChild(el);
+  return el;
+};
+
+test("only closeView and help fire while a modal is open", () => {
+  const closeTab = vi.fn();
+  const newBranch = vi.fn();
+  const help = vi.fn();
+  const closeView = vi.fn();
+  render(<Host handlers={{ closeTab, newBranch, help, closeView }} />);
+  const dialog = modal();
+  const w = new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(w);
+  fireEvent.keyDown(document.body, { key: "b", metaKey: true });
+  expect(closeTab).not.toHaveBeenCalled();
+  expect(newBranch).not.toHaveBeenCalled();
+  // The skipped key is still prevented, so ⌘W does not fall through to the window menu.
+  expect(w.defaultPrevented).toBe(true);
+  fireEvent.keyDown(document.body, { key: "/", metaKey: true });
+  expect(help).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(closeView).toHaveBeenCalledTimes(1);
+  dialog.remove();
+  fireEvent.keyDown(document.body, { key: "w", metaKey: true });
+  expect(closeTab).toHaveBeenCalledTimes(1);
+});

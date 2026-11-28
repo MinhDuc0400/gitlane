@@ -72,6 +72,8 @@ interface Lane {
   streamed: number | null;
   panel: OpPanelState | null;
   hideTimer?: ReturnType<typeof setTimeout>;
+  // What the running op is called (its label, else its kind), for "close this tab?".
+  runningLabel: string | null;
   // Set when its tab closed: ops still queued on it are dropped.
   released: boolean;
 }
@@ -80,6 +82,7 @@ const newLane = (): Lane => ({
   queue: Promise.resolve(),
   pending: 0,
   running: null,
+  runningLabel: null,
   streamed: null,
   panel: null,
   released: false,
@@ -91,9 +94,9 @@ const newLane = (): Lane => ({
  * of `root` (the active tab); a `run` keeps acting on the root it was created for, so an op
  * queued before a tab switch still runs on its own repo. `release(root)` is for a closed tab: it
  * cancels the running op and drops the queued ones. Failures go to `onError` (git's error,
- * verbatim) unless quiet.
+ * verbatim, and the root the op ran on) unless quiet.
  */
-export function useOps(root: string | null, onError: (message: string) => void) {
+export function useOps(root: string | null, onError: (message: string, root: string | null) => void) {
   const lanes = useRef(new Map<string, Lane>());
   // Lanes are mutated in place; this re-renders the hook's user when one changes.
   const [, setVersion] = useState(0);
@@ -141,7 +144,7 @@ export function useOps(root: string | null, onError: (message: string) => void) 
       const stream = (opts.stream ?? false) && !background;
       if (root === null) {
         const error = "No repository is open.";
-        if (!opts.quietError) onErrorRef.current(error);
+        if (!opts.quietError) onErrorRef.current(error, null);
         return Promise.resolve({ ok: false, error, cancelled: false });
       }
       const lane = laneOf(root);
@@ -149,7 +152,10 @@ export function useOps(root: string | null, onError: (message: string) => void) 
         // Its tab closed while this op waited: drop it, as if cancelled.
         if (lane.released) return { ok: false, error: CANCELLED, cancelled: true };
         const id = ++nextOpId;
-        if (!background) lane.running = id;
+        if (!background) {
+          lane.running = id;
+          lane.runningLabel = opts.label ?? op.kind;
+        }
         if (stream) {
           clearTimeout(lane.hideTimer);
           lane.streamed = id;
@@ -179,10 +185,13 @@ export function useOps(root: string | null, onError: (message: string) => void) 
             changed();
           }
           // A cancel is what the user asked for: the panel says "Cancelled", no banner.
-          if (!cancelled && !opts.quietError) onErrorRef.current(error);
+          if (!cancelled && !opts.quietError) onErrorRef.current(error, root);
           return restore ? { ok: false, error, cancelled, restore } : { ok: false, error, cancelled };
         } finally {
-          if (lane.running === id) lane.running = null;
+          if (lane.running === id) {
+            lane.running = null;
+            lane.runningLabel = null;
+          }
         }
       };
       if (background) return exec();
@@ -230,6 +239,12 @@ export function useOps(root: string | null, onError: (message: string) => void) 
     [changed],
   );
 
+  /** The label of the op running on `r`'s queue (closing its last tab would cancel it), or null. */
+  const runningLabel = useCallback((r: string) => {
+    const l = lanes.current.get(r);
+    return l && l.running !== null ? l.runningLabel : null;
+  }, []);
+
   const lane = root !== null ? lanes.current.get(root) : undefined;
-  return { run, busy: (lane?.pending ?? 0) > 0, panel: lane?.panel ?? null, cancel, closePanel, release };
+  return { run, busy: (lane?.pending ?? 0) > 0, panel: lane?.panel ?? null, cancel, closePanel, release, runningLabel };
 }

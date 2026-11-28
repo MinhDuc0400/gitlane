@@ -241,6 +241,7 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .help-overlay td { padding: 3px 0; color: #c5c9d1; }
 .help-overlay td:last-child { text-align: right; }
 .help-overlay kbd { padding: 1px 6px; border-radius: 4px; background: #1a1c21; border: 1px solid #3a3e48; font: inherit; font-size: 12px; }
+.help-overlay:focus { outline: none; }
 .tool-main:disabled { opacity: 0.45; cursor: default; }
 .sp-error { margin: 6px 8px; padding: 6px 8px; border-radius: 4px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
 .sp-error p { margin: 0 0 4px; }
