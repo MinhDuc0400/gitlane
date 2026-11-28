@@ -264,7 +264,7 @@ test("a hunk with a no-newline line ignores gutter clicks but still stages whole
 });
 
 test("line_select_on_added_and_deleted_files: their lines can be picked and staged", async () => {
-  for (const status of ["Added", "Deleted"] as const) {
+  for (const status of ["Added", "Untracked", "Deleted"] as const) {
     vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
     const run = vi.fn().mockResolvedValue(ok);
     wipView({ file: { ...wipFile, status }, run });
@@ -276,6 +276,20 @@ test("line_select_on_added_and_deleted_files: their lines can be picked and stag
     await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2] })));
     cleanup();
   }
+});
+
+test("an untracked file with a hash offers hunk and line staging", async () => {
+  vi.mocked(api.workingDiff).mockResolvedValue(wipDiff({ hash: "h1" }));
+  const run = vi.fn().mockResolvedValue(ok);
+  wipView({ file: { ...wipFile, status: "Untracked" }, run });
+  await screen.findByText("new one");
+  expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Stage hunk" })).not.toHaveAttribute("title");
+  expect(screen.queryByText("Hunk staging isn't available for this file")).toBeNull();
+  fireEvent.click(gutter("new one"));
+  fireEvent.click(gutter("new two"));
+  fireEvent.click(screen.getByRole("button", { name: "Stage 2 lines" }));
+  await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2, 3] })));
 });
 
 test("failed_action_reloads_diff: a failed op still reloads and clears the selection", async () => {

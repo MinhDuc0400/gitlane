@@ -243,7 +243,8 @@ pub fn lines_patch(fp: &FilePatch, hunk: usize, selected: &[u32], dir: Direction
     // still creates or deletes the whole file, and the header stays.
     if cut.lines.iter().any(|l| l.kind == LineKind::Context) && creates_or_deletes(&out) {
         out = as_modification(&out)?;
-        // `@@ -0,0` / `+0,0`: the empty side is no longer empty.
+        // `@@ -0,0` / `+0,0`: the empty side is no longer empty. `--recount` fixes only the
+        // counts, so the start is made a real line number here.
         cut.old_start = cut.old_start.max(1);
         cut.new_start = cut.new_start.max(1);
     }

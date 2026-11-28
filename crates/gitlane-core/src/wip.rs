@@ -60,16 +60,34 @@ pub fn patch_hash(patch: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// `git diff [--cached] <STAGING_DIFF_ARGS> -- <path>`: the raw patch bytes.
+/// `git diff [--cached] <STAGING_DIFF_ARGS> -- <path>`: the raw patch bytes. An untracked
+/// file (unstaged side, not in the index) is diffed as `working_diff` shows it,
+/// `git diff --no-index <STAGING_DIFF_ARGS> -- /dev/null <path>`: a new-file patch.
 pub fn file_patch_bytes(runner: &GitRunner, root: &Path, path: &str, staged: bool) -> Result<Vec<u8>, GitError> {
     check_repo_path(path)?;
+    let untracked = !staged && is_untracked(runner, root, path)?;
     let mut args = vec!["--literal-pathspecs", "diff"];
-    if staged {
+    if untracked {
+        args.push("--no-index");
+    } else if staged {
         args.push("--cached");
     }
     args.extend_from_slice(STAGING_DIFF_ARGS);
-    args.extend_from_slice(&["--", path]);
-    Ok(runner.run(root, &args, Access::Read)?.stdout)
+    args.push("--");
+    if untracked {
+        args.push("/dev/null");
+    }
+    args.push(path);
+    // `--no-index` exits 1 when the files differ.
+    let ok: &[i32] = if untracked { &[1] } else { &[] };
+    let ro = RunOptions { ok_codes: ok, ..RunOptions::default() };
+    Ok(runner.run_with(root, &args, Access::Read, &ro, None)?.stdout)
+}
+
+/// `path` is a file in the working copy that the index does not know.
+fn is_untracked(runner: &GitRunner, root: &Path, path: &str) -> Result<bool, GitError> {
+    let out = runner.run(root, &["--literal-pathspecs", "ls-files", "-z", "--others", "--", path], Access::Read)?.stdout;
+    Ok(out.split(|&b| b == 0).any(|p| p == path.as_bytes()))
 }
 
 pub fn working_diff(
@@ -135,7 +153,7 @@ pub fn working_diff(
     };
     let (diff, raw) = build_file_diff(path, old_path, opts, || run(&["--numstat", "-z"]), || run(&[]))?;
     let hash = match raw {
-        Some(raw) if !opts.ignore_whitespace && !untracked && old_path.is_none() && !diff.binary => {
+        Some(raw) if !opts.ignore_whitespace && old_path.is_none() && !diff.binary => {
             Some(patch_hash(&raw))
         }
         _ => None,
@@ -393,7 +411,10 @@ mod tests {
             body(&d),
             vec![(LineKind::Add, "a".into()), (LineKind::Add, "b".into())]
         );
-        assert_eq!(d.hash, None);
+        // The stale-diff hash is the one hunk and line actions check (same raw bytes).
+        let raw = file_patch_bytes(&runner(), r.path(), "d/u.txt", false).unwrap();
+        assert!(raw.starts_with(b"diff --git a/d/u.txt b/d/u.txt\nnew file mode 100644\n"));
+        assert_eq!(d.hash, Some(patch_hash(&raw)));
         assert_eq!(d.diff.path, "d/u.txt");
     }
 
@@ -1142,6 +1163,62 @@ mod staging_tests {
             add_p_edit(&theirs, "n", "@@ -0,0 +1,2 @@\n+b\n+c\n");
             assert!(stage_entry(&ours, "n").starts_with("100755 "), "{}", stage_entry(&ours, "n"));
             assert_same_index(&ours, &theirs, "n");
+
+            // Discard one line of an intent-to-add file: the reverse cut keeps the other
+            // lines as context, so the header is rewritten as a modification.
+            let (ours, theirs) = twins(new_file_ita);
+            act(&ours, PatchAction::Discard, "n", 0, Some(&[1])).unwrap();
+            apply_ref(&theirs, &["-R"], "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n");
+            assert_eq!(wt(&ours, "n"), b"a\nc\nd\n");
+            assert_eq!(wt(&ours, "n"), wt(&theirs, "n"));
+            assert_same_index(&ours, &theirs, "n");
+        }
+
+        #[test]
+        fn line_on_untracked_file_matches_git() {
+            let untracked_new = |r: &TestRepo| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("d/u", ABCD)]);
+            };
+            let (ours, theirs) = twins(untracked_new);
+            // Lines 2 and 3 of the file (b, c).
+            act(&ours, PatchAction::Stage, "d/u", 0, Some(&[1, 2])).unwrap();
+            theirs.git(&["add", "-N", "d/u"]);
+            add_p_edit(&theirs, "d/u", "@@ -0,0 +1,2 @@\n+b\n+c\n");
+            assert_eq!(index(&ours, "d/u"), b"b\nc\n");
+            assert_same_index(&ours, &theirs, "d/u");
+            assert_eq!(index(&ours, "d/u"), index(&theirs, "d/u"));
+            assert_eq!(wt(&ours, "d/u"), ABCD.as_bytes());
+
+            // The whole hunk of an untracked file stages the whole file.
+            let r = TestRepo::new();
+            untracked_new(&r);
+            act(&r, PatchAction::Stage, "d/u", 0, None).unwrap();
+            assert_eq!(index(&r, "d/u"), ABCD.as_bytes());
+            assert!(unstaged(&r).is_empty() && untracked(&r).is_empty());
+
+            // Discarding lines of an untracked file removes them from the working copy only.
+            let r = TestRepo::new();
+            untracked_new(&r);
+            act(&r, PatchAction::Discard, "d/u", 0, Some(&[3])).unwrap();
+            assert_eq!(wt(&r, "d/u"), b"a\nb\nc\n");
+            assert_eq!(untracked(&r), s(&["d/u"]));
+        }
+
+        #[test]
+        fn stale_hash_on_untracked_file_is_refused() {
+            let r = TestRepo::new();
+            r.commit("base", &[("keep", "k\n")]);
+            r.write(&[("u", ABCD)]);
+            let shown = working_diff(&rn(), r.path(), "u", None, false, true, DiffOptions::default()).unwrap();
+            let h = shown.hash.expect("an untracked file has a hash");
+            r.write(&[("u", "a\nB\nc\nd\n")]);
+            for (action, lines) in [(PatchAction::Stage, Some(&[1u32, 2][..])), (PatchAction::Stage, None), (PatchAction::Discard, None)] {
+                let e = apply_patch_action(&rn(), r.path(), action, "u", 0, lines, &h).unwrap_err();
+                assert_eq!(e.to_string(), STALE_DIFF);
+            }
+            assert!(stage_entry(&r, "u").is_empty(), "nothing staged");
+            assert_eq!(wt(&r, "u"), b"a\nB\nc\nd\n");
         }
 
         #[test]
