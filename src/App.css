@@ -129,8 +129,14 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .diff-notice { padding: 24px; color: #9aa0ab; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
 .diff-notice.error { color: #ffb3b8; white-space: pre-wrap; }
 .diff-row { position: absolute; left: 0; min-width: 100%; width: max-content; display: flex; white-space: pre; }
-/* Split columns are as wide as the longest line (--split-col), so long lines scroll with the pane instead of being clipped. */
-.diff-row.split { display: grid; grid-template-columns: 1fr 1fr; width: calc(2 * var(--split-col, 50%)); min-width: 100%; }
+/* Split halves are half the pane each; long code wraps inside its half (break-all, so a row's
+   height is its character count over the column width: splitRowHeight in diff/split.ts). */
+.diff-row.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
+.diff-text.wrap { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; }
+.diff-hunk.fit { width: 100%; overflow: hidden; }
+.diff-hunk.fit .diff-header { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.diff-hunk.fit .diff-actions { flex: none; }
+.diff-charprobe { position: absolute; top: 0; left: 0; visibility: hidden; white-space: pre; pointer-events: none; }
 .diff-hunk { background: #1f2a3f; color: #7fb0ff; padding-left: 10px; align-items: center; }
 .diff-actions { display: flex; gap: 6px; margin-left: 14px; position: sticky; left: 10px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
 .diff-act { padding: 0 8px; line-height: 16px; font-size: 11px; color: #cfd6e4; background: #29406b; border-radius: 3px; }

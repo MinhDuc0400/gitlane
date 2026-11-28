@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { fileDiff, workingDiff } from "../api";
 import { confirmAction } from "../dialogs/confirm";
-import { useVirtualRows } from "../lib/useVirtualRows";
+import { rowAt, useVirtualRows } from "../lib/useVirtualRows";
 import type { RunOp } from "../ops/useOps";
 import type { DiffLine, FileChange, FileDiff, PatchAction, WipFile, WorkingDiff } from "../types";
 import { toggleLine, type LineSelection } from "./selection";
-import { toSplitRows, type SplitRow } from "./split";
+import { splitRowHeight, toSplitRows, type SplitRow } from "./split";
 
 const ROW_HEIGHT = 18;
 const OVERSCAN = 20;
@@ -36,7 +36,10 @@ interface Props {
 const NO_HASH = "Hunk staging isn't available for this file";
 const NO_HASH_WS = "Turn off Ignore whitespace to stage hunks or lines";
 const NO_EOL_HUNK = "This hunk changes the end of the file; stage the whole hunk";
-const GUTTER_PX = 48 + 14;
+/** Pixels of a split half that are not code: the line number (48), the right cell's border (1) and the sign (14). */
+const SPLIT_CHROME_PX = 48 + 1 + 14;
+/** Characters in the probe that measures the monospace character width. */
+const PROBE_CHARS = 64;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
@@ -59,9 +62,9 @@ function write(key: string, value: string) {
 const KIND_CLASS = { Context: "ctx", Add: "add", Del: "del" } as const;
 const SIGN = { Context: " ", Add: "+", Del: "-" } as const;
 
-function Code({ line }: { line: DiffLine }) {
+function Code({ line, wrap = false }: { line: DiffLine; wrap?: boolean }) {
   return (
-    <span className="diff-text">
+    <span className={wrap ? "diff-text wrap" : "diff-text"}>
       <span className="diff-sign">{SIGN[line.kind]}</span>
       {line.text}
       {line.no_eol && <span className="diff-noeol"> ⏎ no newline at end of file</span>}
@@ -75,18 +78,24 @@ function Cell({ line, side }: { line: DiffLine | null; side: "left" | "right" })
   return (
     <div className={`diff-cell ${side} ${KIND_CLASS[line.kind]}`}>
       <span className="diff-no">{no ?? ""}</span>
-      <Code line={line} />
+      <Code line={line} wrap />
     </div>
   );
 }
 
 const plural = (n: number) => `${n} ${n === 1 ? "line" : "lines"}`;
 
-/** Width in characters of the longest line, tabs counted as 8: split columns are sized by it so long lines scroll. */
-function longestLine(diff: FileDiff | null): number {
-  let max = 0;
-  for (const h of diff?.hunks ?? []) for (const l of h.lines) max = Math.max(max, l.text.replace(/\t/g, "        ").length);
-  return max;
+/**
+ * Characters of code that fit on one line of a split half, from the pane's width and the
+ * probe's character width; 0 while either is unknown (no layout), which means no wrapping.
+ * The sign is subtracted from every line, not only the first, so the estimate never runs
+ * short: a row can end with spare space but its code is never clipped.
+ */
+function splitCols(scroll: HTMLElement | null, probe: HTMLElement | null): number {
+  const charPx = (probe?.getBoundingClientRect().width ?? 0) / PROBE_CHARS;
+  const half = (scroll?.clientWidth ?? 0) / 2;
+  if (charPx <= 0 || half <= 0) return 0;
+  return Math.max(1, Math.floor((half - SPLIT_CHROME_PX) / charPx));
 }
 
 export function DiffView({ root, source, onClose, run, reloadKey = 0, initialForce = false, onLoaded }: Props) {
@@ -106,6 +115,9 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
   // Bumped after every hunk or line action, so the diff shows what is left.
   const [reloads, setReloads] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<HTMLSpanElement>(null);
+  // Characters per line of a split half; it changes with the pane's width.
+  const [cols, setCols] = useState(0);
 
   const onLoadedRef = useRef(onLoaded);
   onLoadedRef.current = onLoaded;
@@ -154,9 +166,40 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
     [diff],
   );
   const splitRows = useMemo<SplitRow[]>(() => (diff && mode === "split" ? toSplitRows(diff.hunks) : []), [diff, mode]);
-  const splitChars = useMemo(() => (mode === "split" ? longestLine(diff) : 0), [diff, mode]);
   const count = mode === "split" ? splitRows.length : unified.length;
-  const { first, last, totalHeight } = useVirtualRows({ count, rowHeight: ROW_HEIGHT, overscan: OVERSCAN, scrollRef });
+
+  // Split rows wrap their code, so each is as tall as its wrapped line count; unified rows stay fixed.
+  useLayoutEffect(() => {
+    if (mode !== "split") return;
+    const measure = () => setCols(splitCols(scrollRef.current, probeRef.current));
+    measure();
+    const ro = typeof ResizeObserver === "undefined" || !scrollRef.current ? null : new ResizeObserver(measure);
+    ro?.observe(scrollRef.current!);
+    return () => ro?.disconnect();
+  }, [mode]);
+  const offsets = useMemo(() => {
+    if (mode !== "split") return undefined;
+    const o = new Array<number>(splitRows.length + 1);
+    o[0] = 0;
+    splitRows.forEach((r, i) => (o[i + 1] = o[i] + splitRowHeight(r, cols, ROW_HEIGHT)));
+    return o;
+  }, [mode, splitRows, cols]);
+
+  // When the heights change (a resize re-wraps the rows), keep the row at the top of the pane
+  // where it was, at the same depth into it, instead of letting the content slide under it.
+  const shownOffsets = useRef(offsets);
+  useLayoutEffect(() => {
+    const before = shownOffsets.current;
+    shownOffsets.current = offsets;
+    const el = scrollRef.current;
+    if (!el || !before || !offsets || before === offsets || el.scrollTop <= 0) return;
+    const row = Math.min(rowAt(before, el.scrollTop), offsets.length - 2);
+    if (row < 0) return;
+    const into = Math.min(el.scrollTop - before[row], offsets[row + 1] - offsets[row] - 1);
+    el.scrollTop = offsets[row] + Math.max(0, into);
+  }, [offsets]);
+
+  const { first, last, totalHeight } = useVirtualRows({ count, rowHeight: ROW_HEIGHT, overscan: OVERSCAN, scrollRef, offsets });
 
   // Hunk and line actions exist for working-copy diffs that were given a way to run ops.
   const hash = diff && "hash" in diff ? diff.hash : undefined;
@@ -193,7 +236,7 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
       </button>
     );
     return (
-      <div key={key} className="diff-row diff-hunk" style={style}>
+      <div key={key} className={`diff-row diff-hunk${mode === "split" ? " fit" : ""}`} style={style}>
         <span className="diff-header">{header}</span>
         {actions && (
           <span className="diff-actions">
@@ -213,7 +256,7 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
 
   const rows = [];
   for (let i = first; i <= last; i++) {
-    const style = { top: i * ROW_HEIGHT, height: ROW_HEIGHT };
+    const style = offsets ? { top: offsets[i], height: offsets[i + 1] - offsets[i] } : { top: i * ROW_HEIGHT, height: ROW_HEIGHT };
     if (mode === "split") {
       const r = splitRows[i];
       rows.push(
@@ -318,11 +361,11 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
       </div>
       {/* Always mounted: the virtualization hook attaches to this element once. */}
       <div className="diff-scroll" ref={scrollRef}>
+        <span className="diff-charprobe" ref={probeRef} aria-hidden="true">
+          {"0".repeat(PROBE_CHARS)}
+        </span>
         {body ?? (
-          <div
-            className="diff-spacer"
-            style={{ height: totalHeight, ...(mode === "split" ? { "--split-col": `${GUTTER_PX + splitChars + 2}ch` } : {}) } as CSSProperties}
-          >
+          <div className="diff-spacer" style={{ height: totalHeight }}>
             {rows}
           </div>
         )}
