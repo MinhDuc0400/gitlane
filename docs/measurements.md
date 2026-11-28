@@ -215,7 +215,7 @@ Working copy and staging
 - [ ] Stage and unstage whole files; discard a file and Discard all (each confirms).
 - [ ] Open a file with three hunks. Stage hunk 2, then compare `git diff --cached`. Click two gutters and shift-click a range, Stage N lines, compare `git diff --cached`. On the Staged side select one line and Unstage 1 line. Discard hunk confirms (Cancel leaves the file).
 - [ ] Edit the file in an editor between showing the diff and clicking Stage: git's stale error shows in the banner and the diff reloads.
-- [ ] Split mode with a 300-character line scrolls horizontally. With a diff open, Cmd+F does nothing to the graph; after closing the diff, Cmd+F opens the find bar.
+- [ ] Split mode with a 300-character line wraps inside its column (Phase 5; it no longer scrolls sideways), and the two sides of each row stay level. With a diff open, Cmd+F does nothing to the graph; after closing the diff, Cmd+F opens the find bar.
 - [ ] Open the `package-lock.json` diff of the peak commit from the details panel (Load anyway): scrolling is smooth and the memory stays near the numbers above.
 
 Commit, amend, hooks
@@ -368,6 +368,8 @@ Commit `2639c0785016039ff723dcc5d94c6a7bed94e534` (the Phase 2 peak commit, +22,
 
 ### Target check
 
+Measured at e1a1a91, before the split wrap (Task 9) and the branch folders (Task 10); the owner checklist's idle and peak items cover the re-measure on the final build.
+
 | target | result |
 |---|---|
 | idle <= 300 MiB, team-repo clone, every one of 10 launches | PASS: median 126.7, worst 276.2. One of ten launches was in the high mode (276.2); the intermittent issue is not root-caused and the margin on that run is 24 MiB |
@@ -396,7 +398,7 @@ Gitlane is the app under test; GitKraken and `~/code/team-repo` belong to the ow
   - [ ] ⌘⇧P push
   - [ ] ⌘B new branch
   - [ ] ⌘⇧S stash changes
-  - [ ] ⌘W close tab
+  - [ ] ⌘W close tab. ⌘W closes the tab, not the window (check in the built app: preventDefault must stop the default menu). With an op running in the tab it asks first.
   - [ ] Esc closes the open diff view and the conflict view
   - [ ] ⌘⏎ commits from the commit box
   - [ ] With a toolbar button disabled (for example while an op runs in this tab), its shortcut does nothing
