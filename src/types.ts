@@ -281,7 +281,36 @@ export type Op =
   /** `branch`: the full ref it was offered for (`refs/heads/main`); the core refuses when HEAD is elsewhere. */
   | { kind: "RebaseOnto"; onto: string; autostash: boolean; branch: string | null }
   | { kind: "Merge"; name: string; branch: string | null }
-  | { kind: "Restore"; point: RestorePoint };
+  | { kind: "Restore"; point: RestorePoint }
+  | { kind: "ResolveFile"; path: string; content: string }
+  | { kind: "TakeSide"; path: string; side: Side };
+
+export type Side = "Ours" | "Theirs";
+
+export type ConflictKind =
+  | "BothModified"
+  | "BothAdded"
+  | "BothDeleted"
+  | "ModifiedByUsDeletedByThem"
+  | "DeletedByUsModifiedByThem"
+  | "AddedByUs"
+  | "AddedByThem"
+  | "Submodule";
+
+/** `text`: a both-modified conflict with UTF-8 sides, so the editor applies; otherwise pick a side. */
+export interface ConflictFile {
+  path: string;
+  kind: ConflictKind;
+  text: boolean;
+}
+
+/** `ours` / `theirs`: stage 2 / 3 text. `output`: the working-tree file as it is now. */
+export interface ConflictDoc {
+  file: ConflictFile;
+  ours: string;
+  theirs: string;
+  output: string;
+}
 
 export type RebaseAction = "Pick" | "Reword" | "Squash" | "Fixup" | "Drop";
 
