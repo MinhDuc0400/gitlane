@@ -796,6 +796,39 @@ test("Continue, Skip and Abort from the banner close an open conflict view", asy
   expect(vi.mocked(api.runOp).mock.calls.map((c) => (c[2] as { kind: string }).kind)).toEqual(["Continue", "Skip", "Abort"]);
 });
 
+test("a refused Continue keeps the conflict view open; a successful one closes it", async () => {
+  await withConflicts();
+  vi.mocked(api.runOp).mockReset().mockRejectedValueOnce("Continue refused");
+  clickConflict("a.txt");
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await flushAll();
+  await flushAll();
+  expect(api.runOp).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("conflict")).toBeInTheDocument();
+
+  vi.mocked(api.runOp).mockResolvedValueOnce(done({}));
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await flushAll();
+  await flushAll();
+  expect(api.runOp).toHaveBeenCalledTimes(2);
+  expect(screen.queryByTestId("conflict")).toBeNull();
+});
+
+test("a failed conflict list load does not leave clicks saying it is still loading", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.workingStatus).mockResolvedValue(conflictedStatus(null));
+  vi.mocked(api.conflictFiles).mockRejectedValue("list boom");
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(api.conflictFiles).toHaveBeenCalledWith("/r"));
+  await flushAll();
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  clickConflict("a.txt");
+  expect(screen.queryByText("Conflict list is still loading.")).toBeNull();
+  expect(screen.queryByTestId("conflict")).toBeNull();
+});
+
 test("a reload that no longer lists the open file closes its conflict view", async () => {
   await withConflicts(null);
   clickConflict("b.bin");

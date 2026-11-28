@@ -189,9 +189,13 @@ export default function App() {
   // Continue / skip from the banner: a finished rebase's message (with Restore when it has a
   // restore point, which trackedRun shows) or any other message git's step returned.
   // Either one moves the operation on (or ends it), so an open conflict view is stale: close it.
+  // Skip is a confirmed discard and closes first; Continue closes only once git accepts it, so a
+  // refusal leaves the view (and its unsaved Output edits) open.
   const step = async (op: Op, label: string) => {
-    setConflict(null);
-    const text = noteText(await ops.run(op, { stream: true, label }));
+    if (op.kind !== "Continue") setConflict(null);
+    const out = await ops.run(op, { stream: true, label });
+    if (op.kind === "Continue" && out.ok) setConflict(null);
+    const text = noteText(out);
     if (text) toast(text);
   };
 
@@ -355,7 +359,12 @@ export default function App() {
         // A file that is no longer in conflict closes its view; one still listed gets its fresh entry.
         setConflict((open) => (open ? (files.find((f) => f.path === open.path) ?? null) : null));
       },
-      (e) => mine === conflictSeq.current && toast(message(e)),
+      (e) => {
+        if (mine !== conflictSeq.current) return;
+        // The error is shown; the list counts as loaded (empty) so clicks don't claim it is loading.
+        setConflicts({ root, files: [] });
+        toast(message(e));
+      },
     );
   }, [root, wipVersion, conflictedCount, wipStatusLoaded, toast]);
   const listLoaded = conflicts !== null && conflicts.root === root;
