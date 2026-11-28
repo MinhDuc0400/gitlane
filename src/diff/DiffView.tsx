@@ -36,9 +36,6 @@ interface Props {
 const NO_HASH = "Hunk staging isn't available for this file";
 const NO_HASH_WS = "Turn off Ignore whitespace to stage hunks or lines";
 const NO_EOL_HUNK = "This hunk changes the end of the file; stage the whole hunk";
-const WHOLE_FILE_ONLY = "Stage the whole hunk for a new or deleted file";
-/** git refuses a line patch that creates or deletes a file, so these files stage whole hunks only. */
-const WHOLE_FILE_STATUSES: readonly string[] = ["Added", "Untracked", "Deleted"];
 const GUTTER_PX = 48 + 14;
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
@@ -97,7 +94,6 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
   const wip = source.kind === "wip";
   const staged = source.kind === "wip" && source.staged;
   const untracked = source.kind === "wip" && source.file.status === "Untracked";
-  const wholeFileOnly = WHOLE_FILE_STATUSES.includes(file.status);
   const sha = source.kind === "commit" ? source.sha : null;
   const parent = source.kind === "commit" ? source.parent : null;
   const [mode, setMode] = useState<Mode>(() => (read(MODE_KEY) === "split" ? "split" : "unified"));
@@ -238,13 +234,7 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
       }
       const changed = actions && r.line.kind !== "Context";
       // Why this changed line can't be picked on its own (the whole hunk still can be).
-      const wholeOnly = !changed
-        ? undefined
-        : wholeFileOnly
-          ? WHOLE_FILE_ONLY
-          : diff!.hunks[r.hunk].lines.some((l) => l.no_eol)
-            ? NO_EOL_HUNK
-            : undefined;
+      const wholeOnly = changed && diff!.hunks[r.hunk].lines.some((l) => l.no_eol) ? NO_EOL_HUNK : undefined;
       const pickable = changed && !acting && lockedTitle === undefined && wholeOnly === undefined;
       const chosen = selection?.hunk === r.hunk && selection.lines.includes(r.index);
       rows.push(

@@ -263,17 +263,17 @@ test("a hunk with a no-newline line ignores gutter clicks but still stages whole
   expect(gutter("new two")).toHaveAttribute("title", "This hunk changes the end of the file; stage the whole hunk");
 });
 
-test("a new or deleted file ignores gutter clicks but still stages whole hunks", async () => {
-  for (const status of ["Added", "Untracked", "Deleted"] as const) {
+test("line_select_on_added_and_deleted_files: their lines can be picked and staged", async () => {
+  for (const status of ["Added", "Deleted"] as const) {
     vi.mocked(api.workingDiff).mockResolvedValue(wipDiff());
-    wipView({ file: { ...wipFile, status } });
+    const run = vi.fn().mockResolvedValue(ok);
+    wipView({ file: { ...wipFile, status }, run });
     await screen.findByText("new one");
+    expect(gutter("new one")).toHaveClass("pick");
+    expect(gutter("new one")).not.toHaveAttribute("title");
     fireEvent.click(gutter("new one"));
-    expect(screen.queryByRole("button", { name: "Stage 1 line" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Stage hunk" })).toBeEnabled();
-    expect(gutter("new one")).toHaveAttribute("title", "Stage the whole hunk for a new or deleted file");
-    expect(gutter("new one")).not.toHaveClass("pick");
-    expect(gutter("keep")).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "Stage 1 line" }));
+    await waitFor(() => expect(run).toHaveBeenCalledWith(patch({ action: "Stage", lines: [2] })));
     cleanup();
   }
 });

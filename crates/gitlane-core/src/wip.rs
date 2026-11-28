@@ -1047,4 +1047,175 @@ mod staging_tests {
         assert!(msg.contains("no changes added to commit"), "{msg:?}");
         assert_eq!(r.head(), head);
     }
+
+    /// Line actions on added and deleted files, checked against the index real git builds
+    /// from the same choices (`git add -p` with a scripted edit where git allows editing,
+    /// else `git apply --recount` of a hand-written reference patch).
+    mod patch_added_deleted {
+        use super::*;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        const ABCD: &str = "a\nb\nc\nd\n";
+
+        /// Two repos in the same state: one for Gitlane, one for the reference.
+        fn twins(setup: impl Fn(&TestRepo)) -> (TestRepo, TestRepo) {
+            let (a, b) = (TestRepo::new(), TestRepo::new());
+            setup(&a);
+            setup(&b);
+            (a, b)
+        }
+
+        fn git_with(r: &TestRepo, args: &[&str], envs: &[(&str, &str)], stdin: &[u8]) {
+            let mut child = Command::new("git")
+                .args(args)
+                .envs(envs.iter().copied())
+                .current_dir(r.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn git");
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// `git add -p <path>`, answering `e` and replacing the edit buffer with `hunk`.
+        fn add_p_edit(r: &TestRepo, path: &str, hunk: &str) {
+            let want = r.path().join(".git/want.hunk");
+            std::fs::write(&want, hunk).unwrap();
+            let editor = r.path().join(".git/edit.sh");
+            std::fs::write(&editor, format!("#!/bin/sh\ncat '{}' > \"$1\"\n", want.display())).unwrap();
+            std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            git_with(r, &["add", "-p", "--", path], &[("GIT_EDITOR", &editor.to_string_lossy())], b"e\n");
+        }
+
+        /// `git apply <args> --recount -` of a reference patch.
+        fn apply_ref(r: &TestRepo, args: &[&str], patch: &str) {
+            let mut all = vec!["apply"];
+            all.extend_from_slice(args);
+            all.extend_from_slice(&["--recount", "-"]);
+            git_with(r, &all, &[], patch.as_bytes());
+        }
+
+        fn stage_entry(r: &TestRepo, path: &str) -> String {
+            r.git(&["ls-files", "-s", "--", path])
+        }
+
+        fn assert_same_index(ours: &TestRepo, theirs: &TestRepo, path: &str) {
+            assert_eq!(stage_entry(ours, path), stage_entry(theirs, path));
+            assert_eq!(ours.git(&["diff", "--cached", "--", path]), theirs.git(&["diff", "--cached", "--", path]));
+        }
+
+        fn new_file_ita(r: &TestRepo) {
+            r.commit("base", &[("keep", "k\n")]);
+            r.write(&[("n", ABCD)]);
+            r.git(&["add", "-N", "n"]);
+        }
+
+        fn deleted_file(r: &TestRepo) {
+            r.commit("base", &[("f", ABCD)]);
+            std::fs::remove_file(r.path().join("f")).unwrap();
+        }
+
+        #[test]
+        fn add_p_line_on_new_file_matches_git() {
+            let (ours, theirs) = twins(new_file_ita);
+            act(&ours, PatchAction::Stage, "n", 0, Some(&[0, 2])).unwrap();
+            add_p_edit(&theirs, "n", "@@ -0,0 +1,2 @@\n+a\n+c\n");
+            assert_eq!(index(&ours, "n"), b"a\nc\n");
+            assert_same_index(&ours, &theirs, "n");
+            assert_eq!(wt(&ours, "n"), ABCD.as_bytes());
+
+            // An executable new file keeps its mode.
+            let (ours, theirs) = twins(|r| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("n", ABCD)]);
+                std::fs::set_permissions(r.path().join("n"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .unwrap();
+                r.git(&["add", "-N", "n"]);
+            });
+            act(&ours, PatchAction::Stage, "n", 0, Some(&[1, 2])).unwrap();
+            add_p_edit(&theirs, "n", "@@ -0,0 +1,2 @@\n+b\n+c\n");
+            assert!(stage_entry(&ours, "n").starts_with("100755 "), "{}", stage_entry(&ours, "n"));
+            assert_same_index(&ours, &theirs, "n");
+        }
+
+        #[test]
+        fn unstage_line_on_added_file_matches_git() {
+            let added = |r: &TestRepo| {
+                r.commit("base", &[("keep", "k\n")]);
+                r.write(&[("n", ABCD)]);
+                r.git(&["add", "n"]);
+            };
+            let (ours, theirs) = twins(added);
+            act(&ours, PatchAction::Unstage, "n", 0, Some(&[1])).unwrap();
+            apply_ref(
+                &theirs,
+                &["--cached", "-R"],
+                "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n",
+            );
+            assert_eq!(index(&ours, "n"), b"a\nc\nd\n");
+            assert_same_index(&ours, &theirs, "n");
+        }
+
+        #[test]
+        fn line_on_deleted_file_matches_git() {
+            // Stage the deletion of b and c only.
+            let (ours, theirs) = twins(deleted_file);
+            act(&ours, PatchAction::Stage, "f", 0, Some(&[1, 2])).unwrap();
+            apply_ref(&theirs, &["--cached"], "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,2 @@\n a\n-b\n-c\n d\n");
+            assert_eq!(index(&ours, "f"), b"a\nd\n");
+            assert_same_index(&ours, &theirs, "f");
+            assert!(!ours.path().join("f").exists());
+
+            // Unstage the deletion of b from a staged deletion: the index gets b back.
+            let staged_deletion = |r: &TestRepo| {
+                deleted_file(r);
+                r.git(&["rm", "-q", "--cached", "f"]);
+            };
+            let (ours, theirs) = twins(staged_deletion);
+            act(&ours, PatchAction::Unstage, "f", 0, Some(&[1])).unwrap();
+            apply_ref(
+                &theirs,
+                &["--cached", "-R"],
+                "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-b\n",
+            );
+            assert_eq!(index(&ours, "f"), b"b\n");
+            assert_same_index(&ours, &theirs, "f");
+
+            // Discard the deletion of c: the working copy gets c back.
+            let (ours, theirs) = twins(deleted_file);
+            act(&ours, PatchAction::Discard, "f", 0, Some(&[2])).unwrap();
+            apply_ref(
+                &theirs,
+                &["-R"],
+                "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-c\n",
+            );
+            assert_eq!(wt(&ours, "f"), b"c\n");
+            assert_eq!(wt(&ours, "f"), wt(&theirs, "f"));
+            assert_same_index(&ours, &theirs, "f");
+        }
+
+        #[test]
+        fn hunk_on_new_file_unchanged() {
+            let r = TestRepo::new();
+            new_file_ita(&r);
+            act(&r, PatchAction::Stage, "n", 0, None).unwrap();
+            assert_eq!(index(&r, "n"), ABCD.as_bytes());
+            act(&r, PatchAction::Unstage, "n", 0, None).unwrap();
+            assert!(stage_entry(&r, "n").is_empty(), "unstaging the whole new file leaves it untracked");
+            assert_eq!(untracked(&r), s(&["n"]));
+
+            // Every line selected is the whole file: the deletion is staged.
+            let r = TestRepo::new();
+            deleted_file(&r);
+            act(&r, PatchAction::Stage, "f", 0, Some(&[0, 1, 2, 3])).unwrap();
+            assert!(stage_entry(&r, "f").is_empty());
+            assert_eq!(cached(&r), s(&["f"]));
+        }
+    }
 }
