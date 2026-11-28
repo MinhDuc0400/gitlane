@@ -147,22 +147,6 @@ export function DiffView({ root, source, onClose, run, reloadKey = 0, initialFor
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identity, reloadKey, reloads]);
 
-  // Esc closes the diff, unless it is meant for a text field.
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const t = e.target as HTMLElement | null;
-      const textField =
-        t && ((t.tagName === "INPUT" && (t as HTMLInputElement).type !== "checkbox") || t.tagName === "TEXTAREA" || t.isContentEditable);
-      if (textField) return;
-      onCloseRef.current();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
   const unified = useMemo<UnifiedRow[]>(
     () =>
       diff

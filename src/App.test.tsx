@@ -914,3 +914,86 @@ test("opening a diff replaces an open conflict view; closing the diff does not b
   expect(screen.queryByTestId("conflict")).toBeNull();
   expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
 });
+
+test("Esc closes the open diff, but not while typing in a text field", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x", old_path: null, status: "Modified" }, false));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  const input = document.createElement("input");
+  document.body.appendChild(input);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  input.remove();
+  // A focused checkbox (the diff's Ignore whitespace) takes no text: Esc still closes.
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  document.body.appendChild(box);
+  fireEvent.keyDown(box, { key: "Escape" });
+  box.remove();
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("Esc closes the open conflict view", async () => {
+  await withConflicts(null);
+  clickConflict("a.txt");
+  expect(screen.getByTestId("conflict")).toBeInTheDocument();
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(screen.queryByTestId("conflict")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("⌘/ opens the shortcut overlay; Esc closes it before any view", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x", old_path: null, status: "Modified" }, false));
+  fireEvent.keyDown(document.body, { key: "/", metaKey: true });
+  expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  fireEvent.keyDown(document.body, { key: "/", metaKey: true });
+  fireEvent.keyDown(document.body, { key: "/", metaKey: true });
+  expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull();
+});
+
+test("⌘W closes the active tab and ⌘R reloads it", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.refreshTab).mockReset().mockResolvedValue(repoTab);
+  vi.mocked(api.closeTab).mockReset().mockResolvedValue({ tabs: [], active: null });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  fireEvent.keyDown(document.body, { key: "r", metaKey: true });
+  expect(api.refreshTab).toHaveBeenCalledWith("/r");
+  fireEvent.keyDown(document.body, { key: "w", metaKey: true });
+  expect(api.closeTab).toHaveBeenCalledWith("/r");
+  expect(await screen.findByText("Open a repository with +")).toBeInTheDocument();
+});
+
+test("toolbar shortcuts run fetch, pull (repo default) and push", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.runOp).mockReset().mockResolvedValue({ message: null, restore: null, open_path: null, skipped: false });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await flushAll();
+  vi.mocked(api.runOp).mockClear();
+  fireEvent.keyDown(document.body, { key: "F", metaKey: true, shiftKey: true });
+  await flushAll();
+  fireEvent.keyDown(document.body, { key: "L", metaKey: true, shiftKey: true });
+  await flushAll();
+  fireEvent.keyDown(document.body, { key: "P", metaKey: true, shiftKey: true });
+  await flushAll();
+  const kinds = vi.mocked(api.runOp).mock.calls.map((c) => c[2] as { kind: string; mode?: string; force?: boolean; background?: boolean });
+  expect(kinds).toEqual([
+    expect.objectContaining({ kind: "Fetch", background: false }),
+    expect.objectContaining({ kind: "Pull", mode: "Default" }),
+    expect.objectContaining({ kind: "Push", force: false }),
+  ]);
+});

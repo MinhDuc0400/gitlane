@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import { confirmAction } from "../dialogs/confirm";
+import { useShortcuts } from "../keys/useShortcuts";
 import type { Prompt } from "../dialogs/InputDialog";
 import { showContextMenu, type MenuEntry } from "../menu";
 import { noteText, type OpOutcome, type RunOp } from "../ops/useOps";
@@ -165,6 +166,18 @@ export function Toolbar({ root, status, ops, toast, stashes, prompt }: Props) {
   const pop = async () => {
     if (newest) done(await run({ kind: "StashPop", sha: newest.sha }));
   };
+
+  // The registry's toolbar keys run the same functions as the buttons (pull uses the repo default).
+  useShortcuts(
+    {
+      fetch: () => void fetch(),
+      pull: () => void pull("Default"),
+      push: () => void push(false),
+      newBranch: () => void branch(),
+      stash: () => void stash(),
+    },
+    true,
+  );
 
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;

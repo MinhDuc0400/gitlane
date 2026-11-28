@@ -10,6 +10,7 @@ import { ROW_HEIGHT, graphColumnWidth, paintViewport } from "./lanes";
 import { RefPills } from "./RefPill";
 import { RowCache } from "./rowCache";
 import { useLiveRefresh } from "./useLiveRefresh";
+import { useShortcuts } from "../keys/useShortcuts";
 
 const OVERSCAN = 10;
 
@@ -318,23 +319,18 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
     };
   }, [scheduleDraw]);
 
-  // Find: ⌘F opens the bar (or refocuses it) while the graph is the visible pane.
-  const shortcutsRef = useRef(shortcuts);
-  shortcutsRef.current = shortcuts;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!shortcutsRef.current) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
+  // Find: ⌘F (the registry's `find`) opens the bar, or refocuses it, while the graph is the visible pane.
+  useShortcuts(
+    {
+      find: () => {
         findState.current.open = true;
         setFindOpen(true);
         findInput.current?.focus();
         findInput.current?.select();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+      },
+    },
+    shortcuts,
+  );
 
   const onSearch = (query: string) => {
     const id = ++findSeq.current;

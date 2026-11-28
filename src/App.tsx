@@ -27,6 +27,8 @@ import { ConflictView } from "./conflicts/ConflictView";
 import { OperationBanner } from "./banner/OperationBanner";
 import { commitMenu, patchFileName } from "./graph/commitMenu";
 import { GraphPane } from "./graph/GraphPane";
+import { HelpOverlay } from "./keys/HelpOverlay";
+import { useShortcuts } from "./keys/useShortcuts";
 import { isFiltered } from "./graph/FilterChip";
 import { confirmAction } from "./dialogs/confirm";
 import { usePrompt } from "./dialogs/InputDialog";
@@ -427,6 +429,33 @@ export default function App() {
     });
   };
 
+  // App-wide keys (the toolbar and the graph register their own). Esc closes the topmost view:
+  // the shortcut list, then a diff, then a conflict; with none open it is left alone.
+  const [helpOpen, setHelpOpen] = useState(false);
+  const tabPath = current?.path ?? null;
+  const closeView = helpOpen
+    ? () => setHelpOpen(false)
+    : diff
+      ? () => setDiff(null)
+      : conflict
+        ? () => setConflict(null)
+        : undefined;
+  useShortcuts(
+    {
+      help: () => setHelpOpen((o) => !o),
+      closeView,
+      reload:
+        tabPath !== null
+          ? () => {
+              void run(() => refreshTab(tabPath));
+              setSideReload((n) => n + 1);
+            }
+          : undefined,
+      closeTab: tabPath !== null ? () => void run(() => closeTab(tabPath)) : undefined,
+    },
+    true,
+  );
+
   const onTabMenu = (tab: TabView) => {
     const path = tab.repo?.root ?? tab.path;
     const report = (p: Promise<unknown>) => p.catch((e) => toast(message(e)));
@@ -568,6 +597,7 @@ export default function App() {
       </main>
       {promptHost}
       {rebaseHost}
+      <HelpOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
       {toastMsg && (
         <div className="toast" role="status">
           <span>{toastMsg.text}</span>

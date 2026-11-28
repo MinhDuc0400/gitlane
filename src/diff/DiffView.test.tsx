@@ -98,30 +98,13 @@ test("ignore whitespace re-requests and is remembered", async () => {
   expect(localStorage.getItem("gitlane.diff.ignoreWhitespace")).toBe("1");
 });
 
-test("Esc and the close button call onClose, but Esc in an input does not", async () => {
+// Esc is the registry's `closeView`, handled in App (App.test.tsx covers it, checkbox focus included).
+test("the close button calls onClose", async () => {
   vi.mocked(api.fileDiff).mockResolvedValue(diff());
   const onClose = vi.fn();
   view(onClose);
   await screen.findByText("new line");
-  const input = document.createElement("input");
-  document.body.appendChild(input);
-  fireEvent.keyDown(input, { key: "Escape" });
-  expect(onClose).not.toHaveBeenCalled();
-  input.remove();
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(onClose).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
-  expect(onClose).toHaveBeenCalledTimes(2);
-});
-
-test("Esc closes the diff even while the Ignore whitespace checkbox has focus", async () => {
-  vi.mocked(api.fileDiff).mockResolvedValue(diff());
-  const onClose = vi.fn();
-  view(onClose);
-  await screen.findByText("new line");
-  const box = screen.getByRole("checkbox");
-  box.focus();
-  fireEvent.keyDown(box, { key: "Escape" });
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
