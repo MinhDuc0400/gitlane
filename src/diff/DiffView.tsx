@@ -36,8 +36,12 @@ interface Props {
 const NO_HASH = "Hunk staging isn't available for this file";
 const NO_HASH_WS = "Turn off Ignore whitespace to stage hunks or lines";
 const NO_EOL_HUNK = "This hunk changes the end of the file; stage the whole hunk";
-/** Pixels of a split half that are not code: the line number (48), the right cell's border (1) and the sign (14). */
-const SPLIT_CHROME_PX = 48 + 1 + 14;
+/**
+ * Pixels of a split half that are not code, matching App.css (content-box sizing): the line
+ * number `.diff-no` (48 width + 8 right padding), the right cell's divider `border-left` (1)
+ * and the sign `.diff-sign` (14).
+ */
+const SPLIT_CHROME_PX = 48 + 8 + 1 + 14;
 /** Characters in the probe that measures the monospace character width. */
 const PROBE_CHARS = 64;
 

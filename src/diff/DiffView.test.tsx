@@ -333,10 +333,10 @@ test("commit diffs have no hunk actions", async () => {
 // ---- split wrapping ----
 
 // A stubbed layout: the pane is 800 px wide and a character is 7 px, so each split half holds
-// floor((400 - 48 gutter - 1 border - 14 sign) / 7) = 48 characters of code.
+// floor((400 - 56 gutter (48 + 8 padding) - 1 border - 14 sign) / 7) = 47 characters of code.
 const PANE_PX = 800;
 const CHAR_PX = 7;
-const COLS = 48;
+const COLS = 47;
 function stubLayout(width = { px: PANE_PX }) {
   const saved = (["clientWidth", "scrollWidth"] as const).map((k) => [k, Object.getOwnPropertyDescriptor(HTMLElement.prototype, k)] as const);
   const rect = Element.prototype.getBoundingClientRect;
@@ -389,7 +389,7 @@ test("split_wraps_long_lines: long code wraps inside its half, so the row needs 
   // No longest-line sizing any more: each side is half the pane.
   const spacer = container.querySelector(".diff-spacer") as HTMLElement;
   expect(spacer.style.getPropertyValue("--split-col")).toBe("");
-  // 300 characters in 48-character lines is 7 lines tall; the next row starts below it.
+  // 300 characters in 47-character lines is 7 lines tall; the next row starts below it.
   expect(row.style.height).toBe(`${7 * 18}px`);
   expect(rowOf("new two").style.top).toBe(`${2 * 18 + 7 * 18}px`);
   expect(spacer.style.height).toBe(`${3 * 18 + 7 * 18}px`);
@@ -403,10 +403,48 @@ test("split_row_height_follows_wrapped_lines: two wrapped lines are twice one li
   expect(two).toBe(2 * one);
   // The taller side sets the height; tabs count to the next multiple of 8; hunk bars never wrap.
   expect(splitRowHeight({ left: line("x".repeat(3 * COLS)), right: line("y") }, COLS, 18)).toBe(3 * 18);
-  expect(splitRowHeight({ left: line("\t".repeat(7)), right: null }, COLS, 18)).toBe(2 * 18);
+  expect(splitRowHeight({ left: line("\t".repeat(5)), right: null }, COLS, 18)).toBe(18);
   expect(splitRowHeight({ kind: "hunk", header: "@".repeat(500), hunk: 0 }, COLS, 18)).toBe(18);
   // An unknown width (no layout yet) never wraps.
   expect(splitRowHeight({ left: null, right: line("x".repeat(500)) }, 0, 18)).toBe(18);
+});
+
+test("split_fits_exactly_cols: at the real gutter width, cols characters are one line and cols + 1 are two", async () => {
+  unstub = stubLayout();
+  const d = wipDiff();
+  d.hunks[0].lines[1].text = "a".repeat(COLS);
+  d.hunks[0].lines[2].text = "b".repeat(COLS);
+  d.hunks[0].lines[3].text = "c".repeat(COLS + 1);
+  vi.mocked(api.workingDiff).mockResolvedValue(d);
+  wipView();
+  await screen.findByText("c".repeat(COLS + 1));
+  fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  expect(rowOf("b".repeat(COLS)).style.height).toBe("18px");
+  expect(rowOf("c".repeat(COLS + 1)).style.height).toBe(`${2 * 18}px`);
+});
+
+test("split_wide_characters_count_two_columns", () => {
+  const line = (text: string): DiffLine => ({ kind: "Add", old_no: null, new_no: 1, text, no_eol: false });
+  const row = (text: string) => ({ left: null, right: line(text) });
+  // 30 ASCII characters fit a 30-column line; 30 wide ones need 60 columns.
+  expect(splitRowHeight(row("a".repeat(30)), 30, 18)).toBe(18);
+  expect(splitRowHeight(row("漢".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("한".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("Ａ".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("🎉".repeat(30)), 30, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("☀".repeat(30)), 30, 18)).toBe(2 * 18);
+  // Combining marks and zero-width joiners keep their one column (an over-count, never a clip).
+  expect(splitRowHeight(row("e\u0301".repeat(15)), 30, 18)).toBe(18);
+});
+
+test("split_tab_on_a_wrapped_line_adds_a_line", () => {
+  const line = (text: string): DiffLine => ({ kind: "Add", old_no: null, new_no: 1, text, no_eol: false });
+  const row = (text: string) => ({ left: null, right: line(text) });
+  // Tab stops restart on each visual line, so one tab after a wrap can take up to 8 columns.
+  expect(splitRowHeight(row("x".repeat(COLS + 1)), COLS, 18)).toBe(2 * 18);
+  expect(splitRowHeight(row("x".repeat(COLS) + "\t"), COLS, 18)).toBe(3 * 18);
+  // A tab on a line that does not wrap changes nothing.
+  expect(splitRowHeight(row("\tx"), COLS, 18)).toBe(18);
 });
 
 test("unified_unchanged: unified rows keep their fixed height with long lines", async () => {
@@ -444,7 +482,7 @@ test("split keeps the top row in place when a width change re-wraps the rows abo
   await screen.findAllByText(/^0:/);
   fireEvent.click(screen.getByRole("button", { name: "Split" }));
   const el = container.querySelector(".diff-scroll") as HTMLElement;
-  // 62 characters in 48-character lines: two lines a row. Put row 21 (line 20) at the top, 5 px in.
+  // 62 characters in 47-character lines: two lines a row. Put row 21 (line 20) at the top, 5 px in.
   expect(rowOf("20:" + "x".repeat(60)).style.top).toBe(`${18 + 20 * 36}px`);
   el.scrollTop = 18 + 20 * 36 + 5;
   fireEvent.scroll(el);
