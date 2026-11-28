@@ -220,6 +220,43 @@
 
 ---
 
+### Task 9: Split diff wraps long lines (daily-use fix)
+
+**Why:** in the split view, long lines run off the right edge and need a sideways scroll, unlike GitKraken's split view. The Phase 1 layout sized both columns to the longest line on purpose.
+
+**Files:**
+- Modify: `src/diff/DiffView.tsx` (split column sizing, row heights), `src/diff/split.ts` if the row model needs the wrapped height, `src/App.css` or the diff stylesheet (wrapping, `word-break`), and tests `src/diff/DiffView.test.tsx`.
+
+**Interfaces:**
+- Produces: in split mode each side takes half the diff width. Long lines soft-wrap inside their half (`white-space: pre-wrap; overflow-wrap: anywhere`). Row heights follow the wrapped line count, so the virtualised list still works (measure the rendered height of visible rows, or estimate from the line length and the column width, and keep the estimate in one function). Unified mode is unchanged.
+
+**Ruling:** wrapping is chosen over horizontal scroll; ellipsis is rejected because it hides code. Cost if wrong: taller rows for long lines, which the owner can see and reject.
+
+- [ ] **Step 1: Write the failing tests:** `split_wraps_long_lines` (a line longer than the column width gets the wrap class, and no horizontal scrollbar is needed: the row's `scrollWidth` is not greater than its `clientWidth` in a jsdom-stubbed layout); `split_row_height_follows_wrapped_lines` (a two-line wrapped row is twice the height of a one-line row in the height function); `unified_unchanged` (unified rows keep their current height).
+- [ ] **Step 2: Run** `pnpm test src/diff` — expect FAIL.
+- [ ] **Step 3: Implement** as specified. Remove the longest-line column sizing in split mode.
+- [ ] **Step 4: Run** `pnpm test && pnpm build` — expect PASS.
+- [ ] **Step 5: Commit** `feat(ui): split diff wraps long lines instead of scrolling sideways`.
+
+### Task 10: Collapsible branch folders in the side panel (daily-use fix)
+
+**Why:** GitKraken groups branch names by `/` into collapsible folders (for example `feature/`, `fix/`). Gitlane lists every branch flat. The section headers (Local, Remote, Tags, Stashes, Worktrees) already collapse; the request is about the branch names.
+
+**Files:**
+- Modify: `src/sidebar/SidePanel.tsx` (group the Local and Remote rows into a folder tree, with a `▾`/`▸` toggle per folder), `src/sidebar/useSidePanelData.ts` if the grouping belongs there, and tests `src/sidebar/SidePanel.test.tsx`.
+- Create: `src/sidebar/branchTree.ts` (pure function `groupBranches(names: string[]): Tree`) and `src/sidebar/branchTree.test.ts`.
+
+**Interfaces:**
+- Produces: `groupBranches(names: string[]): BranchNode[]`, where a node is either `{ kind: "folder"; name: string; path: string; children: BranchNode[] }` or `{ kind: "branch"; name: string; full: string }`. Folder state is kept per `path` in `localStorage` (try/catch), key `gitlane.sidebar.folders`. A folder shows its branch count. Solo and Hide buttons stay on branch rows.
+
+**Ruling:** folders group on `/` only. A branch named `feature` and a folder `feature/` cannot coexist in git, so there is no clash. Cost if wrong: an extra level of nesting for some names; the owner can flatten by setting the folder state.
+
+- [ ] **Step 1: Write the failing tests:** `branchTree.test.ts` — `groups_by_slash` (`feature/a`, `feature/b`, `main` gives a `feature` folder with two children and a `main` branch); `nested_folders` (`feature/x/y` gives folder `feature` > folder `x` > branch `y`); `flat_names_stay_flat`. `SidePanel.test.tsx` — `folder_collapses_and_remembers` (clicking a folder hides its branches; the state survives a remount through localStorage); `branch_row_keeps_solo_and_hide`.
+- [ ] **Step 2: Run** `pnpm test src/sidebar` — expect FAIL.
+- [ ] **Step 3: Implement** as specified.
+- [ ] **Step 4: Run** `pnpm test && pnpm build` — expect PASS.
+- [ ] **Step 5: Commit** `feat(ui): group side-panel branches into collapsible folders`.
+
 ## Phase 5 done when
 
 - Every task is committed; the full gate passes.
