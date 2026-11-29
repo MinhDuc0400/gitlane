@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
+import { setPlatformForTest } from "./platform";
 import { useShortcuts } from "./useShortcuts";
 
 function Host({ handlers, enabled = true }: { handlers: Partial<Record<string, () => void>>; enabled?: boolean }) {
@@ -119,4 +120,42 @@ test("only closeView and help fire while a modal is open", () => {
   dialog.remove();
   fireEvent.keyDown(document.body, { key: "w", metaKey: true });
   expect(closeTab).toHaveBeenCalledTimes(1);
+});
+
+test("on other platforms Ctrl is the mod key and Meta does nothing", () => {
+  setPlatformForTest("other");
+  const closeTab = vi.fn();
+  render(<Host handlers={{ closeTab }} />);
+  const meta = new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(meta);
+  expect(closeTab).not.toHaveBeenCalled();
+  expect(meta.defaultPrevented).toBe(false);
+  const ctrl = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(ctrl);
+  expect(closeTab).toHaveBeenCalledTimes(1);
+  expect(ctrl.defaultPrevented).toBe(true);
+});
+
+test("on other platforms git-op keys stay quiet while typing and whileTyping keys still fire", () => {
+  setPlatformForTest("other");
+  const newBranch = vi.fn();
+  const find = vi.fn();
+  render(<Host handlers={{ newBranch, find }} />);
+  const input = field("input");
+  fireEvent.keyDown(input, { key: "b", ctrlKey: true });
+  expect(newBranch).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "f", ctrlKey: true });
+  expect(find).toHaveBeenCalledTimes(1);
+});
+
+test("on other platforms a bound Ctrl key is still prevented while a modal is open", () => {
+  setPlatformForTest("other");
+  const closeTab = vi.fn();
+  render(<Host handlers={{ closeTab }} />);
+  const dialog = modal();
+  const w = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(w);
+  expect(closeTab).not.toHaveBeenCalled();
+  expect(w.defaultPrevented).toBe(true);
+  dialog.remove();
 });

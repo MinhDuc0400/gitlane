@@ -1,13 +1,15 @@
+import { modPressed, platform } from "./platform";
+
 /** One keyboard shortcut. `key` is `mod+shift+f`-style: modifiers, then the key, all lower case. */
 export interface ShortcutAction {
   id: string;
   label: string;
   key: string;
-  /** Fires while focus is in a text field. Only ⌘-combinations may set it; ops never do. */
+  /** Fires while focus is in a text field. Only mod-combinations (⌘ or Ctrl) may set it; ops never do. */
   whileTyping?: boolean;
 }
 
-// The default set (Phase 5 builder call 1). Our choice, conventional macOS: change a line to rebind.
+// The default set (Phase 5 builder call 1). Our choice, conventional on each platform (`mod` is ⌘ on a Mac, Ctrl elsewhere): change a line to rebind.
 export const ACTIONS: ShortcutAction[] = [
   { id: "find", label: "Find commits", key: "mod+f", whileTyping: true },
   { id: "reload", label: "Reload the tab", key: "mod+r", whileTyping: true },
@@ -30,14 +32,16 @@ export function keyOf(id: string): string {
   return a.key;
 }
 
-/** Whether `e` is exactly `key`. Gitlane is macOS-only, so `mod` is ⌘ (`metaKey`); Ctrl never stands in. */
+/**
+ * Whether `e` is exactly `key`. `mod` is ⌘ (`metaKey`) on a Mac and Ctrl (`ctrlKey`) elsewhere,
+ * where the Meta (Windows) key must be up. An explicit `ctrl` modifier keeps its meaning on a Mac only.
+ */
 export function matches(e: KeyboardEvent, key: string): boolean {
   const parts = key.split("+");
   const name = parts.pop()!;
   const has = (m: string) => parts.includes(m);
-  if (e.metaKey !== has("mod") || e.shiftKey !== has("shift") || e.altKey !== has("alt") || e.ctrlKey !== has("ctrl")) {
-    return false;
-  }
+  if (e.shiftKey !== has("shift") || e.altKey !== has("alt") || modPressed(e) !== has("mod")) return false;
+  if (platform() === "mac" ? e.ctrlKey !== has("ctrl") : e.metaKey) return false;
   return e.key.toLowerCase() === name;
 }
 
@@ -53,12 +57,15 @@ export function isTyping(target: EventTarget | null): boolean {
   return target.closest('[contenteditable]:not([contenteditable="false"])') !== null;
 }
 
-const SYMBOLS: Record<string, string> = { mod: "⌘", shift: "⇧", alt: "⌥", ctrl: "⌃", escape: "Esc", enter: "⏎" };
+const MAC_SYMBOLS: Record<string, string> = { mod: "⌘", shift: "⇧", alt: "⌥", ctrl: "⌃", escape: "Esc", enter: "⏎" };
+const OTHER_NAMES: Record<string, string> = { mod: "Ctrl", shift: "Shift", alt: "Alt", ctrl: "Ctrl", escape: "Esc", enter: "Enter" };
 
-/** `mod+shift+f` → `⌘⇧F`. */
+/** `mod+shift+f` → `⌘⇧F` on a Mac, `Ctrl+Shift+F` elsewhere. */
 export function formatKey(key: string): string {
+  const mac = platform() === "mac";
+  const names = mac ? MAC_SYMBOLS : OTHER_NAMES;
   return key
     .split("+")
-    .map((p) => SYMBOLS[p] ?? p.toUpperCase())
-    .join("");
+    .map((p) => names[p] ?? p.toUpperCase())
+    .join(mac ? "" : "+");
 }
