@@ -86,7 +86,9 @@ const STRIP_WIDTH = 40;
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
-  const [error, setError] = useState<string | null>(null);
+  // Error banners by repo root; "" is the app-level one (opening a tab, `run()` failures). The
+  // banner shows the active repo's entry, else the app-level one. Switching tabs clears nothing.
+  const [errors, setErrors] = useState<Record<string, string>>({});
   const [toastMsg, setToastMsg] = useState<{ text: string; action?: ToastAction } | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
   // The working copy and a commit are never selected together.
@@ -114,9 +116,9 @@ export default function App() {
       const next = await action();
       if (id !== latest.current) return;
       setView(next);
-      setError(null);
+      setErrors(({ "": _, ...rest }) => rest);
     } catch (e) {
-      if (id === latest.current) setError(message(e));
+      if (id === latest.current) setErrors((m) => ({ ...m, "": message(e) }));
     }
   }, []);
 
@@ -171,7 +173,7 @@ export default function App() {
       const picked = await open({ directory: true, multiple: false });
       if (typeof picked === "string") await run(() => openRepoTab(picked));
     } catch (e) {
-      setError(message(e));
+      setErrors((m) => ({ ...m, "": message(e) }));
     }
   };
 
@@ -196,8 +198,21 @@ export default function App() {
   // The toast every root-bound caller gets: its later messages still name their repo.
   const rootToast = useMemo(() => toastFor(root), [toastFor, root]);
 
-  // Every write runs through here, one at a time per repo; failures show git's error in the banner.
-  const opError = useCallback((text: string, r: string | null) => setError(named(r, text)), [named]);
+  const errorKey = root !== null && root in errors ? root : "";
+  const shownError: string | undefined = errors[errorKey];
+
+  // Every write runs through here, one at a time per repo; a failure shows git's error in its
+  // repo's banner. One that arrives after its tab closed is dropped; one for a repo that is not
+  // the active tab also raises a toast naming it, so it is not silent.
+  const opError = useCallback(
+    (text: string, r: string | null) => {
+      if (r === null) return setErrors((m) => ({ ...m, "": text }));
+      if (!openRoots.current.has(r)) return;
+      setErrors((m) => ({ ...m, [r]: text }));
+      if (r !== activeRoot.current) toast(`${repoName(r)}: ${text}`);
+    },
+    [toast],
+  );
   const rawOps = useOps(root, opError);
   const { run: rawRun, release, runningLabel } = rawOps;
 
@@ -251,6 +266,7 @@ export default function App() {
       if (closing !== null && !next.tabs.some((t) => t.repo?.root === closing)) {
         openRoots.current.delete(closing);
         release(closing);
+        setErrors(({ [closing]: _, ...rest }) => rest);
         setRestorePoints(({ [closing]: _, ...rest }) => rest);
       }
       return next;
@@ -580,10 +596,13 @@ export default function App() {
           onResolve={() => openConflict(conflictList[0])}
         />
       )}
-      {error && (
+      {shownError !== undefined && (
         <div className="banner" role="alert">
-          <span>{error}</span>
-          <button aria-label="Dismiss" onClick={() => setError(null)}>
+          <span>{shownError}</span>
+          <button
+            aria-label="Dismiss"
+            onClick={() => setErrors(({ [errorKey]: _, ...rest }) => rest)}
+          >
             ×
           </button>
         </div>

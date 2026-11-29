@@ -1302,7 +1302,7 @@ test("a cancel after HEAD moved toasts that the change was made, with Restore", 
   expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point: resetPoint });
 });
 
-test("an op's error and toast name its repo when another tab is active", async () => {
+test("an op's toast names its repo when another tab is active; its error waits in that repo's banner", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
   vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
   let failPull!: (e: unknown) => void;
@@ -1321,13 +1321,17 @@ test("an op's error and toast name its repo when another tab is active", async (
   await flushAll();
   await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
   await act(async () => failPull("fatal: no upstream"));
-  expect(screen.getByRole("alert")).toHaveTextContent("r: fatal: no upstream");
+  // /s is active: no banner, a toast names the failing repo.
+  expect(document.querySelector(".banner")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("r: fatal: no upstream");
 
-  // Back on /r a push is rejected after switching to /s again: the toast names r.
+  // Back on /r its banner shows the error as git said it, with no prefix.
   vi.mocked(api.setActiveTab).mockResolvedValueOnce(rAndS);
   fireEvent.click(screen.getByRole("tab", { name: /^r/ }));
   await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
   await flushAll();
+  expect(document.querySelector(".banner")).toHaveTextContent(/^fatal: no upstream/);
+  // A push is rejected after switching to /s again: the toast names r.
   fireEvent.click(screen.getByRole("button", { name: "Push" }));
   await flushAll();
   vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: 1 });
@@ -1393,4 +1397,111 @@ test("closing one of two tabs on the same repo keeps its running op and restore 
   expect(api.opCancel).not.toHaveBeenCalled();
   expect(screen.getByRole("region", { name: "Operation output" })).toBeInTheDocument();
   expect((await lastPane().rowMenu!(fRow)).map((i) => i.label)).toContain(restoreItem);
+});
+
+// Error banners belong to their repo: a failure shows only while its repo's tab is active.
+// The streamed op panel has its own alert; the banner is the one under the tab bar.
+const banner = () => document.querySelector<HTMLElement>(".banner");
+const withTwoRepos = async (active: 0 | 1) => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce({ ...rAndS, active });
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  vi.mocked(ask).mockReset().mockResolvedValue(true);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().root).toBe(active === 0 ? "/r" : "/s"));
+  await flushAll();
+};
+const failableOps = () => {
+  const fails: ((e: unknown) => void)[] = [];
+  vi.mocked(api.runOp)
+    .mockReset()
+    .mockImplementation(() => new Promise((_, rej) => fails.push(rej)) as never);
+  return fails;
+};
+const pull = async () => {
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+};
+const switchTo = async (index: 0 | 1) => {
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: index });
+  fireEvent.click(screen.getByRole("tab", { name: index === 0 ? /^r/ : /^s/ }));
+  await vi.waitFor(() => expect(lastPane().root).toBe(index === 0 ? "/r" : "/s"));
+  await flushAll();
+};
+
+test("an op error is shown only while its repo is active", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  await act(async () => fails[0]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+  // Active repo: the banner is enough, no extra toast.
+  expect(screen.queryByRole("status")).toBeNull();
+
+  await switchTo(1);
+  expect(banner()).toBeNull();
+  await switchTo(0);
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+  expect(banner()!).not.toHaveTextContent("r: fatal");
+});
+
+test("an op error of a background repo toasts its name and waits for its tab", async () => {
+  await withTwoRepos(1);
+  const fails = failableOps();
+  await pull(); // on /s
+  await switchTo(0);
+  await act(async () => fails[0]("fatal: boom s"));
+  expect(banner()).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("s: fatal: boom s");
+
+  await switchTo(1);
+  expect(banner()!).toHaveTextContent("fatal: boom s");
+});
+
+test("Dismiss clears only the shown repo's error", async () => {
+  await withTwoRepos(1);
+  const fails = failableOps();
+  await pull(); // on /s
+  await switchTo(0);
+  await pull(); // on /r
+  await act(async () => fails[0]("fatal: boom s"));
+  await act(async () => fails[1]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(banner()).toBeNull();
+  await switchTo(1);
+  expect(banner()!).toHaveTextContent("fatal: boom s");
+});
+
+test("a non-cancel op error that arrives after its tab closed is dropped", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  expect(api.opCancel).toHaveBeenCalledTimes(1);
+  await act(async () => fails[0]("fatal: late failure"));
+  await flushAll();
+  expect(banner()).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+test("closing a tab drops its error: reopening it shows no stale banner", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  await act(async () => fails[0]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  expect(banner()).toBeNull();
 });
