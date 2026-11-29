@@ -43,6 +43,7 @@ vi.mock("./api", () => ({
   conflictFiles: vi.fn(),
   conflictDoc: vi.fn(),
   fileHistory: vi.fn(),
+  fileBlame: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
@@ -1516,6 +1517,7 @@ async function withFileView(state: FileViewState = { path: "src/a.ts", rev: "a".
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(tabs);
   vi.mocked(showContextMenu).mockResolvedValue(undefined);
   vi.mocked(api.fileHistory).mockReset().mockResolvedValue({ commits: [fileCommit("1"), fileCommit("2")], more: false });
+  vi.mocked(api.fileBlame).mockReset().mockResolvedValue({ chunks: [], lines: [], too_large: false, binary: false });
   render(<App />);
   await screen.findByTestId("graph-pane");
   act(() => lastPane().onSelect("a".repeat(40)));
@@ -1603,7 +1605,7 @@ test("Blame at this commit switches the view to blame with the row's path and co
   await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalled());
   const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
   act(() => items.find((i) => i.label === "Blame at this commit")!.action!());
-  expect(screen.getByTestId("blame-slot")).toBeInTheDocument();
+  expect(await screen.findByText("This file is empty.")).toBeInTheDocument();
   expect(screen.getByText(/2222222/)).toBeInTheDocument();
 });
 
@@ -1611,7 +1613,7 @@ test("the History | Blame switch changes the mode", async () => {
   await withFileView();
   await screen.findByText("subject 1");
   fireEvent.click(screen.getByRole("button", { name: "Blame" }));
-  expect(screen.getByTestId("blame-slot")).toBeInTheDocument();
+  expect(await screen.findByText("This file is empty.")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "History" }));
   expect(await screen.findByText("subject 1")).toBeInTheDocument();
 });

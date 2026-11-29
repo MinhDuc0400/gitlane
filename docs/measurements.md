@@ -410,6 +410,20 @@ Gitlane is the app under test; GitKraken and `~/code/team-repo` belong to the ow
   - [ ] **Split to unified keeps the pixel position, not the row** (known, left as is): switching modes mid-file can land a little away from the line you were reading. Note if it bothers you: ______
 - [ ] **Uninstall GitKraken.** This is the success test for Phase 5. Do it only after the items above; record the date and anything that made you hesitate: ______.
 
+## File views owner checklist
+
+File history and blame (opened from the file menus) are new; the checks below need the real app and a real repository, so none was run by Claude. Do the read-only items on the big team repo (it is never written to) and the rest on a throwaway clone. Rough edges go on the lines at the end.
+
+- [ ] **History of a renamed file.** Open the history of a file that was renamed at least once (`git log --follow -- <file>` shows the older names). The list must continue past the rename with the same commits `git log --follow` shows, the commit that renamed it carries the R badge and the old path, and a row opens that commit's diff of the file under its name at that time.
+- [ ] **Blame of the working copy with a staged and an unstaged edit.** In a throwaway clone, change one line and stage it (`git add`), change another line without staging. Open Blame from the working copy: both edited lines read "Uncommitted" (no sha button, no click action), the other lines show their real author, date and sha, and the result matches `git blame <file>`.
+- [ ] **Blame at a commit from the history list.** Open a file's History, right-click a row, "Blame at this commit": the header reads "at" and that commit's short sha, the lines match `git blame <sha> -- <file>`, and the History | Blame switch keeps the file and the commit. Click a sha in the gutter: the commit is selected in the graph and the file view closes. Hover the gutter: the tooltip shows the summary, author, full date and sha. Switch to History and back: the blame reloads for the same file and commit.
+- [ ] **A file larger than the cap.** Open Blame of a file over 5 MiB or over 50,000 lines (or a binary file): the view shows its own message ("This file is larger than 5 MiB or 50,000 lines, so blame is not shown." or the binary one), nothing hangs, and History of the same file still works. An empty file says "This file is empty."
+- [ ] **Keyboard use.** Tab reaches the History rows (Enter opens the diff) and, in Blame, the sha buttons of the visible chunks (Enter shows the commit in the graph); the focus ring is visible on both; Esc closes the file view and returns to the graph without losing the selected commit.
+- [ ] **Long lines and sideways scrolling.** In Blame of a file with very long lines (a minified file or a lock file), the lines do not wrap and the whole table scrolls sideways while the gutter stays at the left edge; CRLF files show no stray glyph at the end of lines.
+- [ ] **Scrolling a 10,000-line file on the big team repo (read-only).** Blame a file of about 10,000 lines or more and drag the scrollbar from top to bottom and back: scrolling stays smooth with no blank rows left behind, the first and last lines render, and Activity Monitor shows no memory climb while scrolling: ______. Note how long the first blame of that file took to appear: ______.
+- [ ] **Rough edges in the file views** (what you did, what you expected, what happened):
+  - ______
+
 ## Windows native owner checklist
 
 Needs a Windows 10 (1809+) or Windows 11 x64 PC with Git for Windows. CI (the next section) ran the Rust tests, clippy, the frontend tests and build, and the NSIS installer build on Windows; the app itself has not been run on Windows, so everything below is for you to try. Use a **throwaway clone** with a local bare remote for anything that writes (never `~/code/team-repo`), a remote that needs your real credentials (Git Credential Manager or SSH) for the fetch/pull/push item, and a fresh `GITLANE_DATA_DIR`. Check each result against `git status` and `git log --graph` in a terminal.

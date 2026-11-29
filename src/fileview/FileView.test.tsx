@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-vi.mock("../api", () => ({ fileHistory: vi.fn() }));
+vi.mock("../api", () => ({ fileHistory: vi.fn(), fileBlame: vi.fn() }));
 vi.mock("../menu", () => ({ showContextMenu: vi.fn() }));
 
 import * as api from "../api";
@@ -49,12 +49,22 @@ test("history mode lists the commits; the switch marks History as pressed", asyn
   expect(screen.queryByTestId("blame-slot")).toBeNull();
 });
 
-test("blame mode shows the blame placeholder instead of the list", () => {
-  setup({ path: "src/a.ts", rev: null, mode: "blame" });
-  expect(screen.getByTestId("blame-slot")).toBeInTheDocument();
+test("blame mode shows the blame of the file at the revision instead of the list", async () => {
+  const rev = "3".repeat(40);
+  vi.mocked(api.fileBlame).mockResolvedValue({
+    chunks: [{ sha: rev, start: 1, count: 1, author: "Ada", time: 1_700_000_000, summary: "s", path: "src/a.ts", boundary: false, uncommitted: false }],
+    lines: ["let x = 1;"],
+    too_large: false,
+    binary: false,
+  });
+  const props = setup({ path: "src/a.ts", rev, mode: "blame" });
+  expect(await screen.findByText("let x = 1;")).toBeInTheDocument();
+  expect(api.fileBlame).toHaveBeenCalledWith("/r", "src/a.ts", rev);
   expect(screen.queryByRole("listbox")).toBeNull();
   expect(screen.getByRole("button", { name: "Blame" })).toHaveAttribute("aria-pressed", "true");
   expect(api.fileHistory).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "3333333" }));
+  expect(props.onShowCommit).toHaveBeenCalledWith(rev);
 });
 
 test("the switch asks for the other mode on the same file and revision", () => {

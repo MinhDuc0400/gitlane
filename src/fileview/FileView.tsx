@@ -1,3 +1,4 @@
+import { BlameView } from "./BlameView";
 import { FileHistoryList } from "./FileHistoryList";
 
 /** What the file view shows: a file, as of a commit (null: the working copy), as history or blame. */
@@ -53,7 +54,7 @@ export function FileView({ root, state, onMode, onClose, onShowCommit, onOpenDif
           onMode={onMode}
         />
       ) : (
-        <div data-testid="blame-slot" />
+        <BlameView root={root} path={state.path} rev={state.rev} onShowCommit={onShowCommit} />
       )}
     </div>
   );

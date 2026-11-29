@@ -67,7 +67,7 @@ Cargo needs the rustup bin directory on `PATH` in every shell (for example `expo
 
 ## Layout
 
-- `src/` — React UI (graph, side panel, diff, WIP and commit box, rebase editor, conflict editor, keyboard shortcuts)
+- `src/` — React UI (graph, side panel, diff, file history and blame, WIP and commit box, rebase editor, conflict editor, keyboard shortcuts)
 - `src-tauri/` — Tauri shell: commands, the per-repo session that wraps every write, the window
 - `crates/gitlane-core/` — Git logic: status, diffs, staging and patches, branches, remotes, history rewriting, conflicts, the editor helper used for rebase messages
 - `scripts/` — `install.sh`, `install.ps1`, and the memory measurement script (`pnpm measure`)
