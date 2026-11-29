@@ -216,8 +216,13 @@ pub fn step_operation(
         _ => None,
     };
     let env: Vec<(&str, &str)> = editor.iter().map(|e| ("GIT_EDITOR", e.as_str())).collect();
-    let (res, autostash_conflict) =
-        watch_autostash(on_line, |on_line| write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line));
+    // A rebase started with an autostash keeps it in its state dir until it ends; this fresh git
+    // process measures the stash list itself.
+    let autostash = kind == OperationKind::Rebase
+        && ["rebase-merge", "rebase-apply"].iter().any(|d| dir.join(d).join("autostash").is_file());
+    let (res, autostash_conflict) = watch_autostash(runner, root, autostash, on_line, |on_line| {
+        write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line)
+    });
     let Some(marker) = marker else {
         return res.map(|()| note_autostash(OpResult::default(), autostash_conflict));
     };
@@ -274,15 +279,14 @@ pub fn format_patch(runner: &GitRunner, root: &Path, sha: &str) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
     use crate::ops::{run_op, Op, OpClass, OpResult, ResetMode, RestorePoint};
     use crate::runner::{CancelToken, GitError, GitRunner};
     use crate::status::{git_dir, operation, OperationKind};
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn rn() -> GitRunner {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         GitRunner::new(find_git(&env).expect("git"), env)
@@ -744,7 +748,6 @@ mod tests {
 
     #[test]
     fn cherry_pick_hook_is_cancellable() {
-        use std::os::unix::fs::PermissionsExt;
         let r = TestRepo::new();
         r.commit("base", &[("f", "1\n")]);
         r.git(&["checkout", "-q", "-b", "dev"]);
@@ -752,7 +755,7 @@ mod tests {
         r.git(&["checkout", "-q", "main"]);
         let hook = r.path().join(".git/hooks/post-commit");
         std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&hook);
 
         let cancel = CancelToken::new();
         let c = cancel.clone();

@@ -273,19 +273,18 @@ fn run(rx: mpsc::Receiver<Msg>, p: Paths, ignore: IgnoreMatcher, on_change: Box<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
     use std::path::PathBuf;
     use std::sync::mpsc;
 
     fn real_runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 
     fn canon(p: &Path) -> PathBuf {
-        std::fs::canonicalize(p).unwrap()
+        crate::testutil::canonical(p)
     }
 
     const NONE: Changes = Changes { refs: false, worktree: false };

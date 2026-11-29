@@ -380,8 +380,8 @@ mod tests {
     #[test]
     #[ignore]
     fn perf_synthetic_100k() {
-        let Some(home) = std::env::var_os("HOME") else {
-            eprintln!("HOME not set; skipping");
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+            eprintln!("HOME/USERPROFILE not set; skipping");
             return;
         };
         let path = std::path::Path::new(&home).join("code/.gitlane-fixtures/synthetic-100k");

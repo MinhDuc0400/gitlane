@@ -1,17 +1,16 @@
 //! Resolving conflicts end to end through `run_op`: take a side, or write the editor's result.
 
 use gitlane_core::conflicts::{conflict_files, ConflictFile, ConflictKind, Side};
-use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult};
 use gitlane_core::rebase::{rebase_plan, RebaseAction, TodoItem};
 use gitlane_core::runner::{Access, CancelToken, GitError, GitRunner};
 use gitlane_core::status::{git_dir, operation, Operation, OperationKind};
-use gitlane_core::testutil::TestRepo;
+use gitlane_core::testutil::{process_env, TestRepo};
 
 /// With the editor helper, so a Gitlane interactive rebase can start and continue.
 fn rn() -> GitRunner {
-    let mut env: Env = std::env::vars().collect();
+    let mut env = process_env();
     env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
     env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
     GitRunner::new(find_git(&env).expect("git"), env)
@@ -419,6 +418,7 @@ fn take_side_modified_vs_deleted_submodule() {
 }
 
 /// Both sides retarget `link`; ours points outside the repo at `victim`.
+#[cfg(unix)]
 fn symlink_conflict(victim: &std::path::Path) -> TestRepo {
     use std::os::unix::fs::symlink;
     let r = TestRepo::new();
@@ -438,6 +438,7 @@ fn symlink_conflict(victim: &std::path::Path) -> TestRepo {
     r
 }
 
+#[cfg(unix)] // creating symlinks needs privileges on Windows
 #[test]
 fn symlink_conflict_is_pick_a_side_and_never_written_through() {
     use gitlane_core::conflicts::{conflict_doc, write_resolution, SYMLINK};

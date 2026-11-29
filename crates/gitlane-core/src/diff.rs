@@ -344,12 +344,11 @@ pub(crate) fn build_file_diff(
 mod tests {
     use super::*;
     use crate::diff_parse::LineKind;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 
@@ -557,11 +556,9 @@ mod tests {
         assert!(d.too_large.is_none());
     }
 
-    #[test]
-    fn diff_of_path_with_spaces_and_unicode() {
+    fn check_diff_of_path(path: &str) {
         let r = TestRepo::new();
         r.commit("base", &[("z", "z\n")]);
-        let path = "dir with space/Ức \"q\".txt";
         let sha = r.commit("add", &[(path, "hello\n")]);
         let f = files(&r, &sha, None);
         assert_eq!(f.len(), 1);
@@ -569,6 +566,18 @@ mod tests {
         let d = diff(&r, &sha, path, DiffOptions::default());
         assert_eq!(d.path, path);
         assert_eq!(d.hunks[0].lines[0].text, "hello");
+    }
+
+    #[test]
+    fn diff_of_path_with_spaces_unicode_and_symbols() {
+        check_diff_of_path("dir with space/Ức 'q' #$&.txt");
+    }
+
+    // `"` is not a valid Windows file name character.
+    #[cfg(unix)]
+    #[test]
+    fn diff_of_path_with_spaces_and_unicode() {
+        check_diff_of_path("dir with space/Ức \"q\".txt");
     }
 
     #[test]
@@ -610,11 +619,9 @@ mod tests {
         assert_eq!(lines[1].text, "b\u{FFFD}");
     }
 
-    #[test]
-    fn file_diff_of_paths_needing_quotes() {
+    fn check_file_diff_of_paths(names: &[&str]) {
         let r = TestRepo::new();
         r.commit("base", &[("z", "z\n")]);
-        let names = ["tab\there.txt", "new\nline.txt", "back\\slash.txt", "quo\"te.txt"];
         let sha = r.commit(
             "quoted",
             &names.iter().map(|n| (*n, "x\n")).collect::<Vec<_>>(),
@@ -628,6 +635,18 @@ mod tests {
             let d = diff(&r, &sha, n, DiffOptions::default());
             assert_eq!(d.hunks.len(), 1, "{n:?}");
         }
+    }
+
+    // Tab, newline, backslash and `"` are all invalid in Windows file names.
+    #[cfg(unix)]
+    #[test]
+    fn file_diff_of_paths_needing_quotes() {
+        check_file_diff_of_paths(&["tab\there.txt", "new\nline.txt", "back\\slash.txt", "quo\"te.txt"]);
+    }
+
+    #[test]
+    fn file_diff_of_paths_with_non_ascii_and_symbols() {
+        check_file_diff_of_paths(&["Ức é.txt", "it's.txt", "a b#$&.txt"]);
     }
 
     #[test]

@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use gitlane_core::ops::{self, Op};
     use gitlane_core::runner::CancelToken;
-    use gitlane_core::testutil::TestRepo;
+    use gitlane_core::testutil::{process_env, TestRepo};
     use std::time::{Duration, Instant};
 
     const ANY: &dyn Fn(&Path) -> bool = &|_| true;
@@ -589,7 +589,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, _rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let open = std::sync::atomic::AtomicBool::new(true);
         let is_open = |_: &Path| open.load(Ordering::SeqCst);
         let weak = Arc::downgrade(&s.get_or_open(&root, &is_open).unwrap());
@@ -660,7 +660,7 @@ mod tests {
 
     fn test_runner() -> Option<&'static GitRunner> {
         static RUNNER: std::sync::LazyLock<GitRunner> = std::sync::LazyLock::new(|| {
-            let env: gitlane_core::env::Env = std::env::vars().collect();
+            let env = process_env();
             GitRunner::new(gitlane_core::git_bin::find_git(&env).expect("git"), env)
         });
         Some(&RUNNER)
@@ -705,7 +705,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         let sha = repo.commit("two", &[("a", "2")]);
@@ -736,7 +736,7 @@ mod tests {
             let _ = tx.lock().unwrap().send(free);
         }))
         .watching(test_runner);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         me.set(Arc::downgrade(&sess)).unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -751,7 +751,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         std::fs::write(root.join("a"), "edited").unwrap();
@@ -767,7 +767,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let weak = Arc::downgrade(&s.get_or_open(&root, ANY).unwrap());
         warm_up(&rx);
         s.close(&root);
@@ -791,7 +791,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
         let s = Arc::new(s);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         (repo, dir, s, rx, root, sess)
@@ -839,7 +839,18 @@ mod tests {
         })
         .unwrap();
         let before: Vec<_> = rx.try_iter().collect();
-        assert_eq!(before.len(), 1, "{before:?}");
+        if cfg!(windows) {
+            // The watcher is live again while the op's own refresh runs (see `write_op`). Git's
+            // index write is reported 300 ms after its last change; a refresh that spans that
+            // moment (several slow git calls on Windows) sees the report land first, so the
+            // worktree-only event is sent twice. That costs one extra status read, never a wrong
+            // state: both events are identical, worktree-only and carry the unchanged generation.
+            assert!((1..=2).contains(&before.len()), "{before:?}");
+            let same = |e: &RepoChangedEvent| e.root == before[0].root && e.generation == 0 && !e.refs && e.worktree;
+            assert!(before.iter().all(same), "{before:?}");
+        } else {
+            assert_eq!(before.len(), 1, "{before:?}");
+        }
         assert!(!before[0].refs && before[0].worktree, "{:?}", before[0]);
         assert_eq!(before[0].generation, 0);
         assert_eq!(generation(&sess), 0);
@@ -927,7 +938,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let closed: &dyn Fn(&Path) -> bool = &|_| false;
         let ran = AtomicBool::new(false);
         let res = s.write_op(&root, closed, OpClass::Local, || {
@@ -967,7 +978,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let _sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         repo.git(&["stash", "drop", "stash@{1}"]);

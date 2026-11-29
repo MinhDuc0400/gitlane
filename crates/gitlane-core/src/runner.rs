@@ -3,9 +3,9 @@
 use crate::env::Env;
 use crate::git_bin::GitBinary;
 use crate::ops::RestorePoint;
+use crate::sys::{self, ProcessGroup, Stop};
 use serde::ser::SerializeStruct;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -73,10 +73,11 @@ impl serde::Serialize for GitError {
 #[derive(Debug, Default)]
 struct CancelState {
     cancelled: bool,
-    pgid: Option<i32>,
+    group: Option<ProcessGroup>,
 }
 
-/// Shared handle; `cancel()` marks it and terminates the running child's process group.
+/// Shared handle; `cancel()` marks it and terminates the running child's process group
+/// (its Job Object on Windows).
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<Mutex<CancelState>>);
 
@@ -88,11 +89,8 @@ impl CancelToken {
     pub fn cancel(&self) {
         let mut st = self.0.lock().unwrap();
         st.cancelled = true;
-        if let Some(pgid) = st.pgid {
-            // SAFETY: plain signal syscall on the group we created with setsid.
-            unsafe {
-                libc::killpg(pgid, libc::SIGTERM);
-            }
+        if let Some(group) = &st.group {
+            group.stop(Stop::Graceful);
         }
     }
 
@@ -101,19 +99,16 @@ impl CancelToken {
     }
 
     /// Record the running child's group; if cancel already raced in, kill it now.
-    fn set_pgid(&self, pgid: i32) {
+    fn set_group(&self, group: ProcessGroup) {
         let mut st = self.0.lock().unwrap();
-        st.pgid = Some(pgid);
         if st.cancelled {
-            // SAFETY: as in `cancel`.
-            unsafe {
-                libc::killpg(pgid, libc::SIGTERM);
-            }
+            group.stop(Stop::Graceful);
         }
+        st.group = Some(group);
     }
 
-    fn clear_pgid(&self) {
-        self.0.lock().unwrap().pgid = None;
+    fn clear_group(&self) {
+        self.0.lock().unwrap().group = None;
     }
 }
 
@@ -238,22 +233,22 @@ impl GitRunner {
             cmd.env(k, v);
         }
         cmd.stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-        // New session and process group: no controlling terminal (nothing can prompt on
-        // /dev/tty), and killpg reaches hooks and ssh children. pid == pgid.
-        // SAFETY: setsid is async-signal-safe and allowed between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        // Unix: new session and process group, so there is no controlling terminal (nothing
+        // can prompt on /dev/tty) and killpg reaches hooks and ssh children; pid == pgid.
+        // Windows: new process group without a console window, plus a Job Object (below).
+        sys::isolate(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
-        let pgid = child.id() as i32;
+        let group = match ProcessGroup::adopt(&child) {
+            Ok(g) => g,
+            Err(e) => {
+                // Never run without a way to stop the whole tree.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitError::Spawn(format!("could not set up process control: {e}")));
+            }
+        };
         if let Some(c) = opts.cancel {
-            c.set_pgid(pgid);
+            c.set_group(group.clone());
         }
 
         let stdin_thread = child.stdin.take().map(|mut stdin| {
@@ -274,7 +269,8 @@ impl GitRunner {
         // process forked while the first SIGTERM was delivered never got it (pending signals
         // are not inherited) and would hold the pipes open. A group still there after
         // `CANCEL_GRACE` gets SIGKILL. The leader is not reaped before `wait` below, so `pgid`
-        // cannot name another group meanwhile.
+        // cannot name another group meanwhile. (Windows has no grace period: the first stop
+        // already terminates the whole job.)
         //
         // A descendant that left the group (its own `setsid`, e.g. an ssh ControlPersist
         // master) can hold the pipes open forever. `KILL_GRACE` after SIGKILL the pipes are
@@ -294,11 +290,7 @@ impl GitRunner {
             }
             if opts.cancel.is_some_and(|c| c.is_cancelled()) {
                 let since = cancelled_at.get_or_insert_with(std::time::Instant::now).elapsed();
-                let sig = if since >= CANCEL_GRACE { libc::SIGKILL } else { libc::SIGTERM };
-                // SAFETY: plain signal syscall on the group we created with setsid.
-                unsafe {
-                    libc::killpg(pgid, sig);
-                }
+                group.stop(if since >= CANCEL_GRACE { Stop::Force } else { Stop::Graceful });
                 if since >= CANCEL_GRACE + KILL_GRACE {
                     abandoned = true;
                     break;
@@ -309,7 +301,7 @@ impl GitRunner {
             // The leader got SIGKILL above, so this returns promptly.
             let _ = child.wait();
             if let Some(c) = opts.cancel {
-                c.clear_pgid();
+                c.clear_group();
             }
             return Err(GitError::Cancelled);
         }
@@ -321,7 +313,7 @@ impl GitRunner {
         let status = child.wait().map_err(|e| GitError::Spawn(e.to_string()));
         let cancelled = opts.cancel.is_some_and(|c| {
             let was = c.is_cancelled();
-            c.clear_pgid();
+            c.clear_group();
             was
         });
         let status = status?;
@@ -380,12 +372,7 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::git_bin::{find_git, GitBinary};
-    use crate::testutil::TestRepo;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn process_env() -> Env {
-        std::env::vars().collect()
-    }
+    use crate::testutil::{process_env, TestRepo};
 
     fn real_runner() -> GitRunner {
         let env = process_env();
@@ -393,11 +380,12 @@ mod tests {
     }
 
     /// Returns (tempdir guard, runner using a stub "git" script with `body`).
+    #[cfg(unix)]
     fn stub_runner(body: &str, env: Env) -> (tempfile::TempDir, GitRunner) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("git");
         std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&path);
         // Absorb macOS's slow first-exec scan of fresh executables.
         assert!(std::process::Command::new(&path).arg("__warm").status().unwrap().success());
         let git = GitBinary { path, version: (2, 51, 0) };
@@ -437,6 +425,7 @@ mod tests {
         assert_eq!(v["message"], "boom\n");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn sets_safety_env() {
         let (dir, r) = stub_runner("env\nfor a in \"$@\"; do echo \"ARG:$a\"; done", Env::new());
@@ -461,6 +450,7 @@ mod tests {
         assert!(!s.contains("--no-optional-locks"), "{s}");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn uses_supplied_env_not_process_env() {
         std::env::set_var("GITLANE_PROCESS_ONLY", "1");
@@ -473,6 +463,7 @@ mod tests {
         assert!(!s.contains("GITLANE_PROCESS_ONLY"));
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn streaming_delivers_lines_in_order() {
         let (dir, r) = stub_runner("echo a\necho b\necho e >&2", Env::new());
@@ -489,6 +480,7 @@ mod tests {
         assert!(got.contains(&StreamLine::Stderr("e".into())));
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn streaming_reports_failure() {
         let (dir, r) = stub_runner("echo nope >&2\nexit 3", Env::new());
@@ -502,6 +494,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn non_utf8_output_does_not_panic() {
         let (dir, r) = stub_runner("printf '\\377\\n'\nprintf '\\377\\n' >&2", Env::new());
@@ -521,10 +514,12 @@ mod tests {
         assert!(matches!(err, GitError::Spawn(_)));
     }
 
+    #[cfg(unix)]
     fn run_opts<'a>() -> RunOptions<'a> {
         RunOptions::default()
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn stdin_is_delivered() {
         let (dir, r) = stub_runner("cat", Env::new());
@@ -534,6 +529,7 @@ mod tests {
         assert_eq!(out.stdout, input);
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn write_access_sets_editor_env() {
         let (dir, r) = stub_runner("env", Env::new());
@@ -559,6 +555,7 @@ mod tests {
         assert!(!s.contains("GIT_EDITOR=true"), "{s}");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn ok_codes_accept_exit_1() {
         let (dir, r) = stub_runner("echo x\nexit 1", Env::new());
@@ -568,6 +565,7 @@ mod tests {
         assert_eq!(out.stdout, b"x\n");
     }
 
+    #[cfg(unix)]
     fn pid_alive(pid: &str) -> bool {
         std::process::Command::new("kill")
             .args(["-0", pid])
@@ -577,6 +575,7 @@ mod tests {
             .success()
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn cancel_kills_process_group() {
         let tmp = tempfile::tempdir().unwrap();
@@ -613,6 +612,7 @@ mod tests {
     }
 
     /// Runs `body` as git, cancels once it printed `started`; returns how long run_with took.
+    #[cfg(unix)]
     fn cancel_after_start(body: &str) -> (Result<GitOutput, GitError>, std::time::Duration) {
         let (dir, r) = stub_runner(body, Env::new());
         let token = CancelToken::new();
@@ -635,6 +635,7 @@ mod tests {
         (res, start.elapsed())
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn cancel_reaches_a_child_forked_after_the_signal() {
         // A process forked while SIGTERM is delivered does not get it (pending signals are not
@@ -644,6 +645,7 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn cancel_kills_a_group_that_ignores_sigterm() {
         let (res, took) = cancel_after_start("trap '' TERM\necho started\nsleep 30");
@@ -651,6 +653,7 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn cancel_returns_when_an_escaped_descendant_holds_the_pipes() {
         // A descendant in its own session (like an ssh ControlPersist master) is out of the
@@ -669,6 +672,7 @@ mod tests {
         assert!(took < CANCEL_GRACE + std::time::Duration::from_secs(2), "took {took:?}");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn cancel_before_start_does_not_spawn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -690,6 +694,7 @@ mod tests {
         assert_eq!(v["message"], "Cancelled");
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn child_has_no_controlling_terminal() {
         // /dev/tty fails whenever the test run is headless, so also require the
@@ -704,6 +709,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn streaming_splits_carriage_returns() {
         let (dir, r) = stub_runner("printf 'a\\rb\\n'", Env::new());

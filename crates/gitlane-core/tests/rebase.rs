@@ -1,6 +1,5 @@
 //! Running rewrites end to end: `git rebase -i` driven by the editor helper binary.
 
-use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult, ResetMode, RestorePoint};
 use gitlane_core::rebase::{
@@ -9,7 +8,7 @@ use gitlane_core::rebase::{
 };
 use gitlane_core::runner::{CancelToken, GitError, GitRunner};
 use gitlane_core::status::{git_dir, operation, OperationKind};
-use gitlane_core::testutil::TestRepo;
+use gitlane_core::testutil::{process_env, TestRepo};
 use RebaseAction::*;
 
 fn rn() -> GitRunner {
@@ -17,7 +16,7 @@ fn rn() -> GitRunner {
 }
 
 fn no_helper() -> GitRunner {
-    let mut env: Env = std::env::vars().collect();
+    let mut env = process_env();
     env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
     env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
     GitRunner::new(find_git(&env).expect("git"), env)

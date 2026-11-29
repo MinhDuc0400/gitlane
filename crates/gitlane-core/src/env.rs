@@ -4,19 +4,49 @@
 //! `SSH_AUTH_SOCK`, so we ask the login shell for its environment once.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
+/// Fold a key equal to `PATH` ignoring ASCII case (Windows spells it `Path`)
+/// into exactly `PATH`. If several spellings exist, the exact `PATH` wins.
+pub fn normalize_env_keys(env: Env) -> Env {
+    let mut out = Env::new();
+    let mut exact_path: Option<String> = None;
+    for (k, v) in env {
+        if k == "PATH" {
+            exact_path = Some(v);
+        } else if k.eq_ignore_ascii_case("PATH") {
+            out.insert("PATH".to_string(), v);
+        } else {
+            out.insert(k, v);
+        }
+    }
+    if let Some(v) = exact_path {
+        out.insert("PATH".to_string(), v);
+    }
+    out
+}
+
+#[cfg(unix)]
 const START: &[u8] = b"__GITLANE_ENV_START__";
+#[cfg(unix)]
 const END: &[u8] = b"__GITLANE_ENV_END__";
+#[cfg(unix)]
 const FALLBACK_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 
+#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
     #[error("login shell timed out")]
@@ -27,6 +57,7 @@ pub enum EnvError {
     MarkersNotFound,
 }
 
+#[cfg(unix)]
 /// Run `<shell> -l -i -c '<print env between markers>'` and parse the result.
 /// The child is killed if it does not finish within `timeout`.
 pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, EnvError> {
@@ -119,6 +150,7 @@ pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, E
     }
 }
 
+#[cfg(unix)]
 fn complete(bytes: &[u8]) -> bool {
     match find(bytes, START) {
         Some(i) => find(&bytes[i + START.len()..], END).is_some(),
@@ -126,10 +158,12 @@ fn complete(bytes: &[u8]) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+#[cfg(unix)]
 fn parse_env_output(bytes: &[u8]) -> Option<Env> {
     let from = find(bytes, START)? + START.len();
     let rest = &bytes[from..];
@@ -146,6 +180,7 @@ fn parse_env_output(bytes: &[u8]) -> Option<Env> {
     Some(env)
 }
 
+#[cfg(unix)]
 /// The process environment with `PATH` prefixed by the standard locations.
 fn fallback_env(current: impl Iterator<Item = (String, String)>) -> Env {
     let mut env: Env = current.collect();
@@ -157,6 +192,7 @@ fn fallback_env(current: impl Iterator<Item = (String, String)>) -> Env {
     env
 }
 
+#[cfg(unix)]
 fn shell_or_default(shell: Option<String>) -> String {
     match shell {
         Some(s) if !s.is_empty() => s,
@@ -164,6 +200,7 @@ fn shell_or_default(shell: Option<String>) -> String {
     }
 }
 
+#[cfg(unix)]
 /// Environment used for every `git` call: the login shell's, or a fallback.
 pub fn launch_env() -> Env {
     let shell = shell_or_default(std::env::var("SHELL").ok());
@@ -176,15 +213,59 @@ pub fn launch_env() -> Env {
     }
 }
 
+#[cfg(windows)]
+/// Environment used for every `git` call: the process environment with `PATH`
+/// normalized and the Git for Windows `cmd` directories appended when missing.
+pub fn launch_env() -> Env {
+    let mut env = normalize_env_keys(std::env::vars().collect());
+    let mut dirs: Vec<std::path::PathBuf> = env
+        .get("PATH")
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let mut changed = false;
+    for d in crate::git_bin::windows_git_dirs() {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(&dirs) {
+            env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
+        }
+    }
+    env
+}
+
 #[cfg(test)]
+mod env_key_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_env_keys_folds_path_case() {
+        let env = normalize_env_keys(Env::from([("Path".to_string(), "a".to_string())]));
+        assert_eq!(env, Env::from([("PATH".to_string(), "a".to_string())]));
+
+        let env = normalize_env_keys(Env::from([
+            ("Path".to_string(), "a".to_string()),
+            ("PATH".to_string(), "b".to_string()),
+            ("Other".to_string(), "c".to_string()),
+        ]));
+        assert_eq!(env["PATH"], "b");
+        assert!(!env.contains_key("Path"));
+        assert_eq!(env["Other"], "c");
+        assert_eq!(env.len(), 2);
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fake_shell(dir: &Path, body: &str) -> std::path::PathBuf {
         let p = dir.join("fakesh");
         std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&p);
         // macOS scans a fresh executable on its first exec (slow, queued
         // system-wide); do it now so timing assertions measure only capture.
         let st = Command::new(&p).arg("__warm").status().unwrap();

@@ -112,6 +112,7 @@ const lastPane = () => graphPaneProps[graphPaneProps.length - 1];
 import App from "./App";
 import * as api from "./api";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { setPlatformForTest } from "./keys/platform";
 import { showContextMenu } from "./menu";
 
 const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
@@ -326,6 +327,16 @@ test("a parent link jumps through jumpTo with a fresh nonce each time", async ()
   expect(lastPane().jumpTo).toEqual({ sha: "p".repeat(40), nonce: 1 });
   act(() => details().onJump("p".repeat(40)));
   expect(lastPane().jumpTo).toEqual({ sha: "p".repeat(40), nonce: 2 });
+});
+
+test("tab right-click menu says Show in Explorer on Windows", async () => {
+  setPlatformForTest("other");
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  render(<App />);
+  fireEvent.contextMenu(await screen.findByRole("tab", { name: "r" }));
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((i) => i.label)).toEqual(["Open in editor", "Show in Explorer", "Close tab"]);
 });
 
 test("tab right-click menu opens in editor, reveals and closes", async () => {

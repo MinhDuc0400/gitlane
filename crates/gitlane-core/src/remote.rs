@@ -154,15 +154,14 @@ pub fn auth_hint(stderr: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
     use std::time::{Duration, Instant};
 
     const HINT: &str = "Git could not authenticate. Run the same command once in Terminal (it can ask for your passphrase or password), then try again.";
 
     fn rn() -> GitRunner {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         GitRunner::new(find_git(&env).expect("git"), env)

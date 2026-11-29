@@ -3,6 +3,7 @@ import { useState } from "react";
 import { openInEditor, revealInFinder } from "../api";
 import { confirmAction } from "../dialogs/confirm";
 import { showContextMenu } from "../menu";
+import { joinPath, revealLabel } from "../paths";
 import type { RunOp } from "../ops/useOps";
 import type { WipFile, WorkingStatus } from "../types";
 import { CommitBox } from "./CommitBox";
@@ -47,11 +48,11 @@ export function WipPanel({ root, status, ops, onOpenFile, onOpenConflict, onErro
   };
 
   const menu = (f: WipFile, canDiscard: boolean) => {
-    const abs = `${root}/${f.path}`;
+    const abs = joinPath(root, f.path);
     const report = (p: Promise<unknown>) => p.catch((e) => onError(message(e)));
     showContextMenu([
       { label: "Open in editor", action: () => void report(openInEditor(abs)) },
-      { label: "Reveal in Finder", action: () => void report(revealInFinder(abs)) },
+      { label: revealLabel(), action: () => void report(revealInFinder(abs)) },
       { label: "Copy path", action: () => void report(writeText(f.path)) },
       ...(canDiscard ? [{ label: "Discard changes…", action: () => void discard(f) }] : []),
     ]).catch((e) => onError(message(e)));

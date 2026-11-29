@@ -28,10 +28,30 @@ pub const STALE_DIFF: &str = "The diff changed since it was shown; reload it and
 
 /// Refuse absolute paths and `..` components before anything runs git or touches files.
 pub fn check_repo_path(path: &str) -> Result<(), GitError> {
-    if path.starts_with('/') || path.split('/').any(|c| c == "..") {
+    if is_outside_repo(path, cfg!(windows)) {
         return Err(plain_error(format!("Path is outside the repository: {path}")));
     }
     Ok(())
+}
+
+/// Purely lexical: does `path` (a repo-relative path as the UI sends it) name something outside
+/// the repository? Always true for a leading `/` or a `..` component. With `windows`, `\` also
+/// separates components, and a leading `\` or a drive prefix (`C:\x`, `C:x`, `\\?\C:\x`) counts as
+/// absolute; on other platforms a backslash is an ordinary file name character. Git itself
+/// reports absolute Windows paths with a raw "is outside repository" error, so this check has to
+/// recognize them first.
+fn is_outside_repo(path: &str, windows: bool) -> bool {
+    let is_sep = |c: char| c == '/' || (windows && c == '\\');
+    if path.starts_with(is_sep) {
+        return true;
+    }
+    if windows {
+        let b = path.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return true;
+        }
+    }
+    path.split(is_sep).any(|c| c == "..")
 }
 
 fn check_repo_paths(paths: &[String]) -> Result<(), GitError> {
@@ -334,12 +354,11 @@ mod tests {
     use super::*;
     use crate::diff::HUGE_DIFF_BYTES;
     use crate::diff_parse::LineKind;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 
@@ -486,6 +505,8 @@ mod tests {
         }
     }
 
+    // A tab is not a valid character in a Windows file name.
+    #[cfg(unix)]
     #[test]
     fn working_diff_path_with_tab() {
         let r = TestRepo::new();
@@ -499,13 +520,12 @@ mod tests {
 #[cfg(test)]
 mod staging_tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     /// A runner that ignores the developer's global and system git config.
     fn rn() -> GitRunner {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         GitRunner::new(find_git(&env).expect("git"), env)
@@ -583,6 +603,25 @@ mod staging_tests {
     }
 
     #[test]
+    fn outside_repo_rules_per_platform() {
+        for bad in ["/etc/hosts", "..", "../x", "a/../b", "a/.."] {
+            assert!(is_outside_repo(bad, false), "{bad}");
+            assert!(is_outside_repo(bad, true), "{bad}");
+        }
+        for bad in ["C:\\Users\\x", "c:/Users/x", "C:x", "\\x", "\\\\srv\\share\\f", "\\\\?\\C:\\x", "..\\x", "a\\..\\b", "a\\.."] {
+            assert!(is_outside_repo(bad, true), "{bad}");
+        }
+        // Not Windows: a backslash is just a file name character.
+        for ok in ["C:\\Users\\x", "\\x", "a\\..\\b", "back\\slash.txt"] {
+            assert!(!is_outside_repo(ok, false), "{ok}");
+        }
+        for ok in ["a", "a/b.txt", "a..b", ".hidden", "d/./e", "-x.txt", "a\\b.txt"] {
+            assert!(!is_outside_repo(ok, true), "{ok}");
+            assert!(!is_outside_repo(ok, false), "{ok}");
+        }
+    }
+
+    #[test]
     fn discard_rejects_paths_outside_repo() {
         let r = TestRepo::new_in("repo");
         r.commit("base", &[("f", "1\n")]);
@@ -600,6 +639,8 @@ mod staging_tests {
             assert!(working_diff(&rn(), r.path(), "f", Some(bad), true, false, DiffOptions::default()).is_err());
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
+        // `/etc/hosts` only exists on unix.
+        #[cfg(unix)]
         assert!(std::path::Path::new("/etc/hosts").exists());
     }
 
@@ -753,20 +794,23 @@ mod staging_tests {
         assert_eq!(index(&r, "f.txt"), thirty(&[]).as_bytes());
     }
 
+    #[cfg(unix)]
     fn index_mode(r: &TestRepo, path: &str) -> String {
         r.git(&["ls-files", "-s", "--", path]).split(' ').next().unwrap_or_default().to_string()
     }
 
+    #[cfg(unix)]
     fn executable(r: &TestRepo, path: &str) -> bool {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(r.path().join(path)).unwrap().permissions().mode() & 0o111 != 0
     }
 
+    #[cfg(unix)]
     fn chmod_x(r: &TestRepo, path: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(r.path().join(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&r.path().join(path));
     }
 
+    #[cfg(unix)] // Windows files have no exec bit to change
     #[test]
     fn hunk_stage_leaves_mode_change_unstaged() {
         let r = TestRepo::new();
@@ -794,6 +838,7 @@ mod staging_tests {
         assert_eq!(index_mode(&r, "s.sh"), "100644");
     }
 
+    #[cfg(unix)] // Windows files have no exec bit to change
     #[test]
     fn discard_hunk_keeps_exec_bit() {
         let r = TestRepo::new();
@@ -810,6 +855,28 @@ mod staging_tests {
         // Whole-file discard still reverts the mode.
         discard_files(&rn(), r.path(), &s(&["s.sh"])).unwrap();
         assert!(!executable(&r, "s.sh"));
+    }
+
+    /// Regression pin: a CRLF file keeps its `\r\n` bytes through line staging, on any
+    /// platform and whatever the machine's `core.autocrlf` is.
+    #[test]
+    fn lines_patch_keeps_crlf_bytes() {
+        use crate::patch::{lines_patch, split_file_patch, Direction};
+        let r = TestRepo::new(); // testutil sets core.autocrlf=false
+        r.write_bytes("a.txt", b"one\r\ntwo\r\nthree\r\n");
+        r.git(&["add", "a.txt"]);
+        r.git(&["commit", "-q", "-m", "base"]);
+        r.write_bytes("a.txt", b"one\r\nTWO\r\nthree\r\n");
+
+        // The hunk is [" one", "-two", "+TWO", " three"]; select the change (lines 1 and 2).
+        let fp = split_file_patch(&file_patch_bytes(&rn(), r.path(), "a.txt", false).unwrap()).unwrap();
+        let patch = lines_patch(&fp, 0, &[1, 2], Direction::Forward).unwrap();
+        let patch = String::from_utf8(patch).unwrap();
+        assert!(patch.contains("-two\r\n+TWO\r\n"), "{patch:?}");
+
+        act(&r, PatchAction::Stage, "a.txt", 0, Some(&[1, 2])).unwrap();
+        assert_eq!(index(&r, "a.txt"), b"one\r\nTWO\r\nthree\r\n");
+        assert_eq!(wt(&r, "a.txt"), b"one\r\nTWO\r\nthree\r\n");
     }
 
     #[test]
@@ -856,9 +923,7 @@ mod staging_tests {
         assert_eq!(wt(&r, "f"), new);
     }
 
-    #[test]
-    fn stage_hunk_in_quoted_path() {
-        let p = "t\tab \"q\".txt";
+    fn check_stage_hunk_in_path(p: &str) {
         let r = TestRepo::new();
         r.commit("base", &[(p, "1\n2\n")]);
         r.write(&[(p, "1\nTWO\n")]);
@@ -868,6 +933,18 @@ mod staging_tests {
         assert_eq!(index(&r, p), b"1\n2\n");
         act(&r, PatchAction::Discard, p, 0, None).unwrap();
         assert_eq!(wt(&r, p), b"1\n2\n");
+    }
+
+    // Tab and `"` are not valid in Windows file names.
+    #[cfg(unix)]
+    #[test]
+    fn stage_hunk_in_quoted_path() {
+        check_stage_hunk_in_path("t\tab \"q\".txt");
+    }
+
+    #[test]
+    fn stage_hunk_in_path_with_non_ascii_and_symbols() {
+        check_stage_hunk_in_path("Ức 'q' #$&.txt");
     }
 
     #[test]
@@ -959,11 +1036,8 @@ mod staging_tests {
         std::fs::create_dir_all(&hooks).unwrap();
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\necho 'pre-commit failed' >&2\nexit 1\n").unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\necho 'pre-commit failed' >&2\nexit 1\n").unwrap();
+        crate::testutil::make_executable(&hook);
         r.write(&[("f", "2\n")]);
         r.git(&["add", "f"]);
         let head = r.head();
@@ -984,11 +1058,8 @@ mod staging_tests {
         std::fs::create_dir_all(&hooks).unwrap();
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&hook, "#!/bin/sh\necho 'lint ok'\n").unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint ok'\n").unwrap();
+        crate::testutil::make_executable(&hook);
         r.write(&[("f", "2\n")]);
         let head = r.head();
         let (res, _) = commit_msg(&r, "nothing staged", false);
@@ -1046,9 +1117,8 @@ mod staging_tests {
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
         let write_hook = |body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             std::fs::write(&hook, body).unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::make_executable(&hook);
         };
         write_hook("#!/bin/sh\necho 'lint ok'\n");
         r.write(&[("f", "2\n")]);
@@ -1129,12 +1199,13 @@ mod staging_tests {
         }
 
         /// `git add -p <path>`, answering `e` and replacing the edit buffer with `hunk`.
+        #[cfg(unix)] // runs a shell script as the editor
         fn add_p_edit(r: &TestRepo, path: &str, hunk: &str) {
             let want = r.path().join(".git/want.hunk");
             std::fs::write(&want, hunk).unwrap();
             let editor = r.path().join(".git/edit.sh");
             std::fs::write(&editor, format!("#!/bin/sh\ncat '{}' > \"$1\"\n", want.display())).unwrap();
-            std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            crate::testutil::make_executable(&editor);
             git_with(r, &["add", "-p", "--", path], &[("GIT_EDITOR", &editor.to_string_lossy())], b"e\n");
         }
 
@@ -1166,6 +1237,7 @@ mod staging_tests {
             std::fs::remove_file(r.path().join("f")).unwrap();
         }
 
+        #[cfg(unix)] // compares against `git add -p` driven by a shell-script editor
         #[test]
         fn add_p_line_on_new_file_matches_git() {
             let (ours, theirs) = twins(new_file_ita);
@@ -1179,8 +1251,7 @@ mod staging_tests {
             let (ours, theirs) = twins(|r| {
                 r.commit("base", &[("keep", "k\n")]);
                 r.write(&[("n", ABCD)]);
-                std::fs::set_permissions(r.path().join("n"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                    .unwrap();
+                crate::testutil::make_executable(&r.path().join("n"));
                 r.git(&["add", "-N", "n"]);
             });
             act(&ours, PatchAction::Stage, "n", 0, Some(&[1, 2])).unwrap();
@@ -1198,6 +1269,7 @@ mod staging_tests {
             assert_same_index(&ours, &theirs, "n");
         }
 
+        #[cfg(unix)] // compares against `git add -p` driven by a shell-script editor
         #[test]
         fn line_on_untracked_file_matches_git() {
             let untracked_new = |r: &TestRepo| {

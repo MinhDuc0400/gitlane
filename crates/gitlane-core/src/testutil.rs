@@ -1,9 +1,37 @@
 //! Throwaway-repo helpers for tests. Uses `std::process::Command` directly so
 //! the harness does not depend on the code under test.
 
+use crate::env::{normalize_env_keys, Env};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
+
+/// The test process's environment with its keys normalized (`Path` -> `PATH`
+/// on Windows), so `find_git` and friends see what production's `launch_env`
+/// would give them. Every test that needs an `Env` starts from this.
+pub fn process_env() -> Env {
+    normalize_env_keys(std::env::vars().collect())
+}
+
+/// Marks a file executable so git can run it as a hook: `chmod 0o755` on unix.
+/// On Windows files have no mode bit and git runs hooks through its bundled
+/// `sh`, so this does nothing.
+pub fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// A path as production reports it: canonical, but without the Windows `\\?\` verbatim prefix
+/// (`repo::open_repo` normalizes with `dunce`). Use this instead of `std::fs::canonicalize` for the
+/// expected side of any assertion on a repo root.
+pub fn canonical(path: &Path) -> std::path::PathBuf {
+    dunce::canonicalize(path).expect("canonicalize")
+}
 
 pub struct TestRepo {
     pub dir: TempDir,
@@ -32,6 +60,7 @@ impl TestRepo {
         repo.git(&["config", "user.name", "Test User"]);
         repo.git(&["config", "user.email", "test@example.com"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
+        repo.git(&["config", "core.autocrlf", "false"]);
         repo
     }
 
@@ -67,6 +96,7 @@ impl TestRepo {
         repo.git(&["config", "user.name", "Test User"]);
         repo.git(&["config", "user.email", "test@example.com"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
+        repo.git(&["config", "core.autocrlf", "false"]);
         repo
     }
 
@@ -197,6 +227,27 @@ impl Default for TestRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repos_do_not_depend_on_machine_autocrlf() {
+        let r = TestRepo::new();
+        assert_eq!(r.git(&["config", "core.autocrlf"]).trim(), "false");
+        let origin = TestRepo::bare();
+        let c = TestRepo::clone_of(&origin);
+        assert_eq!(c.git(&["config", "core.autocrlf"]).trim(), "false");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_executable_sets_the_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("hook");
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o111, 0);
+        make_executable(&f);
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o755);
+    }
 
     #[test]
     fn bare_and_clone_roundtrip() {

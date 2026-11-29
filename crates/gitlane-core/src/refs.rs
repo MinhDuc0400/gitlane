@@ -267,13 +267,12 @@ pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
     use crate::runner::GitRunner;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 
@@ -415,8 +414,8 @@ mod tests {
         let main = p.worktrees.iter().find(|w| w.is_current).unwrap();
         assert_eq!(main.branch.as_deref(), Some("main"));
         assert_eq!(
-            std::fs::canonicalize(&main.path).unwrap(),
-            std::fs::canonicalize(r.path()).unwrap()
+            crate::testutil::canonical(Path::new(&main.path)),
+            crate::testutil::canonical(r.path())
         );
         let wt = p.worktrees.iter().find(|w| !w.is_current).unwrap();
         assert_eq!(wt.branch.as_deref(), Some("wtb"));
@@ -507,7 +506,7 @@ mod tests {
     #[test]
     #[ignore]
     fn team_repo_side_panel() {
-        let home = std::env::var("HOME").unwrap();
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap();
         let root = Path::new(&home).join("code/team-repo");
         let t = std::time::Instant::now();
         let p = side_panel(&runner(), &root);

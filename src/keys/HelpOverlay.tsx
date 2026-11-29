@@ -4,7 +4,7 @@ import { ACTIONS, formatKey } from "./actions";
 
 /**
  * The shortcut list, read from the registry. Opening it moves focus into it; Esc (handled here,
- * and as the `closeView` action when focus is elsewhere) and ⌘/ close it.
+ * and as the `closeView` action when focus is elsewhere) and the `help` key (⌘/ on a Mac) close it.
  */
 export function HelpOverlay({ open, onClose }: { open: boolean; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null);

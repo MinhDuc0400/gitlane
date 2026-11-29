@@ -1,0 +1,73 @@
+name: windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - "windows-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install stable Rust with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Select stable Rust
+        run: rustup default stable
+
+      - name: Check requirements
+        run: pwsh scripts/install.ps1 -CheckOnly
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rust tests
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Frontend tests
+        if: ${{ !cancelled() }}
+        run: pnpm test
+
+      - name: Frontend build
+        if: ${{ !cancelled() }}
+        run: pnpm build
+
+      - name: Build installer
+        if: ${{ !cancelled() }}
+        run: pnpm tauri build --bundles nsis
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gitlane-windows-installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

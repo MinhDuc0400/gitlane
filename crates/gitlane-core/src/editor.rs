@@ -95,15 +95,23 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// `\` replaced by `/`. Git runs `GIT_EDITOR` through its bundled `sh` on Windows, which
+/// would otherwise take the backslashes in the paths as escapes.
+pub fn forward_slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 /// A shell command string running `helper` in `mode` with `arg`; git appends the file to edit.
 pub fn editor_command(helper: &Path, mode: &str, arg: &Path) -> String {
-    format!(
-        "{} {} {} {}",
-        quote(&helper.to_string_lossy()),
-        quote(HELPER_FLAG),
-        quote(mode),
-        quote(&arg.to_string_lossy())
-    )
+    let path = |p: &Path| {
+        let s = p.to_string_lossy();
+        if cfg!(windows) {
+            forward_slashes(&s)
+        } else {
+            s.into_owned()
+        }
+    };
+    format!("{} {} {} {}", quote(&path(helper)), quote(HELPER_FLAG), quote(mode), quote(&path(arg)))
 }
 
 #[cfg(test)]
@@ -203,6 +211,27 @@ mod tests {
     }
 
     #[test]
+    fn forward_slashes_converts_backslashes() {
+        assert_eq!(
+            forward_slashes(r"C:\Users\Đức Nguyễn\g l.exe"),
+            "C:/Users/Đức Nguyễn/g l.exe"
+        );
+        assert_eq!(forward_slashes("/a b/c"), "/a b/c");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_command_quotes_spaces_and_non_ascii() {
+        let cmd = editor_command(
+            Path::new(r"C:\Users\Đức Nguyễn\g l.exe"),
+            "message",
+            Path::new(r"C:\a b\marker"),
+        );
+        assert_eq!(cmd, "'C:/Users/Đức Nguyễn/g l.exe' '--gitlane-editor' 'message' 'C:/a b/marker'");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn editor_command_quotes_paths() {
         let helper = Path::new("/A B/it's/gitlane");
         let cmd = editor_command(helper, "message", Path::new("/m d/x"));
@@ -215,8 +244,7 @@ mod tests {
         let script = script_dir.join("gitlane");
         let out = d.path().join("out");
         std::fs::write(&script, format!("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\n", out.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&script);
         let cmd = editor_command(&script, "message", Path::new("/m d/x"));
         let status = std::process::Command::new("sh")
             .args(["-c", &format!("{cmd} \"$@\""), "sh", "/f g"])

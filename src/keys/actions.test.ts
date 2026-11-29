@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { expect, test } from "vitest";
 import { ACTIONS, formatKey, isTyping, matches } from "./actions";
+import { setPlatformForTest } from "./platform";
 
 const key = (init: KeyboardEventInit) => new KeyboardEvent("keydown", init);
 
@@ -62,4 +63,27 @@ test("format_key_uses_mac_symbols", () => {
   expect(formatKey("mod+/")).toBe("⌘/");
   expect(formatKey("escape")).toBe("Esc");
   expect(formatKey("mod+enter")).toBe("⌘⏎");
+});
+
+test("matches_mod_is_ctrl_on_other_and_meta_must_be_up", () => {
+  setPlatformForTest("other");
+  expect(matches(key({ key: "f", ctrlKey: true }), "mod+f")).toBe(true);
+  expect(matches(key({ key: "F", ctrlKey: true, shiftKey: true }), "mod+shift+f")).toBe(true);
+  expect(matches(key({ key: "f", metaKey: true }), "mod+f")).toBe(false);
+  expect(matches(key({ key: "f", ctrlKey: true, metaKey: true }), "mod+f")).toBe(false);
+  expect(matches(key({ key: "f" }), "mod+f")).toBe(false);
+  expect(matches(key({ key: "Escape" }), "escape")).toBe(true);
+  expect(matches(key({ key: "Escape", ctrlKey: true }), "escape")).toBe(false);
+  expect(matches(key({ key: "Enter", ctrlKey: true }), "mod+enter")).toBe(true);
+});
+
+test("format_key_spells_modifiers_out_on_other", () => {
+  setPlatformForTest("other");
+  expect(formatKey("mod+shift+f")).toBe("Ctrl+Shift+F");
+  expect(formatKey("mod+/")).toBe("Ctrl+/");
+  expect(formatKey("mod+enter")).toBe("Ctrl+Enter");
+  expect(formatKey("mod+alt+x")).toBe("Ctrl+Alt+X");
+  expect(formatKey("escape")).toBe("Esc");
+  setPlatformForTest("mac");
+  expect(formatKey("mod+shift+f")).toBe("⌘⇧F");
 });
