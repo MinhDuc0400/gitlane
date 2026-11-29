@@ -16,7 +16,10 @@ die() {
 }
 
 [ "$(uname -s)" = "Darwin" ] || die "Gitlane is macOS only."
-[ "$(uname -m)" = "arm64" ] || die "Gitlane is built for Apple Silicon (arm64); this Mac is $(uname -m)."
+case "$(uname -m)" in
+  arm64|x86_64) ;;
+  *) die "Gitlane is built for Apple Silicon (arm64) or Intel (x86_64) Macs; this Mac is $(uname -m)." ;;
+esac
 
 command -v git >/dev/null || die "git not found. Install Xcode Command Line Tools: xcode-select --install"
 command -v cargo >/dev/null || die "cargo not found. Install Rust: brew install rustup && rustup-init -y, then open a new terminal (or add rustup's bin directory to PATH)."
