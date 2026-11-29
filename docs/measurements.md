@@ -409,3 +409,27 @@ Gitlane is the app under test; GitKraken and `~/code/team-repo` belong to the ow
   - [ ] **Nothing is cut off.** In split mode, look at a long line of CJK text (or emoji) and a long line containing tabs, at a few window widths: every character must be visible (a row may end with a little blank space; that is expected).
   - [ ] **Split to unified keeps the pixel position, not the row** (known, left as is): switching modes mid-file can land a little away from the line you were reading. Note if it bothers you: ______
 - [ ] **Uninstall GitKraken.** This is the success test for Phase 5. Do it only after the items above; record the date and anything that made you hesitate: ______.
+
+## Windows native owner checklist
+
+Needs a Windows 10 (1809+) or Windows 11 x64 PC with Git for Windows, nothing here was run by Claude (the Windows build is only compile-checked on the Mac). Use a **throwaway clone** with a local bare remote for anything that writes (never `~/code/team-repo`), a remote that needs your real credentials (Git Credential Manager or SSH) for the fetch/pull/push item, and a fresh `GITLANE_DATA_DIR`. Check each result against `git status` and `git log --graph` in a terminal.
+
+- [ ] **Installer run once.** From a clone, run `scripts\install.ps1` in PowerShell. It checks the requirements, builds, and runs the NSIS installer; Gitlane is installed for the current user without an administrator prompt. `scripts\install.ps1 -CheckOnly` prints "All requirements are present." and exits 0. The first launch shows SmartScreen (built locally, not signed): More info, Run anyway. Uninstall through Settings, Apps works. Your PATH and PowerShell profile are unchanged.
+- [ ] **Window renders.** The window opens at the default size with the title "Gitlane", the graph, side panel and toolbar draw correctly (no blank webview), text is sharp at your display scaling (try 100% and 150%), and the window resizes, maximises and restores.
+- [ ] **Ctrl shortcuts.** Open the help overlay with Ctrl+/; it lists Ctrl, not the Mac symbols. Try each:
+  - [ ] Ctrl+F find commits
+  - [ ] Ctrl+R reload the tab (the webview does not reload the whole page)
+  - [ ] Ctrl+Shift+F fetch
+  - [ ] Ctrl+Shift+L pull (repo default mode)
+  - [ ] Ctrl+Shift+P push
+  - [ ] Ctrl+B new branch
+  - [ ] Ctrl+Shift+S stash changes
+  - [ ] Ctrl+W closes the tab, not the window (check in the built app: preventDefault must stop the default close). With an op running in the tab it asks first. With one tab left, the window stays open.
+  - [ ] Esc closes the open diff view and the conflict view
+  - [ ] Ctrl+Enter commits from the commit box
+  - [ ] Shortcuts are ignored while typing in a text field, except the Ctrl ones that are meant to work there
+- [ ] **Fetch, pull and push with your credentials.** On a repository whose remote needs your real credentials (Git Credential Manager prompt, or an SSH key), fetch, pull and push from the toolbar. The prompt appears (or the stored credential is used), no console window flashes, and the toast reports success. Check with `git ls-remote`.
+- [ ] **Cancel a push.** Start a push that takes a while (a large push, or a remote that waits at a credential prompt) and press Cancel. The op stops, no `git` or `ssh` process is left running (Task Manager, Details), and the repository is in a clean state. On Windows Cancel ends the whole process group at once (there is no graceful signal first); a cancel after a branch move must still offer Restore.
+- [ ] **Rebase editor with a username containing a space.** With a Windows user name that contains a space (so the profile path is `C:\Users\First Last`), start an interactive rebase from the Gitlane rebase editor with a Reword and a Squash. The rebase runs, the new messages match `git log`, and no error mentions the editor command or a path.
+- [ ] **Open in editor.** The editor is chosen in this order: `GITLANE_EDITOR`, then `code`, then Notepad. Open a file from the diff or the file list: with `GITLANE_EDITOR` set it uses that; with it unset and VS Code installed it opens in VS Code; with neither it opens in Notepad (not in whatever app the file type is associated with).
+- [ ] **Reveal in Explorer.** Reveal a file at the repository root and a file below subfolders (git paths use forward slashes, so check the second one in particular): an Explorer window opens with the file selected, not just the folder. Also try a file whose path contains a space.
