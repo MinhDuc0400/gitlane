@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { commitDetails, commitFiles, openInEditor, revealInFinder } from "../api";
 import { showContextMenu } from "../menu";
 import { joinPath, revealLabel } from "../paths";
+import { Avatar } from "../components/Avatar";
 import type { CommitDetails as Details, FileChange, Person } from "../types";
 import { FileList } from "./FileList";
 
@@ -84,12 +85,18 @@ export function CommitDetails({ root, sha, onOpenFile, onJump, onError }: Props)
         <div className="details-summary">{summary}</div>
         {body && <div className="details-body">{body}</div>}
         <div className="details-meta">
-          <div>
-            {a.name} &lt;{a.email}&gt; · {when(a)}
+          <div className="details-person">
+            <Avatar name={a.name} />
+            <span>
+              {a.name} &lt;{a.email}&gt; · {when(a)}
+            </span>
           </div>
           {!sameCommitter && (
-            <div>
-              Committer: {c.name} &lt;{c.email}&gt; · {when(c)}
+            <div className="details-person">
+              <Avatar name={c.name} />
+              <span>
+                Committer: {c.name} &lt;{c.email}&gt; · {when(c)}
+              </span>
             </div>
           )}
           <div className="details-sha">

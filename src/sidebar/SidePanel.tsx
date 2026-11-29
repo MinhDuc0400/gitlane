@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { formatKey, keyOf } from "../keys/actions";
 import { type BranchNode, countBranches, groupBranches } from "./branchTree";
 import type { DragRef } from "./dropMenu";
 import type { GraphFilter, LocalBranch, RemoteBranch, SidePanelData, StashEntry, TagRef } from "../types";
@@ -24,6 +25,8 @@ interface Props {
   onRemoteOpen: (b: RemoteBranch) => void;
   /** A branch row was dropped on another (never on itself). */
   onBranchDrop?: (source: DragRef, target: DragRef) => void;
+  /** Hides the panel; the app then shows the narrow strip. */
+  onCollapse?: () => void;
 }
 
 const sameRef = (a: DragRef, b: DragRef) => a.name === b.name && a.local === b.local;
@@ -121,6 +124,7 @@ export function SidePanel({
   onLocalOpen,
   onRemoteOpen,
   onBranchDrop,
+  onCollapse,
 }: Props) {
   const [query, setQuery] = useState("");
   const dragging = useRef<DragRef | null>(null);
@@ -292,14 +296,27 @@ export function SidePanel({
 
   return (
     <div className="sp" data-root={root}>
-      <input
-        type="search"
-        className="sp-filter"
-        placeholder="Filter"
-        aria-label="Filter refs"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
+      <div className="sp-head">
+        <input
+          type="search"
+          className="sp-filter"
+          placeholder="Filter"
+          aria-label="Filter refs"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        {onCollapse && (
+          <button
+            className="sp-collapse"
+            data-side-toggle
+            aria-label="Hide side panel"
+            title={`Hide side panel (${formatKey(keyOf("toggleSidebar"))})`}
+            onClick={onCollapse}
+          >
+            <span aria-hidden="true">«</span>
+          </button>
+        )}
+      </div>
       {problemBox}
       <div className="sp-scroll">
         {section(

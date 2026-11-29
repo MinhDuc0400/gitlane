@@ -38,7 +38,7 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .fetch-error { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: #ff5f67; }
 
 /* Repo layout: side | graph | details */
-.repo-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr) 320px; height: 100%; }
+.repo-layout { position: relative; display: grid; grid-template-columns: var(--side-w, 240px) minmax(0, 1fr) var(--details-w, 320px); height: 100%; }
 .side-panel, .details-panel { background: #181a1f; border-right: 1px solid #2a2d35; }
 .details-panel { border-right: 0; border-left: 1px solid #2a2d35; }
 
@@ -68,6 +68,9 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .c-refs { display: flex; gap: 4px; padding: 0 6px; }
 .c-summary { padding-right: 12px; }
 .c-author, .c-date, .c-sha { color: #9aa0ab; padding-right: 10px; }
+.c-author { display: flex; align-items: center; gap: 6px; }
+.c-author-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.avatar { flex: none; border-radius: 3px; background: #2a2d35; shape-rendering: crispEdges; }
 .c-sha { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .pill { flex: none; max-width: 120px; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; height: 18px; line-height: 18px; border-radius: 3px; font-size: 11px; }
 .pill.local { background: #24406e; color: #cfe0ff; }
@@ -246,3 +249,26 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .sp-error { margin: 6px 8px; padding: 6px 8px; border-radius: 4px; background: #4a2226; color: #ffb3b8; white-space: pre-wrap; }
 .sp-error p { margin: 0 0 4px; }
 .sp-error button { font: inherit; padding: 1px 10px; border-radius: 3px; background: #2a2d35; color: inherit; border: 1px solid #3a3e48; cursor: pointer; }
+
+/* Side panel: header with the collapse button, the host that hides it, and the collapsed strip. */
+.sp-host { height: 100%; min-width: 0; }
+.sp-head { display: flex; align-items: center; gap: 4px; padding-right: 8px; }
+.sp-head .sp-filter { flex: 1; min-width: 0; }
+.sp-collapse, .ss-btn { background: transparent; border: 0; border-radius: 4px; color: #9aa0ab; font: inherit; cursor: pointer; }
+.sp-collapse { padding: 2px 8px; }
+.sp-collapse:hover, .ss-btn:hover { background: #22252c; color: #d7dae0; }
+.side-strip { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 0; height: 100%; }
+.ss-btn { width: 30px; padding: 4px 0; display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.ss-count { font-size: 10px; color: #8b909a; }
+
+/* The draggable lines between the side panels and the commit list. */
+.resizer { position: absolute; top: 0; bottom: 0; width: 7px; z-index: 5; cursor: col-resize; outline: none; }
+.resizer-left { left: calc(var(--side-w, 240px) - 3px); }
+.resizer-right { right: calc(var(--details-w, 320px) - 3px); }
+.resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; }
+.resizer:hover::after, .resizer:focus-visible::after { left: 2px; width: 3px; background: #4c6fb8; }
+
+/* Commit details: the author lines carry an avatar; long hashes wrap instead of being cut off. */
+.details-person { display: flex; align-items: flex-start; gap: 6px; }
+.details-person .avatar { margin-top: 2px; }
+.details-sha .mono { overflow-wrap: anywhere; }

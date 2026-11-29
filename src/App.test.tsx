@@ -89,6 +89,7 @@ type SideProps = {
   onShowCommit: (sha: string) => void;
   onSetFilter: (f: { solo: string[]; hidden: string[] }) => void;
   onOpenRepo: (path: string) => void;
+  onCollapse?: () => void;
 };
 const sideProps: SideProps[] = [];
 vi.mock("./sidebar/SidePanel", () => ({
@@ -129,6 +130,7 @@ const wipStatus = (over: Partial<WorkingStatus> = {}): WorkingStatus => ({
 });
 
 beforeEach(() => {
+  localStorage.clear();
   vi.mocked(api.workingStatus).mockResolvedValue(wipStatus());
   vi.mocked(api.conflictFiles).mockReset().mockResolvedValue([]);
   vi.mocked(api.rewriteInfo).mockResolvedValue({
@@ -229,6 +231,83 @@ test("repo tab shows the graph layout and a missing jump target raises a toast",
   } finally {
     vi.useRealTimers();
   }
+});
+
+const openRepo = async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce({
+    tabs: [
+      {
+        path: "/r",
+        repo: { root: "/r", git_dir: "/r/.git", name: "r", head: { kind: "Branch", name: "main" } },
+        error: null,
+      },
+    ],
+    active: 0,
+  });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  return document.querySelector<HTMLElement>(".repo-layout")!;
+};
+
+test("the side panel collapses to a strip and expands again; the panel stays mounted", async () => {
+  const layout = await openRepo();
+  expect(screen.queryByRole("toolbar", { name: "Side panel, collapsed" })).toBeNull();
+  expect(layout.style.getPropertyValue("--side-w")).toBe("240px");
+
+  act(() => lastSide().onCollapse!());
+  expect(screen.getByRole("toolbar", { name: "Side panel, collapsed" })).toBeInTheDocument();
+  expect(layout).toHaveClass("side-collapsed");
+  expect(layout.style.getPropertyValue("--side-w")).toBe("40px");
+  expect(screen.getByTestId("side-panel").parentElement).toHaveAttribute("hidden");
+  expect(screen.queryByRole("separator", { name: "Resize side panel" })).toBeNull();
+  expect(localStorage.getItem("gitlane.sidebar.collapsed")).toBe("1");
+
+  fireEvent.click(screen.getByRole("button", { name: "Show side panel" }));
+  expect(screen.queryByRole("toolbar", { name: "Side panel, collapsed" })).toBeNull();
+  expect(screen.getByTestId("side-panel").parentElement).not.toHaveAttribute("hidden");
+  expect(layout.style.getPropertyValue("--side-w")).toBe("240px");
+  expect(localStorage.getItem("gitlane.sidebar.collapsed")).toBe("0");
+});
+
+test("the side panel shortcut toggles it, and a saved collapsed state is restored", async () => {
+  const layout = await openRepo();
+  fireEvent.keyDown(document.body, { key: "\\", metaKey: true });
+  expect(layout).toHaveClass("side-collapsed");
+  fireEvent.keyDown(document.body, { key: "\\", metaKey: true });
+  expect(layout).not.toHaveClass("side-collapsed");
+  cleanup();
+
+  localStorage.setItem("gitlane.sidebar.collapsed", "1");
+  const again = await openRepo();
+  expect(again).toHaveClass("side-collapsed");
+});
+
+test("both side panels resize from the keyboard, are remembered and keep the commit list a minimum width", async () => {
+  const layout = await openRepo();
+  const left = screen.getByRole("separator", { name: "Resize side panel" });
+  fireEvent.keyDown(left, { key: "ArrowRight" });
+  expect(layout.style.getPropertyValue("--side-w")).toBe("256px");
+  expect(localStorage.getItem("gitlane.sidebar.width")).toBe("256");
+
+  const right = screen.getByRole("separator", { name: "Resize details panel" });
+  fireEvent.keyDown(right, { key: "ArrowLeft", shiftKey: true });
+  expect(layout.style.getPropertyValue("--details-w")).toBe("384px");
+  expect(localStorage.getItem("gitlane.details.width")).toBe("384");
+
+  // The window is 1024 wide in jsdom: 1024 - 384 - 320 leaves at most 320 for the left panel.
+  for (let i = 0; i < 10; i++) fireEvent.keyDown(left, { key: "ArrowRight", shiftKey: true });
+  expect(Number(layout.style.getPropertyValue("--side-w").replace("px", ""))).toBeLessThanOrEqual(320);
+
+  fireEvent.doubleClick(left);
+  expect(layout.style.getPropertyValue("--side-w")).toBe("240px");
+});
+
+test("saved panel widths are applied when a repository opens", async () => {
+  localStorage.setItem("gitlane.sidebar.width", "300");
+  localStorage.setItem("gitlane.details.width", "400");
+  const layout = await openRepo();
+  expect(layout.style.getPropertyValue("--side-w")).toBe("300px");
+  expect(layout.style.getPropertyValue("--details-w")).toBe("400px");
 });
 
 test("a missing jump target with a filter active blames the filter", async () => {

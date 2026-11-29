@@ -38,6 +38,10 @@ import { OpPanel } from "./ops/OpPanel";
 import { noteText, useOps, type RunOp } from "./ops/useOps";
 import { dropMenu } from "./sidebar/dropMenu";
 import { SidePanel } from "./sidebar/SidePanel";
+import { SideStrip } from "./sidebar/SideStrip";
+import { Resizer } from "./components/Resizer";
+import { loadWidth, saveWidth } from "./components/panelWidth";
+import { loadSideCollapsed, saveSideCollapsed } from "./sidebar/collapsed";
 import {
   checkoutLocal,
   checkoutRemote,
@@ -71,6 +75,14 @@ const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error 
 
 /** The repo's name for a message: the last component of its root. */
 const repoName = (root: string) => root.replace(/\/+$/, "").split("/").pop() || root;
+
+/** Side panel widths in pixels: the saved key, the default and the limits the lines can be dragged between. */
+const SIDE_PANEL = { key: "gitlane.sidebar.width", def: 240, min: 160, max: 520 };
+const DETAILS_PANEL = { key: "gitlane.details.width", def: 320, min: 240, max: 640 };
+/** The commit list always keeps at least this much room. */
+const CENTRE_MIN = 320;
+/** The collapsed side panel (see SideStrip). */
+const STRIP_WIDTH = 40;
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
@@ -488,6 +500,29 @@ export default function App() {
   // App-wide keys (the toolbar and the graph register their own). Esc closes the topmost view:
   // the shortcut list, then a diff, then a conflict; with none open it is left alone.
   const [helpOpen, setHelpOpen] = useState(false);
+  const [sideCollapsed, setSideCollapsed] = useState(loadSideCollapsed);
+  const asideRef = useRef<HTMLElement>(null);
+  const sideMounted = useRef(false);
+  useEffect(() => {
+    saveSideCollapsed(sideCollapsed);
+    // Hiding the focused control, or showing the panel from the keyboard, must not drop focus on the page:
+    // move it to the one toggle that is visible now. Focus elsewhere is left alone.
+    if (!sideMounted.current) {
+      sideMounted.current = true;
+      return;
+    }
+    const active = document.activeElement;
+    if (!active || active === document.body || asideRef.current?.contains(active)) {
+      asideRef.current?.querySelector<HTMLElement>("[data-side-toggle]:not([hidden])")?.focus();
+    }
+  }, [sideCollapsed]);
+  const [sideWidth, setSideWidth] = useState(() => loadWidth(SIDE_PANEL.key, SIDE_PANEL.def, SIDE_PANEL.min, SIDE_PANEL.max));
+  const [detailsWidth, setDetailsWidth] = useState(() =>
+    loadWidth(DETAILS_PANEL.key, DETAILS_PANEL.def, DETAILS_PANEL.min, DETAILS_PANEL.max),
+  );
+  const layoutRef = useRef<HTMLDivElement>(null);
+  useEffect(() => saveWidth(SIDE_PANEL.key, sideWidth), [sideWidth]);
+  useEffect(() => saveWidth(DETAILS_PANEL.key, detailsWidth), [detailsWidth]);
   const tabPath = current?.path ?? null;
   const closeView = helpOpen
     ? () => setHelpOpen(false)
@@ -508,6 +543,7 @@ export default function App() {
             }
           : undefined,
       closeTab: tabPath !== null ? () => void closeRepoTab(tabPath) : undefined,
+      toggleSidebar: root ? () => setSideCollapsed((c) => !c) : undefined,
     },
     true,
   );
@@ -554,9 +590,16 @@ export default function App() {
       )}
       <main>
         {root ? (
-          <div className="repo-layout">
-            <aside className="side-panel" aria-label="Side panel">
+          <div
+            ref={layoutRef}
+            className={`repo-layout${sideCollapsed ? " side-collapsed" : ""}`}
+            style={{ "--side-w": `${sideCollapsed ? STRIP_WIDTH : sideWidth}px`, "--details-w": `${detailsWidth}px` } as React.CSSProperties}
+          >
+            <aside className="side-panel" aria-label="Side panel" ref={asideRef}>
+              {sideCollapsed && <SideStrip data={side.data} onExpand={() => setSideCollapsed(false)} />}
+              <div className="sp-host" hidden={sideCollapsed}>
               <SidePanel
+                onCollapse={() => setSideCollapsed(true)}
                 root={root}
                 data={side.data}
                 error={side.error}
@@ -574,7 +617,32 @@ export default function App() {
                 onRemoteOpen={(b) => void checkoutRemote(b, refCtx)}
                 onBranchDrop={(src, dst) => refMenu(dropMenu(src, dst, wipStatus?.branch ?? null, { ...refCtx, status: wipStatus }))}
               />
+              </div>
             </aside>
+            {!sideCollapsed && (
+              <Resizer
+                panel="left"
+                label="Resize side panel"
+                value={sideWidth}
+                min={SIDE_PANEL.min}
+                max={Math.min(SIDE_PANEL.max, window.innerWidth - detailsWidth - CENTRE_MIN)}
+                def={SIDE_PANEL.def}
+                target={layoutRef}
+                cssVar="--side-w"
+                onChange={setSideWidth}
+              />
+            )}
+            <Resizer
+              panel="right"
+              label="Resize details panel"
+              value={detailsWidth}
+              min={DETAILS_PANEL.min}
+              max={Math.min(DETAILS_PANEL.max, window.innerWidth - (sideCollapsed ? STRIP_WIDTH : sideWidth) - CENTRE_MIN)}
+              def={DETAILS_PANEL.def}
+              target={layoutRef}
+              cssVar="--details-w"
+              onChange={setDetailsWidth}
+            />
             <div className="centre">
               {/* Stays mounted (just hidden) while a diff is open, so its scroll position survives. */}
               <div className={`centre-graph${diff || conflict ? " hidden" : ""}`}>

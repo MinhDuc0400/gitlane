@@ -11,6 +11,7 @@ import { RefPills } from "./RefPill";
 import { RowCache } from "./rowCache";
 import { useLiveRefresh } from "./useLiveRefresh";
 import { useShortcuts } from "../keys/useShortcuts";
+import { Avatar } from "../components/Avatar";
 
 const OVERSCAN = 10;
 
@@ -421,7 +422,10 @@ export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, 
         <span className="c-summary" title={row.summary}>
           {row.summary}
         </span>
-        <span className="c-author">{row.author}</span>
+        <span className="c-author">
+          <Avatar name={row.author} />
+          <span className="c-author-name">{row.author}</span>
+        </span>
         <span className="c-date">{formatTime(row.time)}</span>
         <span className="c-sha">{row.sha.slice(0, 7)}</span>
       </div>,

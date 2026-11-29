@@ -19,6 +19,7 @@ export const ACTIONS: ShortcutAction[] = [
   { id: "newBranch", label: "New branch", key: "mod+b" },
   { id: "stash", label: "Stash changes", key: "mod+shift+s" },
   { id: "closeTab", label: "Close tab", key: "mod+w", whileTyping: true },
+  { id: "toggleSidebar", label: "Show or hide the side panel", key: "mod+\\", whileTyping: true },
   { id: "help", label: "Show keyboard shortcuts", key: "mod+/", whileTyping: true },
   { id: "closeView", label: "Close the diff or conflict view", key: "escape" },
   // Handled by the commit box itself, where focus is in its fields.

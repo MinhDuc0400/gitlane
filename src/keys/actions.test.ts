@@ -50,6 +50,7 @@ test("registry_has_the_builder_call_set_with_unique_ids_and_keys", () => {
     newBranch: "mod+b",
     stash: "mod+shift+s",
     closeTab: "mod+w",
+    toggleSidebar: "mod+\\",
     help: "mod+/",
     closeView: "escape",
     commit: "mod+enter",
