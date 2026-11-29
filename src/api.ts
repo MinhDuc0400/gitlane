@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  Blame,
   CommitDetails,
   FileChange,
   FileDiff,
+  FileHistory,
   FindResult,
   GraphFilter,
   GraphSummary,
@@ -49,6 +51,11 @@ export const conflictDoc = (root: string, path: string) => invoke<ConflictDoc>("
 /** `parent` is 1-based; null means the first parent. */
 export const commitFiles = (root: string, sha: string, parent: number | null) =>
   invoke<FileChange[]>("commit_files", { root, sha, parent });
+/** The commits that touched `path`, newest first; `rev` is a full commit id or null for HEAD. */
+export const fileHistory = (root: string, path: string, rev: string | null, skip: number) =>
+  invoke<FileHistory>("file_history", { root, path, rev, skip });
+export const fileBlame = (root: string, path: string, rev: string | null) =>
+  invoke<Blame>("file_blame", { root, path, rev });
 export const fileDiff = (
   root: string,
   sha: string,

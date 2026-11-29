@@ -62,6 +62,8 @@ pub fn run() {
       commands::side_panel,
       commands::commit_details,
       commands::commit_files,
+      commands::file_history,
+      commands::file_blame,
       commands::rewrite_info,
       commands::rebase_plan,
       commands::conflict_files,
