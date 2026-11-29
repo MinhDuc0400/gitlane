@@ -2,6 +2,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useState } from "react";
 import { commitDetails, commitFiles, openInEditor, revealInFinder } from "../api";
 import { showContextMenu } from "../menu";
+import { joinPath, revealLabel } from "../paths";
 import type { CommitDetails as Details, FileChange, Person } from "../types";
 import { FileList } from "./FileList";
 
@@ -69,10 +70,10 @@ export function CommitDetails({ root, sha, onOpenFile, onJump, onError }: Props)
 
   const run = (job: Promise<unknown>) => job.catch((e) => onError(message(e)));
   const onContext = (f: FileChange) => {
-    const abs = `${root}/${f.path}`;
+    const abs = joinPath(root, f.path);
     void showContextMenu([
       { label: "Open in editor", action: () => void run(openInEditor(abs)) },
-      { label: "Reveal in Finder", action: () => void run(revealInFinder(abs)) },
+      { label: revealLabel(), action: () => void run(revealInFinder(abs)) },
       { label: "Copy path", action: () => void run(writeText(abs)) },
     ]).catch((e) => onError(message(e)));
   };

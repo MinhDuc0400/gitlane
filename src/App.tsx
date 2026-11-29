@@ -49,6 +49,7 @@ import {
 } from "./sidebar/refMenus";
 import { Toolbar, type ToastAction } from "./toolbar/Toolbar";
 import { useSidePanelData } from "./sidebar/useSidePanelData";
+import { revealLabel } from "./paths";
 import { WipPanel } from "./wip/WipPanel";
 import { useWorkingStatus } from "./wip/useWorkingStatus";
 import type { ConflictFile, FileChange, GraphFilter, GraphRow, GraphSummary, Op, RepoChangedEvent, RestorePoint, TabsView, TabView } from "./types";
@@ -516,7 +517,7 @@ export default function App() {
     const report = (p: Promise<unknown>) => p.catch((e) => toast(message(e)));
     void showContextMenu([
       { label: "Open in editor", action: () => void report(openInEditor(path)) },
-      { label: "Reveal in Finder", action: () => void report(revealInFinder(path)) },
+      { label: revealLabel(), action: () => void report(revealInFinder(path)) },
       { label: "Close tab", action: () => void closeRepoTab(tab.path) },
     ]).catch((e) => toast(message(e)));
   };

@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 import * as api from "../api";
 import { confirmAction } from "../dialogs/confirm";
+import { setPlatformForTest } from "../keys/platform";
 import { showContextMenu } from "../menu";
 import { WipPanel } from "./WipPanel";
 
@@ -156,6 +157,20 @@ test("the context menu offers editor, Finder, copy path, and discard only for un
   expect(labels(1)).toEqual(["Open in editor", "Reveal in Finder", "Copy path"]);
   vi.mocked(showContextMenu).mock.calls[1][0][0].action!();
   expect(api.openInEditor).toHaveBeenCalledWith("/repo/s.ts");
+});
+
+test("on Windows the context menu joins with backslashes and says Show in Explorer", () => {
+  setPlatformForTest("other");
+  vi.mocked(showContextMenu).mockImplementation(async () => {});
+  vi.mocked(api.revealInFinder).mockResolvedValue(undefined);
+  panel(status({ unstaged: [file("src/u.ts")] }), String.raw`C:\Users\x\repo`);
+  fireEvent.contextMenu(screen.getByTitle("src/u.ts"));
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((m) => m.label)).toEqual(["Open in editor", "Show in Explorer", "Copy path", "Discard changes…"]);
+  items[0].action!();
+  expect(api.openInEditor).toHaveBeenCalledWith(String.raw`C:\Users\x\repo\src\u.ts`);
+  items[1].action!();
+  expect(api.revealInFinder).toHaveBeenCalledWith(String.raw`C:\Users\x\repo\src\u.ts`);
 });
 
 test("committing runs a streamed Commit op", async () => {

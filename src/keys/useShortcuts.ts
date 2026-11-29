@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { ACTIONS, isTyping, matches } from "./actions";
+import { installBrowserKeyGuard, preventedByGuard } from "./browserKeys";
 import { modPressed } from "./platform";
 
 /** Actions that still fire while a modal dialog is open: they close it or show the list. */
@@ -11,14 +12,17 @@ const OVER_MODAL = new Set(["closeView", "help"]);
  * marked `whileTyping` fire; a key a component already handled (`preventDefault`) is skipped.
  * While a modal dialog is open only `closeView` and `help` fire; another bound mod key (⌘ on a Mac,
  * Ctrl elsewhere) is still prevented, so it does not reach the window menu (⌘W would close the window).
+ * On Windows and Linux the browser engine's own accelerators (F5, Ctrl+R / P / F / G, F3) are prevented
+ * for every key press, bound or not; a bound one still runs here.
  */
 export function useShortcuts(handlers: Partial<Record<string, () => void>>, enabled: boolean): void {
   const latest = useRef(handlers);
   latest.current = handlers;
+  useEffect(() => installBrowserKeyGuard(), []);
   useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing) return;
+      if ((e.defaultPrevented && !preventedByGuard(e)) || e.isComposing) return;
       const typing = isTyping(e.target);
       for (const a of ACTIONS) {
         const run = latest.current[a.id];

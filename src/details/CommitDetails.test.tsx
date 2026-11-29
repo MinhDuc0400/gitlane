@@ -13,6 +13,7 @@ vi.mock("../menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 import * as api from "../api";
+import { setPlatformForTest } from "../keys/platform";
 import { showContextMenu } from "../menu";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { CommitDetails } from "./CommitDetails";
@@ -87,6 +88,28 @@ test("a merge shows a parent picker; choosing parent 2 reloads the files vs pare
   await waitFor(() => expect(api.commitFiles).toHaveBeenLastCalledWith("/r", SHA, 2));
   fireEvent.click(await screen.findByText("src/a.ts"));
   expect(onOpenFile).toHaveBeenCalledWith(files[0], 2);
+});
+
+test("on Windows the file menu joins with backslashes and says Show in Explorer", async () => {
+  setPlatformForTest("other");
+  vi.mocked(api.commitDetails).mockResolvedValue(details([P1]));
+  vi.mocked(api.commitFiles).mockResolvedValue(files);
+  vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  vi.mocked(api.openInEditor).mockResolvedValue(undefined);
+  vi.mocked(api.revealInFinder).mockResolvedValue(undefined);
+  vi.mocked(writeText).mockResolvedValue(undefined);
+  render(<CommitDetails root={String.raw`C:\r`} sha={SHA} onOpenFile={vi.fn()} onJump={vi.fn()} onError={vi.fn()} />);
+  fireEvent.contextMenu(await screen.findByText("src/a.ts"));
+  await waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((i) => i.label)).toEqual(["Open in editor", "Show in Explorer", "Copy path"]);
+  const abs = String.raw`C:\r\src\a.ts`;
+  items[0].action!();
+  expect(api.openInEditor).toHaveBeenCalledWith(abs);
+  items[1].action!();
+  expect(api.revealInFinder).toHaveBeenCalledWith(abs);
+  items[2].action!();
+  expect(writeText).toHaveBeenCalledWith(abs);
 });
 
 test("file context menu offers open, reveal and copy path", async () => {
