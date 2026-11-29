@@ -2,6 +2,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useState } from "react";
 import { openInEditor, revealInFinder } from "../api";
 import { confirmAction } from "../dialogs/confirm";
+import type { FileViewState } from "../fileview/FileView";
 import { showContextMenu } from "../menu";
 import { joinPath, revealLabel } from "../paths";
 import type { RunOp } from "../ops/useOps";
@@ -14,6 +15,8 @@ interface Props {
   status: WorkingStatus;
   ops: { run: RunOp; busy: boolean };
   onOpenFile: (file: WipFile, staged: boolean) => void;
+  /** Open the file's history or blame of the working copy; without it the file menu has no such entries. */
+  onFileView?: (state: FileViewState) => void;
   /** A conflicted file opens the conflict editor instead of a diff. */
   onOpenConflict: (file: WipFile) => void;
   onError: (message: string) => void;
@@ -22,7 +25,7 @@ interface Props {
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
 
 /** The working copy: unstaged, staged and conflicted files, and the commit box. */
-export function WipPanel({ root, status, ops, onOpenFile, onOpenConflict, onError }: Props) {
+export function WipPanel({ root, status, ops, onOpenFile, onFileView, onOpenConflict, onError }: Props) {
   const { run, busy } = ops;
   const [selected, setSelected] = useState<string | null>(null);
   const { staged, unstaged, conflicted } = status;
@@ -54,6 +57,12 @@ export function WipPanel({ root, status, ops, onOpenFile, onOpenConflict, onErro
       { label: "Open in editor", action: () => void report(openInEditor(abs)) },
       { label: revealLabel(), action: () => void report(revealInFinder(abs)) },
       { label: "Copy path", action: () => void report(writeText(f.path)) },
+      ...(onFileView
+        ? [
+            { label: "File history", action: () => onFileView({ path: f.path, rev: null, mode: "history" }) },
+            { label: "Blame", action: () => onFileView({ path: f.path, rev: null, mode: "blame" }) },
+          ]
+        : []),
       ...(canDiscard ? [{ label: "Discard changes…", action: () => void discard(f) }] : []),
     ]).catch((e) => onError(message(e)));
   };

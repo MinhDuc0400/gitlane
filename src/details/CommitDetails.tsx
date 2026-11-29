@@ -4,6 +4,7 @@ import { commitDetails, commitFiles, openInEditor, revealInFinder } from "../api
 import { showContextMenu } from "../menu";
 import { joinPath, revealLabel } from "../paths";
 import { Avatar } from "../components/Avatar";
+import type { FileViewState } from "../fileview/FileView";
 import type { CommitDetails as Details, FileChange, Person } from "../types";
 import { FileList } from "./FileList";
 
@@ -12,6 +13,8 @@ interface Props {
   sha: string;
   /** `parent` is 1-based, or null for the first parent. */
   onOpenFile: (file: FileChange, parent: number | null) => void;
+  /** Open the file's history or blame as of this commit; without it the file menu has no such entries. */
+  onFileView?: (state: FileViewState) => void;
   onJump: (sha: string) => void;
   onError: (message: string) => void;
 }
@@ -27,7 +30,7 @@ function split(text: string): { summary: string; body: string } {
 }
 
 /** Details of one commit. The caller re-mounts it (`key`) when the selected commit changes. */
-export function CommitDetails({ root, sha, onOpenFile, onJump, onError }: Props) {
+export function CommitDetails({ root, sha, onOpenFile, onFileView, onJump, onError }: Props) {
   const [details, setDetails] = useState<Details | null>(null);
   const [parent, setParent] = useState<number | null>(null);
   const [files, setFiles] = useState<FileChange[] | null>(null);
@@ -76,6 +79,12 @@ export function CommitDetails({ root, sha, onOpenFile, onJump, onError }: Props)
       { label: "Open in editor", action: () => void run(openInEditor(abs)) },
       { label: revealLabel(), action: () => void run(revealInFinder(abs)) },
       { label: "Copy path", action: () => void run(writeText(abs)) },
+      ...(onFileView
+        ? [
+            { label: "File history", action: () => onFileView({ path: f.path, rev: sha, mode: "history" }) },
+            { label: "Blame", action: () => onFileView({ path: f.path, rev: sha, mode: "blame" }) },
+          ]
+        : []),
     ]).catch((e) => onError(message(e)));
   };
 

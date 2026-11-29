@@ -201,3 +201,30 @@ test("a commit cancelled after HEAD moved clears the box (the commit exists); a 
   await new Promise((r) => setTimeout(r, 0));
   expect(summary.value).toBe("Again");
 });
+
+test("with onFileView the context menu offers File history and Blame of the working copy", () => {
+  vi.mocked(showContextMenu).mockImplementation(async () => {});
+  const onFileView = vi.fn();
+  render(
+    <WipPanel
+      root="/repo"
+      status={status({ unstaged: [file("u.ts")], staged: [file("s.ts")] })}
+      ops={{ run, busy: false }}
+      onOpenFile={vi.fn()}
+      onOpenConflict={vi.fn()}
+      onFileView={onFileView}
+      onError={vi.fn()}
+    />,
+  );
+  fireEvent.contextMenu(screen.getByTitle("u.ts"));
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((m) => m.label)).toEqual(["Open in editor", "Reveal in Finder", "Copy path", "File history", "Blame", "Discard changes…"]);
+  items[3].action!();
+  expect(onFileView).toHaveBeenLastCalledWith({ path: "u.ts", rev: null, mode: "history" });
+  items[4].action!();
+  expect(onFileView).toHaveBeenLastCalledWith({ path: "u.ts", rev: null, mode: "blame" });
+  fireEvent.contextMenu(screen.getByTitle("s.ts"));
+  expect(vi.mocked(showContextMenu).mock.calls[1][0].map((m) => m.label)).toEqual([
+    "Open in editor", "Reveal in Finder", "Copy path", "File history", "Blame",
+  ]);
+});

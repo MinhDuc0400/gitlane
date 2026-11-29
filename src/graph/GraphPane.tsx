@@ -1,6 +1,7 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { graphFind, graphOpen, graphRowOf, graphRows, graphSetFilter, reportPerf } from "../api";
+import { formatTime } from "../lib/formatTime";
 import { useVirtualRows } from "../lib/useVirtualRows";
 import { showContextMenu, type MenuEntry } from "../menu";
 import type { GraphFilter, GraphRow, GraphSummary } from "../types";
@@ -37,13 +38,6 @@ interface Props {
 }
 
 const message = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
-const pad = (n: number) => String(n).padStart(2, "0");
-
-/** Local time as `YYYY-MM-DD HH:mm`. */
-export function formatTime(unix: number): string {
-  const d = new Date(unix * 1000);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 export function GraphPane({ root, selectedSha, onSelect, jumpTo, onJumpMissing, pushed = null, onFilterChange, wip = null, shortcuts = true, rowMenu }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
