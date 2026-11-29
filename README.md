@@ -79,4 +79,4 @@ Press **⌘/** (**Ctrl+/** on Windows) in the app to see every shortcut. Shortcu
 
 ## Status
 
-Phases 0 to 5 of the design spec are implemented. The owner's checks that need the real app are listed in `docs/measurements.md` (one checklist per phase, and a Windows native one). Known open items are listed at the end of the Phase 5 section there.
+Phases 0 to 5 of the design spec are implemented. macOS (Apple Silicon and Intel) and Windows 10/11 x86_64 are supported. Windows is built and tested by the CI workflow `.github/workflows/windows.yml` on every push to `windows-*` branches and on pull requests, and can be built locally with `scripts\install.ps1`. The owner's checks that need the real app are listed in `docs/measurements.md` (one checklist per phase, and a Windows native one). Known open items are listed at the end of the Phase 5 section there.

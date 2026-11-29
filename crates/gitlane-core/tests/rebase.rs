@@ -879,23 +879,6 @@ fn agent_tidy_up_workflow() {
     assert_eq!(subjects(&c)[..3], ["Add parser", "Fix typo", "M"]);
 }
 
-/// State dump for the autostash failure messages: `git status --short`, `git stash list`,
-/// `git log --oneline -5` and the debug-printed bytes of `files` in the work tree.
-fn autostash_diag(r: &TestRepo, files: &[&str]) -> String {
-    let mut out = format!(
-        "git status --short:\n{}\ngit stash list:\n{}\ngit log --oneline -5:\n{}",
-        r.git(&["status", "--short"]),
-        r.git(&["stash", "list"]),
-        r.git(&["log", "--oneline", "-5"]),
-    );
-    for f in files {
-        out.push_str(&format!("\n{f}: {:?}", std::fs::read(r.path().join(f))));
-    }
-    out
-}
-
-// The `autostash_diag` output in the assertion messages is temporary: on Windows the stash
-// re-applies without a conflict here (CI run 46224144936). Remove it once that is understood.
 #[test]
 fn autostash_conflict_is_reported() {
     let r = TestRepo::new();
@@ -907,9 +890,9 @@ fn autostash_conflict_is_reported() {
     assert_eq!(subjects(&r), ["C", "A"]);
     let msg = res.message.unwrap();
     assert!(msg.starts_with(&format!("Dropped {}.", &s[1][..7])), "{msg}");
-    assert!(msg.ends_with(&format!(" {AUTOSTASH_CONFLICT}")), "{msg}\n{}", autostash_diag(&r, &["b"]));
+    assert!(msg.ends_with(&format!(" {AUTOSTASH_CONFLICT}")), "{msg}");
     assert!(res.restore.is_some());
-    assert!(!r.git(&["stash", "list"]).trim().is_empty(), "{}", autostash_diag(&r, &["b"]));
+    assert!(!r.git(&["stash", "list"]).trim().is_empty());
 
     // A clean autostash re-apply says nothing extra.
     let r = TestRepo::new();
@@ -921,8 +904,6 @@ fn autostash_conflict_is_reported() {
     assert_eq!(r.git(&["stash", "list"]), "");
 }
 
-// The `autostash_diag` output in the assertion messages is temporary: on Windows the stash
-// re-applies without a conflict here (CI run 46224144936). Remove it once that is understood.
 #[test]
 fn autostash_conflict_after_continue_is_reported() {
     let (r, s) = conflict_repo();
@@ -942,14 +923,9 @@ fn autostash_conflict_after_continue_is_reported() {
     r.git(&["add", "f"]);
     let res = run(&r, Op::Continue).unwrap();
     assert!(!rebasing(&r));
-    assert_eq!(
-        res.message,
-        Some(format!("Rebased main. {AUTOSTASH_CONFLICT}")),
-        "{}",
-        autostash_diag(&r, &["f", "h"])
-    );
+    assert_eq!(res.message, Some(format!("Rebased main. {AUTOSTASH_CONFLICT}")));
     assert!(res.restore.is_some());
-    assert!(!r.git(&["stash", "list"]).trim().is_empty(), "{}", autostash_diag(&r, &["f", "h"]));
+    assert!(!r.git(&["stash", "list"]).trim().is_empty());
 }
 
 #[test]
