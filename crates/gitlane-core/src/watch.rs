@@ -284,7 +284,7 @@ mod tests {
     }
 
     fn canon(p: &Path) -> PathBuf {
-        std::fs::canonicalize(p).unwrap()
+        crate::testutil::canonical(p)
     }
 
     const NONE: Changes = Changes { refs: false, worktree: false };

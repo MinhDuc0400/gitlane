@@ -26,6 +26,13 @@ pub fn make_executable(path: &Path) {
     let _ = path;
 }
 
+/// A path as production reports it: canonical, but without the Windows `\\?\` verbatim prefix
+/// (`repo::open_repo` normalizes with `dunce`). Use this instead of `std::fs::canonicalize` for the
+/// expected side of any assertion on a repo root.
+pub fn canonical(path: &Path) -> std::path::PathBuf {
+    dunce::canonicalize(path).expect("canonicalize")
+}
+
 pub struct TestRepo {
     pub dir: TempDir,
     root: std::path::PathBuf,

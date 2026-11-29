@@ -589,7 +589,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, _rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let open = std::sync::atomic::AtomicBool::new(true);
         let is_open = |_: &Path| open.load(Ordering::SeqCst);
         let weak = Arc::downgrade(&s.get_or_open(&root, &is_open).unwrap());
@@ -705,7 +705,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         let sha = repo.commit("two", &[("a", "2")]);
@@ -736,7 +736,7 @@ mod tests {
             let _ = tx.lock().unwrap().send(free);
         }))
         .watching(test_runner);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         me.set(Arc::downgrade(&sess)).unwrap();
         std::thread::sleep(Duration::from_millis(500));
@@ -751,7 +751,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         std::fs::write(root.join("a"), "edited").unwrap();
@@ -767,7 +767,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let weak = Arc::downgrade(&s.get_or_open(&root, ANY).unwrap());
         warm_up(&rx);
         s.close(&root);
@@ -791,7 +791,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
         let s = Arc::new(s);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         (repo, dir, s, rx, root, sess)
@@ -927,7 +927,7 @@ mod tests {
         repo.commit("one", &[("a", "1")]);
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let closed: &dyn Fn(&Path) -> bool = &|_| false;
         let ran = AtomicBool::new(false);
         let res = s.write_op(&root, closed, OpClass::Local, || {
@@ -967,7 +967,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (s, rx) = watched(&dir.path().join("view-state.json"));
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let _sess = s.get_or_open(&root, ANY).unwrap();
         warm_up(&rx);
         repo.git(&["stash", "drop", "stash@{1}"]);

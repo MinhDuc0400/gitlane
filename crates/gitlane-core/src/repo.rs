@@ -117,15 +117,11 @@ pub fn open_repo(runner: &GitRunner, path: &Path) -> Result<RepoInfo, RepoError>
 mod tests {
     use super::*;
     use crate::git_bin::find_git;
-    use crate::testutil::{process_env, TestRepo};
+    use crate::testutil::{canonical as canon, process_env, TestRepo};
 
     fn real_runner() -> GitRunner {
         let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
-    }
-
-    fn canon(p: &Path) -> PathBuf {
-        dunce::canonicalize(p).unwrap()
     }
 
     #[test]

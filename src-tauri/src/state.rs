@@ -262,7 +262,7 @@ mod tests {
         let repo = TestRepo::new();
         repo.commit("one", &[("a.txt", "a")]);
         let gone = tempfile::tempdir().unwrap().path().join("deleted");
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let saved = SavedTabs { paths: vec![root.clone(), gone.clone()], active: Some(1) };
         let view = restore(&real_runner(), &saved);
         assert_eq!(view.tabs.len(), 2);
@@ -285,7 +285,7 @@ mod tests {
         let v = open_tab(&runner, &mut saved, &repo.path().join("sub")).unwrap();
         assert_eq!(v.tabs.len(), 1);
         assert_eq!(v.active, Some(0));
-        assert_eq!(saved.paths, vec![std::fs::canonicalize(repo.path()).unwrap()]);
+        assert_eq!(saved.paths, vec![gitlane_core::testutil::canonical(repo.path())]);
     }
 
     #[test]
@@ -313,7 +313,7 @@ mod tests {
         let c = TestRepo::new();
         c.commit("1", &[("a", "a")]);
         let runner = real_runner();
-        let canon = |r: &TestRepo| std::fs::canonicalize(r.path()).unwrap();
+        let canon = |r: &TestRepo| gitlane_core::testutil::canonical(r.path());
         let mut state = SavedTabs::default();
         open_tab(&runner, &mut state, a.path()).unwrap();
         open_tab(&runner, &mut state, b.path()).unwrap();

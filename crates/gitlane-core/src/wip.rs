@@ -28,10 +28,30 @@ pub const STALE_DIFF: &str = "The diff changed since it was shown; reload it and
 
 /// Refuse absolute paths and `..` components before anything runs git or touches files.
 pub fn check_repo_path(path: &str) -> Result<(), GitError> {
-    if path.starts_with('/') || path.split('/').any(|c| c == "..") {
+    if is_outside_repo(path, cfg!(windows)) {
         return Err(plain_error(format!("Path is outside the repository: {path}")));
     }
     Ok(())
+}
+
+/// Purely lexical: does `path` (a repo-relative path as the UI sends it) name something outside
+/// the repository? Always true for a leading `/` or a `..` component. With `windows`, `\` also
+/// separates components, and a leading `\` or a drive prefix (`C:\x`, `C:x`, `\\?\C:\x`) counts as
+/// absolute; on other platforms a backslash is an ordinary file name character. Git itself
+/// reports absolute Windows paths with a raw "is outside repository" error, so this check has to
+/// recognize them first.
+fn is_outside_repo(path: &str, windows: bool) -> bool {
+    let is_sep = |c: char| c == '/' || (windows && c == '\\');
+    if path.starts_with(is_sep) {
+        return true;
+    }
+    if windows {
+        let b = path.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return true;
+        }
+    }
+    path.split(is_sep).any(|c| c == "..")
 }
 
 fn check_repo_paths(paths: &[String]) -> Result<(), GitError> {
@@ -485,6 +505,8 @@ mod tests {
         }
     }
 
+    // A tab is not a valid character in a Windows file name.
+    #[cfg(unix)]
     #[test]
     fn working_diff_path_with_tab() {
         let r = TestRepo::new();
@@ -581,6 +603,25 @@ mod staging_tests {
     }
 
     #[test]
+    fn outside_repo_rules_per_platform() {
+        for bad in ["/etc/hosts", "..", "../x", "a/../b", "a/.."] {
+            assert!(is_outside_repo(bad, false), "{bad}");
+            assert!(is_outside_repo(bad, true), "{bad}");
+        }
+        for bad in ["C:\\Users\\x", "c:/Users/x", "C:x", "\\x", "\\\\srv\\share\\f", "\\\\?\\C:\\x", "..\\x", "a\\..\\b", "a\\.."] {
+            assert!(is_outside_repo(bad, true), "{bad}");
+        }
+        // Not Windows: a backslash is just a file name character.
+        for ok in ["C:\\Users\\x", "\\x", "a\\..\\b", "back\\slash.txt"] {
+            assert!(!is_outside_repo(ok, false), "{ok}");
+        }
+        for ok in ["a", "a/b.txt", "a..b", ".hidden", "d/./e", "-x.txt", "a\\b.txt"] {
+            assert!(!is_outside_repo(ok, true), "{ok}");
+            assert!(!is_outside_repo(ok, false), "{ok}");
+        }
+    }
+
+    #[test]
     fn discard_rejects_paths_outside_repo() {
         let r = TestRepo::new_in("repo");
         r.commit("base", &[("f", "1\n")]);
@@ -598,6 +639,8 @@ mod staging_tests {
             assert!(working_diff(&rn(), r.path(), "f", Some(bad), true, false, DiffOptions::default()).is_err());
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
+        // `/etc/hosts` only exists on unix.
+        #[cfg(unix)]
         assert!(std::path::Path::new("/etc/hosts").exists());
     }
 
@@ -880,9 +923,7 @@ mod staging_tests {
         assert_eq!(wt(&r, "f"), new);
     }
 
-    #[test]
-    fn stage_hunk_in_quoted_path() {
-        let p = "t\tab \"q\".txt";
+    fn check_stage_hunk_in_path(p: &str) {
         let r = TestRepo::new();
         r.commit("base", &[(p, "1\n2\n")]);
         r.write(&[(p, "1\nTWO\n")]);
@@ -892,6 +933,18 @@ mod staging_tests {
         assert_eq!(index(&r, p), b"1\n2\n");
         act(&r, PatchAction::Discard, p, 0, None).unwrap();
         assert_eq!(wt(&r, p), b"1\n2\n");
+    }
+
+    // Tab and `"` are not valid in Windows file names.
+    #[cfg(unix)]
+    #[test]
+    fn stage_hunk_in_quoted_path() {
+        check_stage_hunk_in_path("t\tab \"q\".txt");
+    }
+
+    #[test]
+    fn stage_hunk_in_path_with_non_ascii_and_symbols() {
+        check_stage_hunk_in_path("Ức 'q' #$&.txt");
     }
 
     #[test]

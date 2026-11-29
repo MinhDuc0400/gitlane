@@ -414,8 +414,8 @@ mod tests {
         let main = p.worktrees.iter().find(|w| w.is_current).unwrap();
         assert_eq!(main.branch.as_deref(), Some("main"));
         assert_eq!(
-            std::fs::canonicalize(&main.path).unwrap(),
-            std::fs::canonicalize(r.path()).unwrap()
+            crate::testutil::canonical(Path::new(&main.path)),
+            crate::testutil::canonical(r.path())
         );
         let wt = p.worktrees.iter().find(|w| !w.is_current).unwrap();
         assert_eq!(wt.branch.as_deref(), Some("wtb"));

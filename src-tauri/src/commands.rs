@@ -634,7 +634,7 @@ mod tests {
         let r = TestRepo::new();
         r.commit("base", &[("f", "1\n")]);
         let sha = r.commit("second", &[("f", "2\n")]);
-        let root = std::fs::canonicalize(r.path()).unwrap().to_string_lossy().into_owned();
+        let root = gitlane_core::testutil::canonical(r.path()).to_string_lossy().into_owned();
         let keys = |v: &serde_json::Value| {
             let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
             k.sort();
@@ -662,7 +662,7 @@ mod tests {
         r.commit("theirs", &[("f", "theirs\n")]);
         r.checkout("main");
         assert!(r.try_git(&["merge", "other"]).is_err());
-        let root = std::fs::canonicalize(r.path()).unwrap().to_string_lossy().into_owned();
+        let root = gitlane_core::testutil::canonical(r.path()).to_string_lossy().into_owned();
         let keys = |v: &serde_json::Value| {
             let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
             k.sort();
@@ -692,7 +692,7 @@ mod tests {
         std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
         make_executable(&hook);
         repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), std::slice::from_ref(&root));
 
@@ -731,7 +731,7 @@ mod tests {
         std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
         make_executable(&hook);
         repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), std::slice::from_ref(&root));
 
@@ -784,7 +784,7 @@ mod tests {
     fn run_op_refuses_a_closed_repo() {
         let repo = TestRepo::new();
         repo.commit("base", &[("a", "1")]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), &[]);
         let res = st.run_op(&test_runner(), &root, 1, &Op::StageAll, &mut |_| {});
@@ -822,7 +822,7 @@ mod tests {
         let repo = TestRepo::new();
         repo.commit("base", &[("a", "1")]);
         repo.git(&["remote", "add", "origin", "/nonexistent/gitlane-test-remote"]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         (repo, root)
     }
 
@@ -849,7 +849,7 @@ mod tests {
         repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
         // Else git first probes the command with `-G` (output discarded) to detect the variant.
         repo.git(&["config", "ssh.variant", "ssh"]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), std::slice::from_ref(&root));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -876,7 +876,7 @@ mod tests {
         let origin = TestRepo::bare();
         let repo = TestRepo::clone_of(&origin);
         repo.commit("base", &[("a", "1")]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         // The background fetch hangs (its own remote); the user's push goes to origin.
         repo.git(&["remote", "add", "hang", "ssh://example.invalid/x"]);
         repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
@@ -912,7 +912,7 @@ mod tests {
         repo.git(&["remote", "add", "origin", "ssh://example.invalid/x"]);
         repo.git(&["config", "core.sshCommand", "echo hung >&2; sleep 30 #"]);
         repo.git(&["config", "ssh.variant", "ssh"]);
-        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = gitlane_core::testutil::canonical(repo.path());
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), std::slice::from_ref(&root));
         let (tx, rx) = std::sync::mpsc::channel();
