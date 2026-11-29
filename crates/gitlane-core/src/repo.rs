@@ -86,7 +86,7 @@ pub fn open_repo(runner: &GitRunner, path: &Path) -> Result<RepoInfo, RepoError>
     let (Some(top), Some(git_dir)) = (lines.next(), lines.next()) else {
         return Err(RepoError::NotARepo(path.to_path_buf()));
     };
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let canon = |p: &str| dunce::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     let root = canon(top);
     let git_dir = canon(git_dir);
     let name = root
@@ -126,7 +126,7 @@ mod tests {
     }
 
     fn canon(p: &Path) -> PathBuf {
-        std::fs::canonicalize(p).unwrap()
+        dunce::canonicalize(p).unwrap()
     }
 
     #[test]
@@ -137,6 +137,16 @@ mod tests {
         assert_eq!(info.root, canon(repo.path()));
         assert_eq!(info.git_dir, canon(&repo.path().join(".git")));
         assert_eq!(info.head, HeadState::Branch { name: "main".into() });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_repo_root_has_no_verbatim_prefix() {
+        let repo = TestRepo::new();
+        repo.commit("one", &[("a.txt", "a")]);
+        let info = open_repo(&real_runner(), repo.path()).unwrap();
+        assert!(!info.root.to_string_lossy().starts_with(r"\\?\"), "{:?}", info.root);
+        assert!(!info.git_dir.to_string_lossy().starts_with(r"\\?\"), "{:?}", info.git_dir);
     }
 
     #[test]

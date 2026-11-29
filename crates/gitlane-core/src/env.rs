@@ -19,6 +19,26 @@ use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
+/// Fold a key equal to `PATH` ignoring ASCII case (Windows spells it `Path`)
+/// into exactly `PATH`. If several spellings exist, the exact `PATH` wins.
+pub fn normalize_env_keys(env: Env) -> Env {
+    let mut out = Env::new();
+    let mut exact_path: Option<String> = None;
+    for (k, v) in env {
+        if k == "PATH" {
+            exact_path = Some(v);
+        } else if k.eq_ignore_ascii_case("PATH") {
+            out.insert("PATH".to_string(), v);
+        } else {
+            out.insert(k, v);
+        }
+    }
+    if let Some(v) = exact_path {
+        out.insert("PATH".to_string(), v);
+    }
+    out
+}
+
 #[cfg(unix)]
 const START: &[u8] = b"__GITLANE_ENV_START__";
 #[cfg(unix)]
@@ -190,6 +210,51 @@ pub fn launch_env() -> Env {
             eprintln!("gitlane: login shell env capture failed ({e}); using fallback env");
             fallback_env(std::env::vars())
         }
+    }
+}
+
+#[cfg(windows)]
+/// Environment used for every `git` call: the process environment with `PATH`
+/// normalized and the Git for Windows `cmd` directories appended when missing.
+pub fn launch_env() -> Env {
+    let mut env = normalize_env_keys(std::env::vars().collect());
+    let mut dirs: Vec<std::path::PathBuf> = env
+        .get("PATH")
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let mut changed = false;
+    for d in crate::git_bin::windows_git_dirs() {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(&dirs) {
+            env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
+        }
+    }
+    env
+}
+
+#[cfg(test)]
+mod env_key_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_env_keys_folds_path_case() {
+        let env = normalize_env_keys(Env::from([("Path".to_string(), "a".to_string())]));
+        assert_eq!(env, Env::from([("PATH".to_string(), "a".to_string())]));
+
+        let env = normalize_env_keys(Env::from([
+            ("Path".to_string(), "a".to_string()),
+            ("PATH".to_string(), "b".to_string()),
+            ("Other".to_string(), "c".to_string()),
+        ]));
+        assert_eq!(env["PATH"], "b");
+        assert!(!env.contains_key("Path"));
+        assert_eq!(env["Other"], "c");
+        assert_eq!(env.len(), 2);
     }
 }
 
