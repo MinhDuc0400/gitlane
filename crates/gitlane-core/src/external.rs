@@ -106,11 +106,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_prefers_env_override() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let code = d.path().join("code");
         std::fs::write(&code, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&code);
         let env = env_with(&[
             ("GITLANE_EDITOR", "/usr/local/bin/my editor"),
             ("PATH", d.path().to_str().unwrap()),
@@ -124,12 +123,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_uses_code_on_path() {
-        use std::os::unix::fs::PermissionsExt;
         let empty = tempfile::tempdir().unwrap();
         let d = tempfile::tempdir().unwrap();
         let code = d.path().join("code");
         std::fs::write(&code, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&code);
         let path = format!("{}:{}", empty.path().display(), d.path().display());
         let env = env_with(&[("PATH", &path)]);
         assert_eq!(

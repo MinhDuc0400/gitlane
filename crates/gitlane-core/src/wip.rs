@@ -753,20 +753,23 @@ mod staging_tests {
         assert_eq!(index(&r, "f.txt"), thirty(&[]).as_bytes());
     }
 
+    #[cfg(unix)]
     fn index_mode(r: &TestRepo, path: &str) -> String {
         r.git(&["ls-files", "-s", "--", path]).split(' ').next().unwrap_or_default().to_string()
     }
 
+    #[cfg(unix)]
     fn executable(r: &TestRepo, path: &str) -> bool {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(r.path().join(path)).unwrap().permissions().mode() & 0o111 != 0
     }
 
+    #[cfg(unix)]
     fn chmod_x(r: &TestRepo, path: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(r.path().join(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&r.path().join(path));
     }
 
+    #[cfg(unix)] // Windows files have no exec bit to change
     #[test]
     fn hunk_stage_leaves_mode_change_unstaged() {
         let r = TestRepo::new();
@@ -794,6 +797,7 @@ mod staging_tests {
         assert_eq!(index_mode(&r, "s.sh"), "100644");
     }
 
+    #[cfg(unix)] // Windows files have no exec bit to change
     #[test]
     fn discard_hunk_keeps_exec_bit() {
         let r = TestRepo::new();
@@ -810,6 +814,28 @@ mod staging_tests {
         // Whole-file discard still reverts the mode.
         discard_files(&rn(), r.path(), &s(&["s.sh"])).unwrap();
         assert!(!executable(&r, "s.sh"));
+    }
+
+    /// Regression pin: a CRLF file keeps its `\r\n` bytes through line staging, on any
+    /// platform and whatever the machine's `core.autocrlf` is.
+    #[test]
+    fn lines_patch_keeps_crlf_bytes() {
+        use crate::patch::{lines_patch, split_file_patch, Direction};
+        let r = TestRepo::new(); // testutil sets core.autocrlf=false
+        r.write_bytes("a.txt", b"one\r\ntwo\r\nthree\r\n");
+        r.git(&["add", "a.txt"]);
+        r.git(&["commit", "-q", "-m", "base"]);
+        r.write_bytes("a.txt", b"one\r\nTWO\r\nthree\r\n");
+
+        // The hunk is [" one", "-two", "+TWO", " three"]; select the change (lines 1 and 2).
+        let fp = split_file_patch(&file_patch_bytes(&rn(), r.path(), "a.txt", false).unwrap()).unwrap();
+        let patch = lines_patch(&fp, 0, &[1, 2], Direction::Forward).unwrap();
+        let patch = String::from_utf8(patch).unwrap();
+        assert!(patch.contains("-two\r\n+TWO\r\n"), "{patch:?}");
+
+        act(&r, PatchAction::Stage, "a.txt", 0, Some(&[1, 2])).unwrap();
+        assert_eq!(index(&r, "a.txt"), b"one\r\nTWO\r\nthree\r\n");
+        assert_eq!(wt(&r, "a.txt"), b"one\r\nTWO\r\nthree\r\n");
     }
 
     #[test]
@@ -959,11 +985,8 @@ mod staging_tests {
         std::fs::create_dir_all(&hooks).unwrap();
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\necho 'pre-commit failed' >&2\nexit 1\n").unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\necho 'pre-commit failed' >&2\nexit 1\n").unwrap();
+        crate::testutil::make_executable(&hook);
         r.write(&[("f", "2\n")]);
         r.git(&["add", "f"]);
         let head = r.head();
@@ -984,11 +1007,8 @@ mod staging_tests {
         std::fs::create_dir_all(&hooks).unwrap();
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&hook, "#!/bin/sh\necho 'lint ok'\n").unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint ok'\n").unwrap();
+        crate::testutil::make_executable(&hook);
         r.write(&[("f", "2\n")]);
         let head = r.head();
         let (res, _) = commit_msg(&r, "nothing staged", false);
@@ -1046,9 +1066,8 @@ mod staging_tests {
         r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let hook = hooks.join("pre-commit");
         let write_hook = |body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             std::fs::write(&hook, body).unwrap();
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::make_executable(&hook);
         };
         write_hook("#!/bin/sh\necho 'lint ok'\n");
         r.write(&[("f", "2\n")]);
@@ -1129,12 +1148,13 @@ mod staging_tests {
         }
 
         /// `git add -p <path>`, answering `e` and replacing the edit buffer with `hunk`.
+        #[cfg(unix)] // runs a shell script as the editor
         fn add_p_edit(r: &TestRepo, path: &str, hunk: &str) {
             let want = r.path().join(".git/want.hunk");
             std::fs::write(&want, hunk).unwrap();
             let editor = r.path().join(".git/edit.sh");
             std::fs::write(&editor, format!("#!/bin/sh\ncat '{}' > \"$1\"\n", want.display())).unwrap();
-            std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            crate::testutil::make_executable(&editor);
             git_with(r, &["add", "-p", "--", path], &[("GIT_EDITOR", &editor.to_string_lossy())], b"e\n");
         }
 
@@ -1166,6 +1186,7 @@ mod staging_tests {
             std::fs::remove_file(r.path().join("f")).unwrap();
         }
 
+        #[cfg(unix)] // compares against `git add -p` driven by a shell-script editor
         #[test]
         fn add_p_line_on_new_file_matches_git() {
             let (ours, theirs) = twins(new_file_ita);
@@ -1179,8 +1200,7 @@ mod staging_tests {
             let (ours, theirs) = twins(|r| {
                 r.commit("base", &[("keep", "k\n")]);
                 r.write(&[("n", ABCD)]);
-                std::fs::set_permissions(r.path().join("n"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                    .unwrap();
+                crate::testutil::make_executable(&r.path().join("n"));
                 r.git(&["add", "-N", "n"]);
             });
             act(&ours, PatchAction::Stage, "n", 0, Some(&[1, 2])).unwrap();
@@ -1198,6 +1218,7 @@ mod staging_tests {
             assert_same_index(&ours, &theirs, "n");
         }
 
+        #[cfg(unix)] // compares against `git add -p` driven by a shell-script editor
         #[test]
         fn line_on_untracked_file_matches_git() {
             let untracked_new = |r: &TestRepo| {

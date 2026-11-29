@@ -244,8 +244,7 @@ mod tests {
         let script = script_dir.join("gitlane");
         let out = d.path().join("out");
         std::fs::write(&script, format!("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\n", out.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&script);
         let cmd = editor_command(&script, "message", Path::new("/m d/x"));
         let status = std::process::Command::new("sh")
             .args(["-c", &format!("{cmd} \"$@\""), "sh", "/f g"])

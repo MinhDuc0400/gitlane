@@ -4,8 +4,7 @@ use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult, ResetMode};
 use gitlane_core::runner::{CancelToken, GitError, GitRunner};
-use gitlane_core::testutil::TestRepo;
-use std::os::unix::fs::PermissionsExt;
+use gitlane_core::testutil::{make_executable, TestRepo};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,7 @@ fn sleeping_hook(r: &TestRepo, name: &str) {
     let hook = hooks.join(name);
     let marker = r.path().join("hook-ran");
     std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", marker.display())).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&hook);
     r.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
     // Not part of what is committed.
     std::fs::write(r.path().join(".git/info/exclude"), ".hooks\nhook-ran\n").unwrap();

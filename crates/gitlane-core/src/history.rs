@@ -744,7 +744,6 @@ mod tests {
 
     #[test]
     fn cherry_pick_hook_is_cancellable() {
-        use std::os::unix::fs::PermissionsExt;
         let r = TestRepo::new();
         r.commit("base", &[("f", "1\n")]);
         r.git(&["checkout", "-q", "-b", "dev"]);
@@ -752,7 +751,7 @@ mod tests {
         r.git(&["checkout", "-q", "main"]);
         let hook = r.path().join(".git/hooks/post-commit");
         std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&hook);
 
         let cancel = CancelToken::new();
         let c = cancel.clone();

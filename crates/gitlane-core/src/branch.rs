@@ -283,11 +283,10 @@ mod tests {
 
     /// Runs `op` with a post-checkout hook that sleeps 30 s and cancels it after 300 ms.
     fn run_cancelled_with_slow_hook(r: &TestRepo, op: Op) -> (Result<crate::ops::OpResult, GitError>, std::time::Duration) {
-        use std::os::unix::fs::PermissionsExt;
         let hook = r.path().join(".git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&hook);
         let cancel = CancelToken::new();
         let c = cancel.clone();
         let canceller = std::thread::spawn(move || {

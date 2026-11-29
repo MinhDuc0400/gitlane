@@ -604,8 +604,7 @@ pub fn perf_diff_target() -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitlane_core::testutil::TestRepo;
-    use std::os::unix::fs::PermissionsExt;
+    use gitlane_core::testutil::{make_executable, TestRepo};
     use std::time::Duration;
 
     fn test_runner() -> GitRunner {
@@ -691,7 +690,7 @@ mod tests {
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("pre-commit");
         std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&hook);
         repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let root = std::fs::canonicalize(repo.path()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -730,7 +729,7 @@ mod tests {
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("post-commit");
         std::fs::write(&hook, "#!/bin/sh\necho hook-start\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&hook);
         repo.git(&["config", "core.hooksPath", &hooks.to_string_lossy()]);
         let root = std::fs::canonicalize(repo.path()).unwrap();
         let dir = tempfile::tempdir().unwrap();

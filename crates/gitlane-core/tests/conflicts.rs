@@ -419,6 +419,7 @@ fn take_side_modified_vs_deleted_submodule() {
 }
 
 /// Both sides retarget `link`; ours points outside the repo at `victim`.
+#[cfg(unix)]
 fn symlink_conflict(victim: &std::path::Path) -> TestRepo {
     use std::os::unix::fs::symlink;
     let r = TestRepo::new();
@@ -438,6 +439,7 @@ fn symlink_conflict(victim: &std::path::Path) -> TestRepo {
     r
 }
 
+#[cfg(unix)] // creating symlinks needs privileges on Windows
 #[test]
 fn symlink_conflict_is_pick_a_side_and_never_written_through() {
     use gitlane_core::conflicts::{conflict_doc, write_resolution, SYMLINK};

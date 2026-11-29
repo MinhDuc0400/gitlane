@@ -127,8 +127,6 @@ pub fn find_git_in(env: &Env, preferred: &[&Path]) -> Result<GitBinary, GitBinEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn windows_git_dirs_reads_program_files() {
@@ -174,10 +172,7 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         let fake = b.path().join(git_exe_name());
         std::fs::write(&fake, "").unwrap();
-        #[cfg(unix)]
-        {
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::testutil::make_executable(&fake);
         let joined = std::env::join_paths([a.path(), b.path()]).unwrap();
         let env = env_with_path(&joined.to_string_lossy());
         assert!(is_executable(&fake));
@@ -186,10 +181,11 @@ mod tests {
         assert!(!matches!(find_git_in(&env, &[]), Err(GitBinError::NotFound)));
     }
 
+    #[cfg(unix)]
     fn stub_git(dir: &Path, version_line: &str) -> PathBuf {
         let p = dir.join("git");
         std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\necho '{version_line}'\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&p);
         // Absorb macOS's slow first-exec scan of fresh executables.
         assert!(std::process::Command::new(&p).arg("__warm").status().unwrap().success());
         p
@@ -209,6 +205,7 @@ mod tests {
         assert_eq!(parse_git_version("nope"), None);
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn find_git_prefers_path_order_and_rejects_old() {
         let old = tempfile::tempdir().unwrap();
@@ -231,6 +228,7 @@ mod tests {
         assert_eq!(g.version, (2, 45, 1));
     }
 
+    #[cfg(unix)] // runs a shell script as the fake git
     #[test]
     fn preferred_location_wins_over_path() {
         let pref = tempfile::tempdir().unwrap();

@@ -507,7 +507,7 @@ mod tests {
     #[test]
     #[ignore]
     fn team_repo_side_panel() {
-        let home = std::env::var("HOME").unwrap();
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap();
         let root = Path::new(&home).join("code/team-repo");
         let t = std::time::Instant::now();
         let p = side_panel(&runner(), &root);

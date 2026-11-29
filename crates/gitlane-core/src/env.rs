@@ -261,12 +261,11 @@ mod env_key_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fake_shell(dir: &Path, body: &str) -> std::path::PathBuf {
         let p = dir.join("fakesh");
         std::fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = __warm ] && exit 0\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::make_executable(&p);
         // macOS scans a fresh executable on its first exec (slow, queued
         // system-wide); do it now so timing assertions measure only capture.
         let st = Command::new(&p).arg("__warm").status().unwrap();
