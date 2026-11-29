@@ -15,7 +15,7 @@ Gitlane is a personal Git GUI for macOS (Apple Silicon and Intel) and Windows 10
 - Windows 10 (1809 or later) or Windows 11, 64-bit (x64). The app is built on your own PC; there is no ARM64 build.
 - Git for Windows (`winget install --id Git.Git -e`)
 - Rust, installed with rustup (`winget install --id Rustlang.Rustup -e`, or https://rustup.rs)
-- Node 22 (`winget install --id OpenJS.NodeJS.LTS -e`)
+- Node 22 or later (`winget install --id OpenJS.NodeJS.LTS -e` installs the current LTS)
 - pnpm 9.15.9 (the install script enables it through Corepack when available)
 - Visual Studio Build Tools with the **Desktop development with C++** workload (`winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`)
 
@@ -38,12 +38,12 @@ To remove it: `rm -rf /Applications/Gitlane.app`. Gitlane keeps its own data (th
 From a clone of this repository, in PowerShell:
 
 ```powershell
-scripts\install.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-The script checks the requirements, installs the locked JavaScript dependencies, builds the NSIS installer in release mode, and runs it. Gitlane is installed for the current user (no administrator rights needed). The script does not change your `PATH` or your PowerShell profile; if a tool is not found right after you installed it, open a new terminal. To only check the requirements, run `scripts\install.ps1 -CheckOnly`. If PowerShell refuses to run the script, start it with `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
+The script checks the requirements, installs the locked JavaScript dependencies, builds the NSIS installer in release mode, and runs it. Gitlane is installed for the current user (no administrator rights needed). The script does not change your `PATH` or your PowerShell profile; if a tool is not found right after you installed it, open a new terminal. Windows client editions default to the Restricted execution policy, which refuses to run scripts, so the command above bypasses it for this one run. To only check the requirements, add `-CheckOnly` after the script name.
 
-The first time you run the app, Windows SmartScreen may show "Windows protected your PC": it is built locally and is not signed. Choose **More info**, then **Run anyway**.
+The first time you run the app, Windows SmartScreen may show "Windows protected your PC" (the app is not signed). If it does, choose **More info**, then **Run anyway**.
 
 To remove it: Windows **Settings**, **Apps**, **Installed apps**, Gitlane, **Uninstall**. Gitlane keeps its own data (the list of open tabs and view state) in the app's data folder; deleting that folder resets it. No repository is changed by uninstalling.
 
