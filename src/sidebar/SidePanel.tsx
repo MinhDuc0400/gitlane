@@ -365,7 +365,7 @@ export function SidePanel({
               0,
               tree(
                 groupBranches(branches.map((b) => b.name.slice(name.length + 1))),
-                (path) => folderKey("remote", `${name}/${path}`),
+                (path) => folderKey("remote", `${name}\u0000${path}`),
                 (full, leafName) => {
                   const b = remoteByName.get(`${name}/${full}`)!;
                   return (
