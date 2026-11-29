@@ -12,6 +12,15 @@ pub enum Stop {
     Force,
 }
 
+/// Exit code a Windows job termination gives its processes: `STATUS_CONTROL_C_EXIT`.
+///
+/// It must not be a code git can exit with. `GitRunner` treats a code listed in
+/// `RunOptions::ok_codes` (e.g. `1`) as success and checks that before "cancelled", so
+/// terminating with `1` would make a cancelled run look like a successful one. As an `i32`
+/// this is negative, outside git's 0..=255. Unix needs nothing like it: a signal kill has no
+/// exit code.
+pub const TERMINATE_EXIT_CODE: u32 = 0xC000_013A;
+
 /// Prepare `cmd` so the child runs detached from our terminal or console and can be
 /// stopped as a group: a new session and process group on Unix, a new process group
 /// without a console window on Windows.
@@ -156,7 +165,7 @@ mod windows_job {
             // SAFETY: the handle is valid for the life of `self`. An error (the job has no
             // processes left) is deliberately ignored.
             unsafe {
-                TerminateJobObject(self.0, 1);
+                TerminateJobObject(self.0, super::TERMINATE_EXIT_CODE);
             }
         }
     }
@@ -190,6 +199,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn terminate_exit_code_is_not_a_plausible_git_exit_code() {
+        // Git exits with 0..=255. Callers list some of those in `RunOptions::ok_codes` (all
+        // of them just `1` today), and the runner checks "ok" before "cancelled", so a
+        // terminated child must never look like one of them.
+        let code = TERMINATE_EXIT_CODE as i32; // what `ExitStatus::code()` reports on Windows
+        assert!(!(0..=255).contains(&code), "{code}");
     }
 
     #[cfg(unix)]
