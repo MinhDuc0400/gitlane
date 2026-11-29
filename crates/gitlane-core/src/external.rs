@@ -8,6 +8,41 @@ fn lossy(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// `s` with every `/` turned into `\`. The UI joins a repository root and a repo-relative
+/// path with `/`, which leaves `C:\Users\x\repo/src/a.txt`; Explorer's `/select,` only works
+/// with backslashes.
+pub fn windows_path(s: &str) -> String {
+    s.replace('/', "\\")
+}
+
+/// `target` as a string in the platform's own separators: backslashes only on Windows.
+fn native_path(target: &Path) -> String {
+    if cfg!(windows) {
+        windows_path(&lossy(target))
+    } else {
+        lossy(target)
+    }
+}
+
+/// Explorer's argument selecting `path`: `/select,"<path>"`. The quotes are part of the
+/// argument and must reach Explorer unchanged (the caller passes it as a raw argument): Explorer
+/// splits on commas, so a path containing one only works inside them, and Rust's own quoting of
+/// an argument with spaces would wrap the whole `/select,...` instead.
+pub fn select_arg(path: &str) -> String {
+    format!("/select,\"{path}\"")
+}
+
+/// A program shipped in `%SystemRoot%` (`rel` below it, e.g. `explorer.exe` or
+/// `System32\notepad.exe`), so it never depends on `PATH`; the bare name `bare` when
+/// `SystemRoot` is unset or empty. `SystemRoot` is looked up ignoring case (Windows
+/// environment variables are case-insensitive).
+fn system_program(env: &Env, rel: &str, bare: &str) -> String {
+    env.iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("SystemRoot") && !v.is_empty())
+        .map(|(_, root)| format!("{}\\{rel}", root.trim_end_matches(['\\', '/'])))
+        .unwrap_or_else(|| bare.to_string())
+}
+
 /// Whether `meta` describes something we can run: an executable file on Unix, any file on
 /// Windows (where the extension decides).
 fn is_executable(meta: &std::fs::Metadata) -> bool {
@@ -38,11 +73,12 @@ fn code_on_path(env: &Env) -> Option<String> {
 
 /// Command line that opens `target` in an editor: `$GITLANE_EDITOR` (one program path, no
 /// argument splitting), else `code` on `PATH`, else a plain editor: `open` on macOS, Notepad
-/// for files and Explorer for folders on Windows. The Windows fallback is deliberately not
+/// for files and Explorer for folders on Windows (both from `%SystemRoot%`, not `PATH`; the
+/// target uses backslashes there). The Windows fallback is deliberately not
 /// `explorer <file>`: that runs the file's shell association, so "open in editor" on a
 /// `.bat`, `.cmd`, `.exe`, `.vbs` or `.js` file from an untrusted repo would execute it.
 pub fn editor_argv(env: &Env, target: &Path) -> Vec<String> {
-    let target_s = lossy(target);
+    let target_s = native_path(target);
     if let Some(editor) = env.get("GITLANE_EDITOR").filter(|e| !e.is_empty()) {
         return vec![editor.clone(), target_s];
     }
@@ -50,19 +86,31 @@ pub fn editor_argv(env: &Env, target: &Path) -> Vec<String> {
         return vec![code, target_s];
     }
     match (cfg!(windows), target.is_dir()) {
-        (true, true) => vec!["explorer".into(), target_s],
-        (true, false) => vec!["notepad.exe".into(), target_s],
+        (true, true) => vec![system_program(env, "explorer.exe", "explorer"), target_s],
+        (true, false) => vec![system_program(env, r"System32\notepad.exe", "notepad.exe"), target_s],
         (false, true) => vec!["open".into(), target_s],
         (false, false) => vec!["open".into(), "-t".into(), target_s],
     }
 }
 
-/// Command line that shows `target` selected in Finder (Explorer on Windows).
+/// Command line that shows `target` selected in Finder (`open -R`). Windows does not use it:
+/// [`reveal`] starts Explorer with a raw `/select,` argument instead.
 pub fn reveal_argv(target: &Path) -> Vec<String> {
-    if cfg!(windows) {
-        vec!["explorer".into(), format!("/select,{}", lossy(target))]
-    } else {
-        vec!["open".into(), "-R".into(), lossy(target)]
+    vec!["open".into(), "-R".into(), lossy(target)]
+}
+
+/// Shows `target` selected in Finder, or in Explorer on Windows.
+pub fn reveal(target: &Path, env: &Env) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(system_program(env, "explorer.exe", "explorer"));
+        cmd.raw_arg(select_arg(&native_path(target)));
+        start_detached(cmd, env)
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_detached(&reveal_argv(target), env)
     }
 }
 
@@ -73,7 +121,12 @@ pub fn spawn_detached(argv: &[String], env: &Env) -> std::io::Result<()> {
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command"))?;
     let mut cmd = Command::new(program);
-    cmd.args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args);
+    start_detached(cmd, env)
+}
+
+fn start_detached(mut cmd: Command, env: &Env) -> std::io::Result<()> {
+    cmd.env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     crate::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
@@ -98,9 +151,58 @@ mod tests {
         let env = env_with(&[("PATH", d.path().to_str().unwrap())]);
         let file = d.path().join("f.bat");
         std::fs::write(&file, "x").unwrap();
+        // No SystemRoot in this env: the bare names.
         assert_eq!(editor_argv(&env, &file)[0], "notepad.exe");
         assert_eq!(editor_argv(&env, d.path())[0], "explorer");
-        assert_eq!(reveal_argv(Path::new(r"C:\a\b.txt")), vec!["explorer", r"/select,C:\a\b.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_argv_uses_backslashes_and_system_root() {
+        let env = env_with(&[("SystemRoot", r"C:\Windows"), ("PATH", "")]);
+        // A mixed-separator path as the UI builds it; the folder case needs it to exist.
+        let d = tempfile::tempdir().unwrap();
+        let mixed = format!("{}/sub", d.path().display());
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        let argv = editor_argv(&env, Path::new(&mixed));
+        assert_eq!(argv[0], r"C:\Windows\explorer.exe");
+        assert!(!argv[1].contains('/'), "{}", argv[1]);
+        let file = d.path().join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(editor_argv(&env, &file)[0], r"C:\Windows\System32\notepad.exe");
+    }
+
+    #[test]
+    fn windows_path_turns_slashes_into_backslashes() {
+        assert_eq!(windows_path(r"C:\Users\x\repo/src/a.txt"), r"C:\Users\x\repo\src\a.txt");
+        assert_eq!(windows_path(r"C:\a\b"), r"C:\a\b");
+        assert_eq!(windows_path(""), "");
+    }
+
+    #[test]
+    fn select_arg_quotes_the_whole_path() {
+        assert_eq!(select_arg(r"C:\r\sub\a.txt"), "/select,\"C:\\r\\sub\\a.txt\"");
+        // Spaces and a comma stay inside the quotes, so Explorer does not split on the comma.
+        assert_eq!(
+            select_arg(r"C:\My Repo, v2\src dir\a b.txt"),
+            "/select,\"C:\\My Repo, v2\\src dir\\a b.txt\""
+        );
+    }
+
+    #[test]
+    fn system_program_prefers_system_root_and_falls_back_to_the_bare_name() {
+        let with = env_with(&[("SystemRoot", r"C:\Windows")]);
+        assert_eq!(system_program(&with, "explorer.exe", "explorer"), r"C:\Windows\explorer.exe");
+        assert_eq!(
+            system_program(&with, r"System32\notepad.exe", "notepad.exe"),
+            r"C:\Windows\System32\notepad.exe"
+        );
+        // Another spelling of the name, a trailing separator.
+        let upper = env_with(&[("SYSTEMROOT", r"D:\WINNT\")]);
+        assert_eq!(system_program(&upper, "explorer.exe", "explorer"), r"D:\WINNT\explorer.exe");
+        // Unset or empty: the bare name.
+        assert_eq!(system_program(&env_with(&[]), "explorer.exe", "explorer"), "explorer");
+        assert_eq!(system_program(&env_with(&[("SystemRoot", "")]), "explorer.exe", "explorer"), "explorer");
     }
 
     #[cfg(unix)]

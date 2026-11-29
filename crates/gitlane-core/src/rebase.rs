@@ -710,11 +710,12 @@ fn preflight(
 /// What git prints (and exits 0) when the autostash it re-applies after a rebase conflicts.
 const AUTOSTASH_CONFLICT_GIT: &str = "Applying autostash resulted in conflicts";
 
-/// Whether the autostash conflicted: only with an autostash, and either git said so or the
-/// stash list grew (git drops the autostash on a clean re-apply and keeps it on a conflict,
-/// whatever language or stream its message came in).
+/// Whether the autostash conflicted: git said so (its text counts on its own, which also covers
+/// an autostash from `merge.autoStash` / `rebase.autoStash` that we did not start), or we started
+/// the autostash and the stash list grew (git drops the autostash on a clean re-apply and keeps
+/// it on a conflict, whatever language or stream its message came in).
 fn autostash_conflicted(text_seen: bool, autostash: bool, stash_before: usize, stash_after: usize) -> bool {
-    autostash && (text_seen || stash_after > stash_before)
+    text_seen || (autostash && stash_after > stash_before)
 }
 
 /// How many entries `git stash list` shows; None when git can't say.
@@ -1374,10 +1375,13 @@ mod tests {
         assert!(!autostash_conflicted(false, true, 0, 0));
         assert!(!autostash_conflicted(false, true, 2, 2));
         assert!(!autostash_conflicted(false, true, 2, 1));
-        // No autostash: never a conflict, whatever the list or the text does.
+        // We started no autostash and git said nothing: not a conflict, whatever the list does.
         assert!(!autostash_conflicted(false, false, 0, 1));
-        assert!(!autostash_conflicted(true, false, 0, 1));
-        assert!(!autostash_conflicted(true, false, 0, 0));
+        assert!(!autostash_conflicted(false, false, 0, 0));
+        // Git's own message alone counts even when we did not start the autostash
+        // (`merge.autoStash` / `rebase.autoStash` in the user's config).
+        assert!(autostash_conflicted(true, false, 0, 1));
+        assert!(autostash_conflicted(true, false, 0, 0));
     }
 
     #[test]

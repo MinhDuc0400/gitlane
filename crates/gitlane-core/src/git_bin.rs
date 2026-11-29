@@ -93,9 +93,22 @@ fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
 }
 
-/// `/opt/homebrew/bin/git` if executable, else the first `git` on `env["PATH"]`.
+/// Fixed locations tried before `PATH`: Homebrew's git on macOS only. Elsewhere the list is
+/// empty: on Windows `/opt/homebrew/bin/git` would resolve to `<current drive>:\opt\homebrew\bin\git`,
+/// a directory any user can create, so it would be a binary-planting path.
+pub fn preferred_git_locations() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/opt/homebrew/bin/git")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The first executable of [`preferred_git_locations`], else the first `git` on `env["PATH"]`.
 pub fn find_git(env: &Env) -> Result<GitBinary, GitBinError> {
-    find_git_in(env, &[Path::new("/opt/homebrew/bin/git")])
+    let preferred = preferred_git_locations();
+    let refs: Vec<&Path> = preferred.iter().map(|p| p.as_path()).collect();
+    find_git_in(env, &refs)
 }
 
 /// Like [`find_git`] with an injectable list of preferred locations.
@@ -238,6 +251,16 @@ mod tests {
         let env = env_with_path(&other.path().display().to_string());
         let g = find_git_in(&env, &[Path::new("/nonexistent/git"), &pref_git]).unwrap();
         assert_eq!(g.path, pref_git);
+    }
+
+    #[test]
+    fn homebrew_git_is_preferred_on_macos_only() {
+        let locations = preferred_git_locations();
+        if cfg!(target_os = "macos") {
+            assert_eq!(locations, vec![PathBuf::from("/opt/homebrew/bin/git")]);
+        } else {
+            assert!(locations.is_empty(), "{locations:?}");
+        }
     }
 
     #[test]

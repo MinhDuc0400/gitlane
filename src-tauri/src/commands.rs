@@ -3,7 +3,7 @@ use crate::state::{apply_cli_once, apply_open, open_info, rekey, restore_failed,
 use gitlane_core::conflicts::{self, ConflictDoc, ConflictFile};
 use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
-use gitlane_core::external::{editor_argv, reveal_argv, spawn_detached};
+use gitlane_core::external::{editor_argv, reveal, spawn_detached};
 use gitlane_core::git_bin::find_git;
 use gitlane_core::history;
 use gitlane_core::ops::{self, Op, OpClass, OpResult, RestorePoint};
@@ -512,8 +512,7 @@ pub async fn open_in_editor(path: String) -> Result<(), String> {
 pub async fn reveal_in_finder(path: String) -> Result<(), String> {
     blocking(move || {
         let runner = runner()?;
-        let argv = reveal_argv(existing(&path)?);
-        spawn_detached(&argv, runner.env()).map_err(|e| format!("Could not start {}: {e}", argv[0]))
+        reveal(existing(&path)?, runner.env()).map_err(|e| format!("Could not reveal {path}: {e}"))
     })
     .await
 }

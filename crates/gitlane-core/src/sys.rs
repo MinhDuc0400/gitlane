@@ -1,5 +1,10 @@
 //! Process control that differs between Unix and Windows: isolating a child from the
 //! caller's terminal/console and stopping a child together with everything it spawned.
+//!
+//! Only a cancel ends a process tree, on both platforms. On Windows that is
+//! `TerminateJobObject` on the child's Job Object (there is no SIGTERM, so a cancel is always
+//! immediate and git gets no chance to remove its `.lock` files); the job has no
+//! kill-on-close limit, so a git that exits on its own never takes down what it started.
 
 use std::process::Command;
 
@@ -78,9 +83,11 @@ impl ProcessGroup {
     /// Take hold of a freshly spawned child that went through [`isolate`].
     ///
     /// Unix: the child is its own group leader, so its pid is the pgid. Windows: the child
-    /// is put into a new Job Object that kills its members when the last handle closes.
-    /// The assignment happens right after spawn; a grandchild started in that tiny window
-    /// would escape the job, which is accepted.
+    /// is put into a new Job Object. Only [`ProcessGroup::stop`] terminates its members;
+    /// closing the last handle does not, so a git that exits normally leaves what it started
+    /// (the browser Git Credential Manager opened, fsmonitor, credential and ssh daemons)
+    /// running, as on Unix. The assignment happens right after spawn; a grandchild started
+    /// in that tiny window would escape the job, which is accepted.
     pub fn adopt(child: &std::process::Child) -> std::io::Result<ProcessGroup> {
         #[cfg(unix)]
         {
@@ -120,9 +127,7 @@ mod windows_job {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
     };
 
     /// An owned Job Object handle.
@@ -143,17 +148,6 @@ mod windows_job {
                     return Err(std::io::Error::last_os_error());
                 }
                 let job = Job(handle);
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                if SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const std::ffi::c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                ) == 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
                 if AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -172,8 +166,8 @@ mod windows_job {
 
     impl Drop for Job {
         fn drop(&mut self) {
-            // SAFETY: closes the handle `Job` owns, exactly once. KILL_ON_JOB_CLOSE ends any
-            // member still running.
+            // SAFETY: closes the handle `Job` owns, exactly once. The job has no
+            // kill-on-close limit, so members still running carry on; only `terminate` ends them.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -244,6 +238,27 @@ mod tests {
             assert!(Instant::now() < deadline, "grandchild sleep {pid} survived");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_the_group_leaves_the_child_running() {
+        // A normal git exit drops the group while what git started (a browser opened by Git
+        // Credential Manager, fsmonitor, ssh) must keep running; only `stop` ends them.
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        isolate(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let group = ProcessGroup::adopt(&child).unwrap();
+        drop(group);
+        std::thread::sleep(Duration::from_millis(500));
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(still_running, "closing the job handle killed the child");
     }
 
     #[cfg(windows)]
