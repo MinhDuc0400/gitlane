@@ -4,10 +4,6 @@ import type { PlanCommit, RebaseAction, RebasePlan, TodoItem } from "../types";
 const FIRST_SQUASH = "The oldest kept commit can't be squashed or fixed up: there is no commit before it to combine with.";
 export const EMPTY_MSG = "A commit message can't be empty.";
 
-/** Every non-blank line is a `#` comment, which git drops: the message would end up empty. */
-export const onlyComments = (message: string) =>
-  message.split("\n").every((l) => l.trim() === "" || l.startsWith("#"));
-
 /** One editor row. Rows are listed newest first, like the graph. */
 export interface EditorRow {
   sha: string;
@@ -69,7 +65,7 @@ export function problem(rows: EditorRow[]): string | null {
   for (let i = 0; i < rows.length; i++) {
     if (!isHead(rows[i].action)) continue;
     const m = headMessage(rows, i);
-    if (m !== null && (m.trim() === "" || onlyComments(m))) return EMPTY_MSG;
+    if (m !== null && m.trim() === "") return EMPTY_MSG;
   }
   return null;
 }
