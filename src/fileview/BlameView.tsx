@@ -1,9 +1,10 @@
-import { useMemo, useRef } from "react";
+import { type CSSProperties, useMemo, useRef } from "react";
 import { Avatar } from "../components/Avatar";
 import { formatTime } from "../lib/formatTime";
 import { useVirtualRows } from "../lib/useVirtualRows";
 import type { BlameChunk } from "../types";
 import { shaHue } from "./blameHue";
+import { maxDisplayColumns } from "./blameLayout";
 import { useBlame } from "./useBlame";
 
 const ROW_HEIGHT = 20;
@@ -34,13 +35,16 @@ const gutterTitle = (c: BlameChunk) =>
 /**
  * Blame of one file: a row per line with a gutter (author, date and sha on the first line of each
  * commit's chunk, a coloured bar on the others) and the line's text. Rows are virtualised; lines
- * never wrap, and the whole table scrolls sideways with the gutter pinned at the left edge.
+ * never wrap, and the whole table scrolls sideways with the gutter pinned at the left edge (every row
+ * is as wide as the longest line, so the sticky gutter has room to stay pinned on short rows too).
  */
 export function BlameView({ root, path, rev, onShowCommit }: Props) {
   const { blame, loading, error } = useBlame(root, path, rev);
   const scrollRef = useRef<HTMLDivElement>(null);
   const count = blame?.lines.length ?? 0;
   const chunkOf = useMemo(() => (blame ? chunkOfLines(blame.chunks, blame.lines.length) : null), [blame]);
+  // Once per blame result: the table is as wide as its longest line, whichever rows are rendered.
+  const cols = useMemo(() => (blame ? maxDisplayColumns(blame.lines) : 0), [blame]);
   const { first, last, totalHeight } = useVirtualRows({ count, rowHeight: ROW_HEIGHT, overscan: OVERSCAN, scrollRef });
 
   let notice: string | null = null;
@@ -94,7 +98,7 @@ export function BlameView({ root, path, rev, onShowCommit }: Props) {
             {notice}
           </div>
         ) : (
-          <div className="bl-spacer" style={{ height: totalHeight }}>
+          <div className="bl-spacer" style={{ height: totalHeight, "--bl-cols": cols } as CSSProperties}>
             {rows}
           </div>
         )}

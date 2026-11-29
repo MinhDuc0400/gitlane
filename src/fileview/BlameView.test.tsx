@@ -7,6 +7,7 @@ vi.mock("../api", () => ({ fileBlame: vi.fn() }));
 
 import * as api from "../api";
 import { BlameView } from "./BlameView";
+import { maxDisplayColumns } from "./blameLayout";
 
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
 beforeEach(() => {
@@ -177,4 +178,21 @@ test("an error is shown as an alert", async () => {
   vi.mocked(api.fileBlame).mockRejectedValue("fatal: bad object");
   render(<BlameView root="/r" path="a.ts" rev={null} onShowCommit={vi.fn()} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("fatal: bad object");
+});
+
+test("the table is as wide as its longest line, whichever rows are rendered", async () => {
+  const lines = Array.from({ length: 1_000 }, (_, i) => `line ${i}`);
+  lines[5] = "x".repeat(300) + "\r";
+  const { container } = setup(blame([chunk(A, 1, 1_000)], lines));
+  await screen.findByText("line 0");
+  const spacer = container.querySelector<HTMLElement>(".bl-spacer")!;
+  expect(spacer.style.getPropertyValue("--bl-cols")).toBe(String(maxDisplayColumns(lines)));
+  expect(spacer.style.getPropertyValue("--bl-cols")).toBe("301");
+  // Scroll far below the long line: it is no longer rendered, the width must not change.
+  const scroll = container.querySelector<HTMLElement>(".bl-scroll")!;
+  scroll.scrollTop = 600 * 20;
+  fireEvent.scroll(scroll);
+  await screen.findByText("line 600");
+  expect(screen.queryByText("x".repeat(300))).toBeNull();
+  expect(container.querySelector<HTMLElement>(".bl-spacer")!.style.getPropertyValue("--bl-cols")).toBe("301");
 });

@@ -1606,6 +1606,7 @@ test("Blame at this commit switches the view to blame with the row's path and co
   const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
   act(() => items.find((i) => i.label === "Blame at this commit")!.action!());
   expect(await screen.findByText("This file is empty.")).toBeInTheDocument();
+  expect(api.fileBlame).toHaveBeenCalledWith("/r", "src/a.ts", "2".repeat(40));
   expect(screen.getByText(/2222222/)).toBeInTheDocument();
 });
 

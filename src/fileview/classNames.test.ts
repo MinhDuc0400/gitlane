@@ -40,9 +40,8 @@ export function splitApp(app: string): { section: string; rest: string } {
 }
 
 export function collisions(names: string[], files: Record<string, string>): string[] {
-  const { section, rest } = splitApp(files["src/App.css"]);
+  const { rest } = splitApp(files["src/App.css"]);
   const others = [rest, ...Object.entries(files).filter(([f]) => f !== "src/App.css").map(([, css]) => css)].join("\n");
-  void section;
   return names.filter((c) => isStyled(others, c));
 }
 
