@@ -1,8 +1,9 @@
-//! Per-file history (`git log --follow`) and, later, blame.
+//! Per-file history (`git log --follow`) and blame.
 
 use crate::runner::{Access, GitError, GitRunner, RunOptions};
 use crate::wip::{check_repo_path, plain_error};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 // ---------------------------------------------------------------------------------------------
@@ -165,6 +166,243 @@ fn parse_log(bytes: &[u8]) -> Vec<FileCommit> {
         });
     }
     commits
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blame
+// ---------------------------------------------------------------------------------------------
+
+/// Largest file (bytes) that is blamed.
+pub const BLAME_MAX_BYTES: usize = 5 * 1024 * 1024;
+/// Largest file (lines) that is blamed.
+pub const BLAME_MAX_LINES: usize = 50_000;
+
+/// Consecutive final lines `start..start + count` (1-based) from one commit and consecutive
+/// original lines.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct BlameChunk {
+    /// 40 zeros for lines that are not committed yet.
+    pub sha: String,
+    pub start: u32,
+    pub count: u32,
+    pub author: String,
+    /// Author time, seconds since the epoch.
+    pub time: i64,
+    pub summary: String,
+    /// The file's name in that commit.
+    pub path: String,
+    /// Git marks the commit as a boundary (the root of the walk, e.g. the first commit).
+    pub boundary: bool,
+    pub uncommitted: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Blame {
+    pub chunks: Vec<BlameChunk>,
+    /// The file's lines at the blamed state, lossily decoded, without the final `\n` (a `\r` stays).
+    pub lines: Vec<String>,
+    /// Over [`BLAME_MAX_BYTES`] or [`BLAME_MAX_LINES`]; `chunks` and `lines` are empty.
+    pub too_large: bool,
+    /// The content has a NUL byte; `chunks` and `lines` are empty.
+    pub binary: bool,
+}
+
+impl Blame {
+    fn empty(too_large: bool, binary: bool) -> Blame {
+        Blame { chunks: Vec::new(), lines: Vec::new(), too_large, binary }
+    }
+}
+
+/// Blames `path` in the working copy (`rev` None: staged and unstaged edits show as not
+/// committed) or at the full commit id `rev`.
+pub fn blame(runner: &GitRunner, root: &Path, path: &str, rev: Option<&str>) -> Result<Blame, GitError> {
+    blame_capped(runner, root, path, rev, BLAME_MAX_BYTES, BLAME_MAX_LINES)
+}
+
+fn blame_capped(
+    runner: &GitRunner,
+    root: &Path,
+    path: &str,
+    rev: Option<&str>,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<Blame, GitError> {
+    check_repo_path(path)?;
+    if path.is_empty() {
+        return Err(plain_error("Path is outside the repository: "));
+    }
+    let rev = match rev {
+        Some(r) if is_full_sha(r) => Some(r.to_ascii_lowercase()),
+        Some(r) => return Err(plain_error(format!("{r:?} is not a commit id"))),
+        None => None,
+    };
+    let missing = || match &rev {
+        Some(_) => plain_error(format!("{path} does not exist at that commit.")),
+        None => plain_error(format!("{path} does not exist in the working copy.")),
+    };
+    // The content is read first (bounded by the byte cap) to refuse a huge, binary or very long
+    // file before git emits a header block for every line.
+    let content = match &rev {
+        Some(rev) => {
+            let Some((oid, size)) = blob_at(runner, root, rev, path)? else {
+                return Err(missing());
+            };
+            if size > max_bytes {
+                return Ok(Blame::empty(true, false));
+            }
+            runner.run(root, &["cat-file", "blob", &oid], Access::Read)?.stdout
+        }
+        None => {
+            if !has_head(runner, root)? {
+                return Err(plain_error("Nothing is committed yet, so there is nothing to blame."));
+            }
+            let file = root.join(path);
+            let meta = std::fs::metadata(&file).map_err(|_| missing())?;
+            if !meta.is_file() {
+                return Err(missing());
+            }
+            if meta.len() > max_bytes as u64 {
+                return Ok(Blame::empty(true, false));
+            }
+            std::fs::read(&file).map_err(|_| missing())?
+        }
+    };
+    if content.len() > max_bytes {
+        return Ok(Blame::empty(true, false));
+    }
+    if content.contains(&0) {
+        return Ok(Blame::empty(false, true));
+    }
+    if count_lines(&content) > max_lines {
+        return Ok(Blame::empty(true, false));
+    }
+    let mut args = vec!["--literal-pathspecs", "blame", "--porcelain"];
+    if let Some(rev) = &rev {
+        args.push(rev);
+    }
+    args.extend(["--", path]);
+    let out = match runner.run(root, &args, Access::Read) {
+        Ok(o) => o,
+        // An untracked file exists on disk but git has nothing to blame.
+        Err(GitError::Failed { stderr, .. }) if stderr.contains("no such path") => return Err(missing()),
+        Err(e) => return Err(e),
+    };
+    let (chunks, lines) = parse_blame(&out.stdout);
+    Ok(Blame { chunks, lines, too_large: false, binary: false })
+}
+
+/// The blob id and size of `path` at `rev`, or `None` when the path is absent or not a blob.
+fn blob_at(runner: &GitRunner, root: &Path, rev: &str, path: &str) -> Result<Option<(String, usize)>, GitError> {
+    let out = runner.run(root, &["--literal-pathspecs", "ls-tree", "-l", "-z", rev, "--", path], Access::Read)?;
+    for rec in out.stdout.split(|&b| b == 0) {
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        if &rec[tab + 1..] != path.as_bytes() {
+            continue;
+        }
+        let head = String::from_utf8_lossy(&rec[..tab]).into_owned();
+        let mut f = head.split_whitespace();
+        let (_mode, kind, oid, size) = (f.next(), f.next(), f.next(), f.next());
+        if let (Some("blob"), Some(oid), Some(size)) = (kind, oid, size) {
+            return Ok(Some((oid.to_string(), size.parse().unwrap_or(usize::MAX))));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// Lines in `bytes`; a last line without a terminator counts.
+fn count_lines(bytes: &[u8]) -> usize {
+    let n = bytes.iter().filter(|&&b| b == b'\n').count();
+    n + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
+}
+
+/// What the first appearance of a commit in `--porcelain` output tells.
+struct CommitInfo {
+    author: String,
+    time: i64,
+    summary: String,
+    path: String,
+    boundary: bool,
+}
+
+fn is_object_id(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses `git blame --porcelain`: per line a header `<sha> <orig> <final> [<group size>]`, then
+/// (only the first time the sha appears in the output) `author`, `author-time`, `summary`,
+/// `boundary`, `filename`, ... lines, then the content as `\t<text>`. Lines of one group have no
+/// metadata and no group size; the metadata is cached by sha. Consecutive lines of the same
+/// commit with consecutive original lines become one chunk.
+fn parse_blame(bytes: &[u8]) -> (Vec<BlameChunk>, Vec<String>) {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let mut commits: HashMap<String, CommitInfo> = HashMap::new();
+    let mut chunks: Vec<BlameChunk> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    // The original line of the last row of the last chunk.
+    let mut last_orig = 0u32;
+    let mut it = bytes.split(|&b| b == b'\n');
+    while let Some(head) = it.next() {
+        let head = String::from_utf8_lossy(head);
+        let mut f = head.split(' ');
+        let (Some(sha), Some(orig), Some(fin)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let (Ok(orig), Ok(fin)) = (orig.parse::<u32>(), fin.parse::<u32>()) else {
+            continue;
+        };
+        if !is_object_id(sha) {
+            continue;
+        }
+        let mut info = CommitInfo { author: String::new(), time: 0, summary: String::new(), path: String::new(), boundary: false };
+        let mut content = None;
+        for l in it.by_ref() {
+            if let Some(c) = l.strip_prefix(b"\t") {
+                content = Some(c);
+                break;
+            }
+            let (key, value) = match l.iter().position(|&b| b == b' ') {
+                Some(i) => (&l[..i], &l[i + 1..]),
+                None => (l, &l[l.len()..]),
+            };
+            match key {
+                b"author" => info.author = text(value),
+                b"author-time" => info.time = text(value).parse().unwrap_or(0),
+                b"summary" => info.summary = text(value),
+                b"filename" => info.path = text(value),
+                b"boundary" => info.boundary = true,
+                _ => {}
+            }
+        }
+        let Some(content) = content else {
+            break;
+        };
+        commits.entry(sha.to_string()).or_insert(info);
+        lines.push(text(content));
+        if let Some(c) = chunks.last_mut() {
+            if c.sha == sha && orig == last_orig + 1 && fin == c.start + c.count {
+                c.count += 1;
+                last_orig = orig;
+                continue;
+            }
+        }
+        let info = &commits[sha];
+        chunks.push(BlameChunk {
+            sha: sha.to_string(),
+            start: fin,
+            count: 1,
+            author: info.author.clone(),
+            time: info.time,
+            summary: info.summary.clone(),
+            path: info.path.clone(),
+            boundary: info.boundary,
+            uncommitted: sha.bytes().all(|b| b == b'0'),
+        });
+        last_orig = orig;
+    }
+    (chunks, lines)
 }
 
 #[cfg(test)]
@@ -454,5 +692,303 @@ mod tests {
         assert!(file_history(&run, r.path(), "a.txt", Some(&"a".repeat(40)), 0).is_err());
         let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
         let _ = file_history(&run, r.path(), "a.txt", Some(tree.trim()), 0);
+    }
+
+    // ----- blame -----
+
+    fn bl(r: &TestRepo, path: &str, rev: Option<&str>) -> Blame {
+        blame(&runner(), r.path(), path, rev).unwrap()
+    }
+
+    fn spans(b: &Blame) -> Vec<(u32, u32, &str)> {
+        b.chunks.iter().map(|c| (c.start, c.count, c.summary.as_str())).collect()
+    }
+
+    const ZEROS: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn blame_attributes_lines_to_their_commits() {
+        let r = TestRepo::new();
+        let one = r.commit_at("first commit", &[("f.txt", "a\nb\nc\n")], 1000);
+        let two = r.commit_at("second", &[("f.txt", "a\nB\nc\nd\n")], 2000);
+        let b = bl(&r, "f.txt", Some(&two));
+        assert!(!b.too_large && !b.binary);
+        assert_eq!(b.lines, ["a", "B", "c", "d"]);
+        assert_eq!(spans(&b), [(1, 1, "first commit"), (2, 1, "second"), (3, 1, "first commit"), (4, 1, "second")]);
+        let shas: Vec<&str> = b.chunks.iter().map(|c| c.sha.as_str()).collect();
+        assert_eq!(shas, [one.as_str(), two.as_str(), one.as_str(), two.as_str()]);
+        assert_eq!((b.chunks[0].author.as_str(), b.chunks[0].time, b.chunks[1].time), ("Test User", 1000, 2000));
+        assert!(b.chunks.iter().all(|c| !c.uncommitted && c.path == "f.txt"));
+        // The working copy, clean, blames the same.
+        assert_eq!(bl(&r, "f.txt", None), b);
+    }
+
+    #[test]
+    fn blame_groups_consecutive_lines_and_keeps_metadata_for_later_groups() {
+        let r = TestRepo::new();
+        r.commit_at("base", &[("g.txt", "a\nB\nc\nd\ne\nf\n")], 3000);
+        r.commit_at("edit", &[("g.txt", "a\nB\nc\nZ\nZ2\nf\n")], 4000);
+        let b = bl(&r, "g.txt", None);
+        assert_eq!(spans(&b), [(1, 3, "base"), (4, 2, "edit"), (6, 1, "base")]);
+        // The third chunk's commit showed its metadata only in the first group.
+        assert_eq!(b.chunks[2].author, "Test User");
+        assert_eq!(b.chunks[2].time, 3000);
+        assert_eq!(b.chunks[2].path, "g.txt");
+    }
+
+    #[test]
+    fn blame_marks_unstaged_and_staged_edits_as_uncommitted() {
+        let r = TestRepo::new();
+        r.commit_at("base", &[("f.txt", "a\nb\nc\n")], 1000);
+        let head = r.head();
+        // Unstaged edit.
+        r.write(&[("f.txt", "a\nX\nc\n")]);
+        let b = bl(&r, "f.txt", None);
+        assert_eq!(b.lines, ["a", "X", "c"]);
+        assert_eq!(spans(&b), [(1, 1, "base"), (2, 1, "Version of f.txt from f.txt"), (3, 1, "base")]);
+        assert!(b.chunks[1].uncommitted && b.chunks[1].sha == ZEROS);
+        assert_eq!(b.chunks[1].author, "Not Committed Yet");
+        assert!(!b.chunks[0].uncommitted && !b.chunks[2].uncommitted);
+        // The same edit staged: still not committed. Two adjacent edited lines form one chunk.
+        r.write(&[("f.txt", "a\nX\nY\n")]);
+        r.git(&["add", "f.txt"]);
+        let staged = bl(&r, "f.txt", None);
+        assert_eq!(staged.lines, ["a", "X", "Y"]);
+        assert_eq!(staged.chunks.len(), 2);
+        assert_eq!((staged.chunks[1].start, staged.chunks[1].count), (2, 2));
+        assert!(staged.chunks[1].uncommitted && staged.chunks[1].sha == ZEROS);
+        // A staged then edited-again file, and a file that was never committed.
+        r.write(&[("new.txt", "n1\nn2\n")]);
+        r.git(&["add", "new.txt"]);
+        let n = bl(&r, "new.txt", None);
+        assert_eq!(n.chunks.len(), 1);
+        assert_eq!((n.chunks[0].start, n.chunks[0].count, n.chunks[0].uncommitted), (1, 2, true));
+        // At HEAD nothing is uncommitted.
+        let at = bl(&r, "f.txt", Some(&head));
+        assert_eq!(at.lines, ["a", "b", "c"]);
+        assert!(at.chunks.iter().all(|c| !c.uncommitted && c.sha != ZEROS));
+    }
+
+    #[test]
+    fn blame_follows_a_rename_and_reports_the_old_name() {
+        let r = TestRepo::new();
+        let add = r.commit_at("add", &[("old.txt", "one\ntwo\nthree\nfour\n")], 1000);
+        r.git(&["mv", "old.txt", "new.txt"]);
+        r.git(&["commit", "-m", "rename"]);
+        let edit = r.commit_at("edit", &[("new.txt", "one\ntwo\nthree\nFOUR\n")], 3000);
+        let b = bl(&r, "new.txt", None);
+        assert_eq!(spans(&b), [(1, 3, "add"), (4, 1, "edit")]);
+        assert_eq!(b.chunks[0].sha, add);
+        assert_eq!(b.chunks[0].path, "old.txt");
+        assert_eq!(b.chunks[1].sha, edit);
+        assert_eq!(b.chunks[1].path, "new.txt");
+        // The commit that only renamed owns no line; the rename commit's own view blames the same.
+        let rename_sha = r.git(&["rev-parse", "HEAD~1"]);
+        let at_rename = bl(&r, "new.txt", Some(rename_sha.trim()));
+        assert_eq!(spans(&at_rename), [(1, 4, "add")]);
+        assert_eq!(at_rename.chunks[0].path, "old.txt");
+    }
+
+    #[test]
+    fn blame_boundary_is_what_git_reports() {
+        let r = TestRepo::new();
+        let root = r.commit_at("root", &[("f.txt", "a\nb\n")], 1000);
+        r.commit_at("next", &[("f.txt", "a\nb\nc\n")], 2000);
+        let b = bl(&r, "f.txt", None);
+        assert_eq!(spans(&b), [(1, 2, "root"), (3, 1, "next")]);
+        assert_eq!(b.chunks[0].sha, root);
+        assert!(b.chunks[0].boundary);
+        assert!(!b.chunks[1].boundary);
+        // Uncommitted lines are never boundary.
+        r.write(&[("f.txt", "a\nb\nc\nd\n")]);
+        let w = bl(&r, "f.txt", None);
+        assert!(w.chunks[2].uncommitted && !w.chunks[2].boundary);
+    }
+
+    #[test]
+    fn blame_of_an_empty_file_is_empty() {
+        let r = TestRepo::new();
+        let sha = r.commit("empty", &[("e.txt", "")]);
+        for rev in [None, Some(sha.as_str())] {
+            let b = bl(&r, "e.txt", rev);
+            assert_eq!(b, Blame { chunks: vec![], lines: vec![], too_large: false, binary: false }, "{rev:?}");
+        }
+    }
+
+    #[test]
+    fn blame_last_line_without_a_newline() {
+        let r = TestRepo::new();
+        let sha = r.commit("nonl", &[("f.txt", "a\nb\nlast")]);
+        for rev in [None, Some(sha.as_str())] {
+            let b = bl(&r, "f.txt", rev);
+            assert_eq!(b.lines, ["a", "b", "last"], "{rev:?}");
+            assert_eq!(spans(&b), [(1, 3, "nonl")]);
+        }
+    }
+
+    #[test]
+    fn blame_keeps_the_carriage_return_of_crlf_lines() {
+        let r = TestRepo::new();
+        let sha = r.commit("crlf", &[("c.txt", "one\r\ntwo\r\nthree")]);
+        let b = bl(&r, "c.txt", Some(&sha));
+        assert_eq!(b.lines, ["one\r", "two\r", "three"]);
+        assert_eq!(spans(&b), [(1, 3, "crlf")]);
+    }
+
+    #[test]
+    fn blame_survives_invalid_utf8() {
+        let r = TestRepo::new();
+        r.write_bytes("b.txt", b"ok\n\xff\xfebad\nend\n");
+        r.git(&["add", "b.txt"]);
+        r.git(&["commit", "-m", "latin"]);
+        for rev in [None, Some(r.head())] {
+            let b = bl(&r, "b.txt", rev.as_deref());
+            assert!(!b.binary && !b.too_large);
+            assert_eq!(b.lines, ["ok", "\u{fffd}\u{fffd}bad", "end"]);
+            assert_eq!(spans(&b), [(1, 3, "latin")]);
+        }
+    }
+
+    #[test]
+    fn blame_of_a_binary_file_is_flagged() {
+        let r = TestRepo::new();
+        r.write_bytes("bin.dat", b"a\0b\nc\n");
+        r.git(&["add", "bin.dat"]);
+        r.git(&["commit", "-m", "bin"]);
+        for rev in [None, Some(r.head())] {
+            let b = bl(&r, "bin.dat", rev.as_deref());
+            assert_eq!(b, Blame { chunks: vec![], lines: vec![], too_large: false, binary: true }, "{rev:?}");
+        }
+    }
+
+    #[test]
+    fn blame_refuses_files_over_the_caps() {
+        assert_eq!((BLAME_MAX_BYTES, BLAME_MAX_LINES), (5 * 1024 * 1024, 50_000));
+        let r = TestRepo::new();
+        let sha = r.commit("lines", &[("four.txt", "1\n2\n3\n4\n"), ("no-eol.txt", "1\n2\n3\n4")]);
+        let run = runner();
+        let too_large = Blame { chunks: vec![], lines: vec![], too_large: true, binary: false };
+        for rev in [None, Some(sha.as_str())] {
+            // 4 lines against a cap of 3 (a last line without a newline counts too).
+            for f in ["four.txt", "no-eol.txt"] {
+                assert_eq!(blame_capped(&run, r.path(), f, rev, 1000, 3).unwrap(), too_large, "{f} {rev:?}");
+                let ok = blame_capped(&run, r.path(), f, rev, 1000, 4).unwrap();
+                assert_eq!(ok.lines.len(), 4, "{f} {rev:?}");
+            }
+            // 8 bytes against a cap of 7 bytes; the exact size passes.
+            assert_eq!(blame_capped(&run, r.path(), "four.txt", rev, 7, 100).unwrap(), too_large, "{rev:?}");
+            assert!(blame_capped(&run, r.path(), "four.txt", rev, 8, 100).unwrap().lines.len() == 4);
+        }
+    }
+
+    #[test]
+    fn blame_reports_a_missing_path_in_plain_words() {
+        let r = TestRepo::new();
+        let sha = r.commit("base", &[("a.txt", "1\n"), ("d/x.txt", "x\n")]);
+        let run = runner();
+        let at = |p: &str, rev: Option<&str>| blame(&run, r.path(), p, rev).unwrap_err();
+        for p in ["nope.txt", "d", "d/", "d/nope"] {
+            let e = at(p, Some(&sha));
+            assert!(matches!(e, GitError::Failed { code: None, .. }), "{p}");
+            assert_eq!(e.to_string(), format!("{p} does not exist at that commit."));
+            let e = at(p, None);
+            assert!(matches!(e, GitError::Failed { code: None, .. }), "{p}");
+            assert_eq!(e.to_string(), format!("{p} does not exist in the working copy."));
+        }
+        // On disk but untracked, and tracked but deleted from the working copy.
+        r.write(&[("untracked.txt", "u\n")]);
+        assert_eq!(at("untracked.txt", None).to_string(), "untracked.txt does not exist in the working copy.");
+        assert_eq!(at("untracked.txt", Some(&sha)).to_string(), "untracked.txt does not exist at that commit.");
+        std::fs::remove_file(r.path().join("a.txt")).unwrap();
+        assert_eq!(at("a.txt", None).to_string(), "a.txt does not exist in the working copy.");
+        assert_eq!(bl(&r, "a.txt", Some(&sha)).lines, ["1"]);
+        // A commit that is not in the repository.
+        assert!(blame(&run, r.path(), "a.txt", Some(&"a".repeat(40))).is_err());
+    }
+
+    #[test]
+    fn blame_with_an_unborn_head_says_nothing_is_committed() {
+        let r = TestRepo::new();
+        r.write(&[("a.txt", "1\n")]);
+        let e = blame(&runner(), r.path(), "a.txt", None).unwrap_err();
+        assert_eq!(e.to_string(), "Nothing is committed yet, so there is nothing to blame.");
+    }
+
+    #[test]
+    fn blame_special_names() {
+        let r = TestRepo::new();
+        let names = ["dir with space/ünï côdé.txt", "-lead.txt", "plain name.txt"];
+        for n in names {
+            r.commit(&format!("add {n}"), &[(n, "1\n2\n")]);
+        }
+        for n in names {
+            for rev in [None, Some(r.head())] {
+                let b = bl(&r, n, rev.as_deref());
+                assert_eq!(spans(&b), [(1, 2, format!("add {n}").as_str())], "{n}");
+                assert_eq!(b.chunks[0].path, n);
+            }
+        }
+    }
+
+    #[cfg(unix)] // a tab, a quote or a glob character is not a valid Windows file name
+    #[test]
+    fn blame_unix_only_names_are_exact_and_literal() {
+        let r = TestRepo::new();
+        let names = ["t\tab \"q\".txt", "star*.txt", "back\\slash.txt"];
+        for n in names {
+            r.commit(&format!("add {n}"), &[(n, "1\n")]);
+        }
+        r.commit("other", &[("starfish.txt", "x\n")]);
+        for n in names {
+            for rev in [None, Some(r.head())] {
+                let b = bl(&r, n, rev.as_deref());
+                assert_eq!(spans(&b), [(1, 1, format!("add {n}").as_str())], "{n}");
+            }
+        }
+        // A glob matches nothing.
+        assert!(blame(&runner(), r.path(), "star?.txt", None).is_err());
+        assert!(blame(&runner(), r.path(), "star?.txt", Some(&r.head())).is_err());
+    }
+
+    #[test]
+    fn blame_bad_path_or_rev_is_refused() {
+        let r = TestRepo::new();
+        let sha = r.commit("base", &[("a.txt", "1\n")]);
+        let run = runner();
+        for bad in ["", "/etc/hosts", "..", "../x", "a/../../x"] {
+            for rev in [None, Some(sha.as_str())] {
+                let e = blame(&run, r.path(), bad, rev).unwrap_err();
+                assert!(matches!(e, GitError::Failed { code: None, .. }), "{bad:?}");
+                assert!(e.to_string().contains("outside the repository"), "{bad:?}: {e}");
+            }
+        }
+        for bad in ["HEAD", "main", "abc", "--all", "", &sha[..39], &format!("{sha}0"), &sha.to_uppercase()[..39]] {
+            let e = blame(&run, r.path(), "a.txt", Some(bad)).unwrap_err();
+            assert!(matches!(e, GitError::Failed { code: None, .. }), "{bad:?}");
+            assert!(e.to_string().contains("not a commit id"), "{bad:?}: {e}");
+        }
+        assert!(blame(&run, r.path(), "a.txt", Some(&sha)).is_ok());
+        assert!(blame(&run, r.path(), "a.txt", Some(&sha.to_uppercase())).is_ok());
+    }
+
+    #[test]
+    fn parse_blame_handles_group_continuations_and_cached_metadata() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let meta = |name: &str, t: i64, sum: &str, extra: &str| {
+            format!("author {name}\nauthor-mail <x@y>\nauthor-time {t}\nauthor-tz +0000\nsummary {sum}\n{extra}filename f.txt\n")
+        };
+        let raw = format!(
+            "{a} 1 1 2\n{}\tone\n{a} 2 2\n\ttwo\n{b} 7 3 1\n{}\tthree\n{a} 3 4 1\n\tfour\n{a} 4 5\n\tfive\n",
+            meta("A", 10, "first", "boundary\n"),
+            meta("B", 20, "second", "previous 1234 f.txt\n"),
+        );
+        let (chunks, lines) = parse_blame(raw.as_bytes());
+        assert_eq!(lines, ["one", "two", "three", "four", "five"]);
+        let got: Vec<(&str, u32, u32, &str, i64, bool)> =
+            chunks.iter().map(|c| (&c.sha[..1], c.start, c.count, c.author.as_str(), c.time, c.boundary)).collect();
+        // Orig lines 3,4 after the "b" row do not continue the earlier "a" group: a new chunk.
+        assert_eq!(got, [("a", 1, 2, "A", 10, true), ("b", 3, 1, "B", 20, false), ("a", 4, 2, "A", 10, true)]);
+        assert_eq!(parse_blame(b""), (vec![], vec![]));
     }
 }
