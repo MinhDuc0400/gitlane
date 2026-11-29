@@ -465,9 +465,19 @@ export default function App() {
   }, [root, wipVersion, conflictedCount, wipStatusLoaded, toast]);
   const listLoaded = conflicts !== null && conflicts.root === root;
   const conflictList = listLoaded ? conflicts.files : [];
-  // A file view and a conflict editor are never shown together; the latest one opened wins.
+  // A file view and a conflict editor are never shown together; the latest one opened wins. It
+  // also replaces an open diff (it would be hidden behind it) and drops a history-row diff request
+  // still on its way.
   const openFileView = (state: FileViewState) => {
+    fileDiffSeq.current++;
+    setDiff(null);
     setConflict(null);
+    setFileView(state);
+  };
+  // The view's own History / Blame switch and "Blame at this commit": no diff is open then (a
+  // row's diff is closed first), but a request still on its way must not open one over the new mode.
+  const changeFileMode = (state: FileViewState) => {
+    fileDiffSeq.current++;
     setFileView(state);
   };
   // A history row opens that commit's diff of the row's file (its name in that commit). Closing
@@ -741,10 +751,11 @@ export default function App() {
               {fileView && (
                 <div className={`centre-file${diff ? " hidden" : ""}`}>
                   <FileView
-                    key={root}
+                    // A fresh view per file and commit (scroll and state reset); the mode switch keeps it.
+                    key={`${root}\u0000${fileView.path}\u0000${fileView.rev ?? ""}`}
                     root={root}
                     state={fileView}
-                    onMode={setFileView}
+                    onMode={changeFileMode}
                     onClose={closeFileView}
                     onShowCommit={showInGraph}
                     onOpenDiff={(sha, path) => void openFileDiff(sha, path)}

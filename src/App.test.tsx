@@ -1673,3 +1673,62 @@ test("a commitFiles answer that arrives after Show in graph opens no diff", asyn
   await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
   expect(screen.queryByTestId("diff")).toBeNull();
 });
+
+// Final fix wave: the menus' File history / Blame while a diff is open, and a fresh view per file.
+test("File history chosen while a diff is open closes the diff and shows the history", async () => {
+  await withFileView({ path: "other.ts", rev: "a".repeat(40), mode: "history" });
+  fireEvent.click(screen.getByRole("button", { name: "Close file view" }));
+  act(() => detailsProps[detailsProps.length - 1].onOpenFile({ path: "src/a.ts" }, null));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "src/a.ts", rev: "a".repeat(40), mode: "history" }));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  const row = await screen.findByText("subject 1");
+  expect(row.closest(".centre-file")).not.toHaveClass("hidden");
+});
+
+test("a working-copy file's Blame chosen while its diff is open shows the blame, not the diff", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.fileBlame).mockReset().mockResolvedValue({ chunks: [], lines: [], too_large: false, binary: false });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x.ts", old_path: null, status: "Modified" }, false));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  act(() => wipPanelProps[wipPanelProps.length - 1].onFileView!({ path: "x.ts", rev: null, mode: "blame" }));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  await vi.waitFor(() => expect(api.fileBlame).toHaveBeenCalledWith("/r", "x.ts", null));
+});
+
+test("a history-row diff still on its way is dropped when another file view opens or the mode switches", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "a".repeat(40), mode: "history" }));
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+
+  const slow2 = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow2.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.click(screen.getByRole("button", { name: "Blame" })); // the view's own switch
+  await act(async () => slow2.resolve([{ path: "b.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByRole("button", { name: "Blame" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("opening another file or commit mounts a fresh file view; switching History and Blame keeps it", async () => {
+  await withFileView();
+  await screen.findByText("subject 1");
+  const first = document.querySelector(".fv-view");
+  expect(first).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Blame" }));
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(document.querySelector(".fv-view")).toBe(first);
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "a".repeat(40), mode: "history" }));
+  const second = document.querySelector(".fv-view");
+  expect(second).not.toBe(first);
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "b".repeat(40), mode: "history" }));
+  expect(document.querySelector(".fv-view")).not.toBe(second);
+});

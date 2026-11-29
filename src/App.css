@@ -147,7 +147,10 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .fh-old-path { margin-left: 6px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .fh-empty { padding: 24px; color: #9aa0ab; }
 .fh-error { padding: 8px 12px; color: #ffb3b8; white-space: pre-wrap; border-bottom: 1px solid #2a2d35; }
-.fh-more { align-self: flex-start; margin: 8px 12px; }
+.fh-more { align-self: flex-start; margin: 8px 12px; padding: 4px 12px; border: 1px solid #3a3e48; border-radius: 4px; background: #1b1d23; color: #d7dae0; cursor: pointer; }
+.fh-more:hover:not(:disabled) { background: #29406b; border-color: #3a4870; }
+.fh-more:focus-visible { outline: 1px solid #5b8def; outline-offset: 1px; }
+.fh-more:disabled { color: #7d8390; cursor: default; }
 .bl-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .bl-scroll { --bl-gutter-w: 280px; --bl-pad-l: 8px; --bl-pad-r: 12px; position: relative; isolation: isolate; flex: 1; min-height: 0; overflow: auto; font: 12px/20px ui-monospace, Menlo, monospace; }
 .bl-spacer { --bl-table-w: calc(var(--bl-gutter-w) + var(--bl-pad-l) + var(--bl-pad-r) + var(--bl-cols, 0) * 1ch); position: relative; width: var(--bl-table-w); min-width: 100%; }
