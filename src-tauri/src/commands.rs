@@ -4,6 +4,7 @@ use gitlane_core::conflicts::{self, ConflictDoc, ConflictFile};
 use gitlane_core::diff::{self, CommitDetails, DiffOptions, FileChange, FileDiff};
 use gitlane_core::env::launch_env;
 use gitlane_core::external::{editor_argv, reveal, spawn_detached};
+use gitlane_core::filehist::{self, Blame, FileHistory};
 use gitlane_core::git_bin::find_git;
 use gitlane_core::history;
 use gitlane_core::ops::{self, Op, OpClass, OpResult, RestorePoint};
@@ -445,6 +446,25 @@ pub async fn commit_files(root: String, sha: String, parent: Option<u32>) -> Res
     .await
 }
 
+/// The commits that touched a file, newest first, following renames. `rev` is a full commit id
+/// (`None` = HEAD); `skip` rows are dropped first.
+#[tauri::command]
+pub async fn file_history(root: String, path: String, rev: Option<String>, skip: usize) -> Result<FileHistory, String> {
+    blocking(move || {
+        filehist::file_history(runner()?, Path::new(&root), &path, rev.as_deref(), skip).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Per-line blame of a file at a commit (`None` = the working copy).
+#[tauri::command]
+pub async fn file_blame(root: String, path: String, rev: Option<String>) -> Result<Blame, String> {
+    blocking(move || {
+        filehist::blame(runner()?, Path::new(&root), &path, rev.as_deref()).map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// What rewrites the commit supports, with the reason when one is blocked.
 #[tauri::command]
 pub async fn rewrite_info(root: String, sha: String) -> Result<RewriteInfo, String> {
@@ -649,6 +669,30 @@ mod tests {
         let plan = serde_json::to_value(plan).unwrap();
         assert_eq!(keys(&plan), ["base", "branch", "commits", "head"]);
         assert_eq!(keys(&plan["commits"][0]), ["author", "message", "sha", "summary", "time"]);
+    }
+
+    #[test]
+    fn commands_serialize_file_history_types() {
+        let r = TestRepo::new();
+        r.commit("base", &[("f", "1\n")]);
+        r.commit("second", &[("f", "1\n2\n")]);
+        let root = gitlane_core::testutil::canonical(r.path()).to_string_lossy().into_owned();
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let hist = tauri::async_runtime::block_on(file_history(root.clone(), "f".into(), None, 0)).unwrap();
+        let hist = serde_json::to_value(hist).unwrap();
+        assert_eq!(keys(&hist), ["commits", "more"]);
+        assert_eq!(keys(&hist["commits"][0]), ["author", "old_path", "path", "sha", "status", "summary", "time"]);
+        let blame = tauri::async_runtime::block_on(file_blame(root, "f".into(), None)).unwrap();
+        let blame = serde_json::to_value(blame).unwrap();
+        assert_eq!(keys(&blame), ["binary", "chunks", "lines", "too_large"]);
+        assert_eq!(
+            keys(&blame["chunks"][0]),
+            ["author", "boundary", "count", "path", "sha", "start", "summary", "time", "uncommitted"]
+        );
     }
 
     #[test]

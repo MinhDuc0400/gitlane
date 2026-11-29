@@ -23,6 +23,7 @@ import { RepoPlaceholder } from "./components/RepoPlaceholder";
 import { TabStrip } from "./components/TabStrip";
 import { CommitDetails } from "./details/CommitDetails";
 import { DiffView, type DiffSource } from "./diff/DiffView";
+import { FileView, type FileViewState } from "./fileview/FileView";
 import { ConflictView } from "./conflicts/ConflictView";
 import { OperationBanner } from "./banner/OperationBanner";
 import { commitMenu, patchFileName } from "./graph/commitMenu";
@@ -86,7 +87,9 @@ const STRIP_WIDTH = 40;
 
 export default function App() {
   const [view, setView] = useState<TabsView>({ tabs: [], active: null });
-  const [error, setError] = useState<string | null>(null);
+  // Error banners by repo root; "" is the app-level one (opening a tab, `run()` failures). The
+  // banner shows the active repo's entry, else the app-level one. Switching tabs clears nothing.
+  const [errors, setErrors] = useState<Record<string, string>>({});
   const [toastMsg, setToastMsg] = useState<{ text: string; action?: ToastAction } | null>(null);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
   // The working copy and a commit are never selected together.
@@ -98,6 +101,10 @@ export default function App() {
   const [diff, setDiff] = useState<{ source: DiffSource; initialForce?: boolean } | null>(null);
   // The conflicted file whose editor replaces the graph; it and a diff are never shown together.
   const [conflict, setConflict] = useState<ConflictFile | null>(null);
+  // The file whose history (or blame) replaces the graph while no diff is open; it stays under a diff.
+  const [fileView, setFileView] = useState<FileViewState | null>(null);
+  // Counts file-view closes and history-row diff requests; see `closeFileView`.
+  const fileDiffSeq = useRef(0);
   // Bumped on every open, so re-opening the same file remounts its view and reloads it.
   const [conflictNonce, setConflictNonce] = useState(0);
 
@@ -114,9 +121,9 @@ export default function App() {
       const next = await action();
       if (id !== latest.current) return;
       setView(next);
-      setError(null);
+      setErrors(({ "": _, ...rest }) => rest);
     } catch (e) {
-      if (id === latest.current) setError(message(e));
+      if (id === latest.current) setErrors((m) => ({ ...m, "": message(e) }));
     }
   }, []);
 
@@ -171,7 +178,7 @@ export default function App() {
       const picked = await open({ directory: true, multiple: false });
       if (typeof picked === "string") await run(() => openRepoTab(picked));
     } catch (e) {
-      setError(message(e));
+      setErrors((m) => ({ ...m, "": message(e) }));
     }
   };
 
@@ -196,8 +203,21 @@ export default function App() {
   // The toast every root-bound caller gets: its later messages still name their repo.
   const rootToast = useMemo(() => toastFor(root), [toastFor, root]);
 
-  // Every write runs through here, one at a time per repo; failures show git's error in the banner.
-  const opError = useCallback((text: string, r: string | null) => setError(named(r, text)), [named]);
+  const errorKey = root !== null && root in errors ? root : "";
+  const shownError: string | undefined = errors[errorKey];
+
+  // Every write runs through here, one at a time per repo; a failure shows git's error in its
+  // repo's banner. One that arrives after its tab closed is dropped; one for a repo that is not
+  // the active tab also raises a toast naming it, so it is not silent.
+  const opError = useCallback(
+    (text: string, r: string | null) => {
+      if (r === null) return setErrors((m) => ({ ...m, "": text }));
+      if (!openRoots.current.has(r)) return;
+      setErrors((m) => ({ ...m, [r]: text }));
+      if (r !== activeRoot.current) toast(`${repoName(r)}: ${text}`);
+    },
+    [toast],
+  );
   const rawOps = useOps(root, opError);
   const { run: rawRun, release, runningLabel } = rawOps;
 
@@ -251,6 +271,7 @@ export default function App() {
       if (closing !== null && !next.tabs.some((t) => t.repo?.root === closing)) {
         openRoots.current.delete(closing);
         release(closing);
+        setErrors(({ [closing]: _, ...rest }) => rest);
         setRestorePoints(({ [closing]: _, ...rest }) => rest);
       }
       return next;
@@ -305,6 +326,11 @@ export default function App() {
   useEffect(() => setDiff(null), [root, selectedSha]);
   // A conflict belongs to its repo; opening a diff replaces it.
   useEffect(() => setConflict(null), [root]);
+  // A file view belongs to its repo, not to the selected commit.
+  useEffect(() => {
+    fileDiffSeq.current++;
+    setFileView(null);
+  }, [root]);
   useEffect(() => {
     if (diff) setConflict(null);
   }, [diff]);
@@ -439,12 +465,53 @@ export default function App() {
   }, [root, wipVersion, conflictedCount, wipStatusLoaded, toast]);
   const listLoaded = conflicts !== null && conflicts.root === root;
   const conflictList = listLoaded ? conflicts.files : [];
+  // A file view and a conflict editor are never shown together; the latest one opened wins. It
+  // also replaces an open diff (it would be hidden behind it) and drops a history-row diff request
+  // still on its way.
+  const openFileView = (state: FileViewState) => {
+    fileDiffSeq.current++;
+    setDiff(null);
+    setConflict(null);
+    setFileView(state);
+  };
+  // The view's own History / Blame switch and "Blame at this commit": no diff is open then (a
+  // row's diff is closed first), but a request still on its way must not open one over the new mode.
+  const changeFileMode = (state: FileViewState) => {
+    fileDiffSeq.current++;
+    setFileView(state);
+  };
+  // A history row opens that commit's diff of the row's file (its name in that commit). Closing
+  // the file view bumps the sequence, so a `commitFiles` answer that is still on its way cannot
+  // open a diff over the graph afterwards.
+  const closeFileView = () => {
+    fileDiffSeq.current++;
+    setFileView(null);
+  };
+  // Show in graph: select the commit, scroll to it and leave the file view.
+  const showInGraph = (sha: string) => {
+    closeFileView();
+    selectCommit(sha);
+    jump(sha);
+  };
+  const openFileDiff = async (sha: string, path: string) => {
+    if (!root) return;
+    const mine = ++fileDiffSeq.current;
+    try {
+      const file = (await commitFiles(root, sha, null)).find((f) => f.path === path);
+      if (mine !== fileDiffSeq.current || root !== activeRoot.current) return;
+      if (!file) return rootToast("That commit does not change this file in its first-parent diff.");
+      setDiff({ source: { kind: "commit", sha, parent: null, file } });
+    } catch (e) {
+      if (mine === fileDiffSeq.current) rootToast(message(e));
+    }
+  };
   const openConflict = (file: ConflictFile | undefined) => {
     if (!file) {
       toast(listLoaded ? "That file is no longer in conflict." : "Conflict list is still loading.");
       return;
     }
     setDiff(null);
+    closeFileView();
     setConflict(file);
     setConflictNonce((n) => n + 1);
   };
@@ -528,9 +595,11 @@ export default function App() {
     ? () => setHelpOpen(false)
     : diff
       ? () => setDiff(null)
-      : conflict
-        ? () => setConflict(null)
-        : undefined;
+      : fileView
+        ? closeFileView
+        : conflict
+          ? () => setConflict(null)
+          : undefined;
   useShortcuts(
     {
       help: () => setHelpOpen((o) => !o),
@@ -580,10 +649,13 @@ export default function App() {
           onResolve={() => openConflict(conflictList[0])}
         />
       )}
-      {error && (
+      {shownError !== undefined && (
         <div className="banner" role="alert">
-          <span>{error}</span>
-          <button aria-label="Dismiss" onClick={() => setError(null)}>
+          <span>{shownError}</span>
+          <button
+            aria-label="Dismiss"
+            onClick={() => setErrors(({ [errorKey]: _, ...rest }) => rest)}
+          >
             ×
           </button>
         </div>
@@ -645,7 +717,7 @@ export default function App() {
             />
             <div className="centre">
               {/* Stays mounted (just hidden) while a diff is open, so its scroll position survives. */}
-              <div className={`centre-graph${diff || conflict ? " hidden" : ""}`}>
+              <div className={`centre-graph${diff || conflict || fileView ? " hidden" : ""}`}>
                 <GraphPane
                   root={root}
                   selectedSha={selectedSha}
@@ -657,7 +729,7 @@ export default function App() {
                   }
                   pushed={pushed}
                   onFilterChange={onGraphFilter}
-                  shortcuts={!diff && !conflict}
+                  shortcuts={!diff && !conflict && !fileView}
                   rowMenu={rowMenu}
                 />
               </div>
@@ -674,6 +746,21 @@ export default function App() {
                   initialForce={diff.initialForce}
                   onLoaded={onPerfDiffLoaded}
                 />
+              )}
+              {/* Also stays mounted under a diff opened from one of its rows. */}
+              {fileView && (
+                <div className={`centre-file${diff ? " hidden" : ""}`}>
+                  <FileView
+                    // A fresh view per file and commit (scroll and state reset); the mode switch keeps it.
+                    key={`${root}\u0000${fileView.path}\u0000${fileView.rev ?? ""}`}
+                    root={root}
+                    state={fileView}
+                    onMode={changeFileMode}
+                    onClose={closeFileView}
+                    onShowCommit={showInGraph}
+                    onOpenDiff={(sha, path) => void openFileDiff(sha, path)}
+                  />
+                </div>
               )}
               {conflict && !diff && (
                 <ConflictView
@@ -694,6 +781,7 @@ export default function App() {
                   status={wipStatus}
                   ops={ops}
                   onOpenFile={(file, staged) => setDiff({ source: { kind: "wip", file, staged } })}
+                  onFileView={openFileView}
                   onOpenConflict={(file) => openConflict(conflictList.find((c) => c.path === file.path))}
                   onError={rootToast}
                 />
@@ -704,6 +792,7 @@ export default function App() {
                   root={root}
                   sha={selectedSha}
                   onOpenFile={(file, parent) => setDiff({ source: { kind: "commit", sha: selectedSha, parent, file } })}
+                  onFileView={openFileView}
                   onJump={jump}
                   onError={rootToast}
                 />

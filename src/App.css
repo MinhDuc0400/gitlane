@@ -115,7 +115,61 @@ main > .repo-body, main > .empty { padding: 24px; margin: 0; }
 .centre { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
 .centre-graph { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .centre-graph > .graph-pane { flex: 1; }
-.centre-graph.hidden { position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
+.centre-graph.hidden, .centre-file.hidden { position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
+.centre-file { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+
+/* File view (history and blame of one file). Its classes are all prefixed fv- / fh- / bl-: the details and
+   working-copy file lists own .file-*, and src/fileview/classNames.test.ts guards the split.
+   Blame: one absolutely placed 20 px row per line inside a bounded scroll box that scrolls both
+   ways; the gutter is sticky, so it stays at the left edge while long lines scroll. --bl-cols (set
+   on the spacer) is the longest line in columns. The spacer and every row are as wide as the whole
+   table: a sticky gutter is confined to its row, so a row as wide as its own text would let the
+   gutter scroll away on short rows, and the scroll extent would depend on which rows are rendered.
+   The gutter width and the code padding come from the variables on .bl-scroll, and the table
+   width (defined on the spacer, where --bl-cols is known) is their sum plus the code, so the
+   three cannot drift apart. .bl-code's tab-size must equal TAB_SIZE in src/fileview/blameLayout.ts. */
+.fv-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.fv-toolbar { display: flex; align-items: center; gap: 14px; padding: 6px 10px; background: #14161a; border-bottom: 1px solid #2a2d35; }
+.fv-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, monospace; }
+.fv-rev { color: #9aa0ab; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.fh-list { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.fh-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.fh-row { position: relative; display: grid; grid-template-columns: 180px minmax(0, 1fr) 130px 70px; align-items: center; height: 26px; line-height: 26px; white-space: nowrap; cursor: default; }
+.fh-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fh-row:hover { background: #22252c; }
+.fh-row:focus-visible { outline: 1px solid #5b8def; outline-offset: -1px; background: #29406b; }
+.fh-author, .fh-date, .fh-sha, .fh-old-path { color: #9aa0ab; }
+.fh-author { display: flex; align-items: center; gap: 6px; padding: 0 10px; }
+.fh-author-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fh-summary { padding-right: 12px; }
+.fh-sha { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.fh-badge { margin-left: 8px; padding: 0 5px; border-radius: 3px; background: #3d5a80; color: #fff; font-size: 11px; }
+.fh-old-path { margin-left: 6px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.fh-empty { padding: 24px; color: #9aa0ab; }
+.fh-error { padding: 8px 12px; color: #ffb3b8; white-space: pre-wrap; border-bottom: 1px solid #2a2d35; }
+.fh-more { align-self: flex-start; margin: 8px 12px; padding: 4px 12px; border: 1px solid #3a3e48; border-radius: 4px; background: #1b1d23; color: #d7dae0; cursor: pointer; }
+.fh-more:hover:not(:disabled) { background: #29406b; border-color: #3a4870; }
+.fh-more:focus-visible { outline: 1px solid #5b8def; outline-offset: 1px; }
+.fh-more:disabled { color: #7d8390; cursor: default; }
+.bl-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.bl-scroll { --bl-gutter-w: 280px; --bl-pad-l: 8px; --bl-pad-r: 12px; position: relative; isolation: isolate; flex: 1; min-height: 0; overflow: auto; font: 12px/20px ui-monospace, Menlo, monospace; }
+.bl-spacer { --bl-table-w: calc(var(--bl-gutter-w) + var(--bl-pad-l) + var(--bl-pad-r) + var(--bl-cols, 0) * 1ch); position: relative; width: var(--bl-table-w); min-width: 100%; }
+.bl-row { position: absolute; left: 0; width: var(--bl-table-w); min-width: 100%; display: flex; white-space: pre; }
+.bl-row:hover { background: #22252c; }
+.bl-row.bl-first { box-shadow: 0 -1px 0 #2a2d35; }
+.bl-gutter { position: sticky; left: 0; z-index: 1; flex: none; display: flex; align-items: center; gap: 8px; box-sizing: border-box; width: var(--bl-gutter-w); padding-right: 8px; overflow: hidden; background: #1b1d23; color: #9aa0ab; font: 12px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+.bl-row:hover .bl-gutter { background: #22252c; }
+.bl-bar { flex: none; align-self: stretch; width: 4px; }
+.bl-author { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; }
+.bl-author-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bl-date { flex: none; font-variant-numeric: tabular-nums; }
+.bl-sha { flex: none; padding: 0; color: #7fb0ff; font: 12px/20px ui-monospace, Menlo, monospace; }
+.bl-sha:hover { text-decoration: underline; }
+.bl-sha:focus-visible { outline: 1px solid #5b8def; outline-offset: -1px; }
+.bl-uncommitted { font-style: italic; color: #e5c07b; }
+.bl-code { flex: none; padding: 0 var(--bl-pad-r) 0 var(--bl-pad-l); tab-size: 8; }
+.bl-msg { padding: 24px; color: #9aa0ab; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
+.bl-msg.bl-error { color: #ffb3b8; white-space: pre-wrap; }
 
 /* Diff view */
 .diff-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }

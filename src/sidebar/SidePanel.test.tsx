@@ -380,3 +380,40 @@ test("a Local feature folder and a Remote feature folder keep separate state", (
   expect(folder(/^feature \(1\)/, 0).getAttribute("aria-expanded")).toBe("true");
   expect(folder(/^feature \(1\)/, 1).getAttribute("aria-expanded")).toBe("false");
 });
+
+test("remote a's folder b and the remote a/b keep separate state", () => {
+  const collide: SidePanelData = {
+    ...data,
+    local: [],
+    remote: [
+      { name: "a/b/x", full: "refs/remotes/a/b/x", remote: "a", sha: "a1" },
+      { name: "a/b/y", full: "refs/remotes/a/b/y", remote: "a/b", sha: "b2" },
+    ],
+  };
+  const expanded = (name: RegExp) => folder(name).getAttribute("aria-expanded");
+  setup(none, collide);
+  const childB = /^b \(1\)/; // the folder `b` under remote `a`
+  const remoteAB = /^a\/b \(1\)/; // the remote `a/b` itself
+  expect(expanded(childB)).toBe("true");
+  expect(expanded(remoteAB)).toBe("true");
+  fireEvent.click(folder(childB));
+  expect(expanded(childB)).toBe("false");
+  expect(expanded(remoteAB)).toBe("true");
+  cleanup();
+  setup(none, collide);
+  expect(expanded(childB)).toBe("false");
+  expect(expanded(remoteAB)).toBe("true");
+  fireEvent.click(folder(remoteAB));
+  expect(expanded(childB)).toBe("false");
+  expect(expanded(remoteAB)).toBe("false");
+  cleanup();
+  setup(none, collide);
+  expect(expanded(childB)).toBe("false");
+  expect(expanded(remoteAB)).toBe("false");
+  fireEvent.click(folder(childB));
+  expect(expanded(childB)).toBe("true");
+  expect(expanded(remoteAB)).toBe("false");
+  const keys = Object.keys(JSON.parse(localStorage.getItem("gitlane.sidebar.folders")!));
+  expect(keys).toContain("remote:/repo\u0000a/b");
+  expect(keys).not.toContain("remote:/repo\u0000a\u0000b");
+});

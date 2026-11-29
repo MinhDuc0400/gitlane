@@ -7,6 +7,7 @@ pub mod diff_parse;
 pub mod editor;
 pub mod env;
 pub mod external;
+pub mod filehist;
 pub mod git_bin;
 pub mod history;
 pub mod index;

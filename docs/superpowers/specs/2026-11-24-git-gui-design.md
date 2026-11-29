@@ -95,7 +95,9 @@ GUI only. Everything below must work on the big team repo.
   hosting site in the browser. *Planned for later.* (The test repo is on
   Bitbucket, not GitHub.)
 - Windows and Linux.
-- General undo/redo (beyond "Restore previous HEAD"), file history/blame,
+- General undo/redo (beyond "Restore previous HEAD"), file history/blame
+  (*lifted by the owner on 2026-11-29 and built; see
+  `docs/superpowers/plans/2026-11-29-small-fixes-and-file-views.md`*),
   submodule management, Git LFS UI, GitKraken-style workspaces/teams, built-in
   terminal, settings sync, commit signing.
 
@@ -354,5 +356,6 @@ memory measurement re-run. Each phase gets its own implementation plan.
 ## Later (not version 1)
 
 Hosting integration (pull requests, sign-in — Bitbucket first, since that's the
-team's host), general undo/redo, file history and blame, commit signing,
-Windows and Linux builds, AI features.
+team's host), general undo/redo, file history and blame (*lifted by the owner on 2026-11-29 and
+built; see `docs/superpowers/plans/2026-11-29-small-fixes-and-file-views.md`*),
+commit signing, Windows and Linux builds, AI features.

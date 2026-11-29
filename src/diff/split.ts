@@ -42,7 +42,7 @@ const NO_EOL_NOTE = " ⏎ no newline at end of file";
  * counted rather than single characters: an over-count costs spare space, never clipped code.
  * Combining marks and zero-width joiners are left at one column for the same reason.
  */
-function isWide(cp: number): boolean {
+export function isWide(cp: number): boolean {
   return (
     (cp >= 0x0900 && cp <= 0x097f) ||
     (cp >= 0x1100 && cp <= 0x115f) ||

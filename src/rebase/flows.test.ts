@@ -176,18 +176,19 @@ test("rebase_onto_sends_the_expected_branch", async () => {
   );
 });
 
-test("edit_message_of_only_comment_lines_is_refused", async () => {
-  for (const message of ["#123 fix", "# a\n\n# b\n"]) {
-    vi.mocked(ctx.prompt).mockResolvedValue({ message });
-    await editMessageFlow(row, ctx);
-  }
-  expect(ctx.run).not.toHaveBeenCalled();
-  expect(ctx.toast).toHaveBeenCalledTimes(2);
-  expect(ctx.toast).toHaveBeenCalledWith("A commit message can't be empty.");
-  // A comment line after real text is fine (git drops just that line).
-  vi.mocked(ctx.prompt).mockResolvedValue({ message: "Real\n#123" });
+test("edit_message_of_only_comment_lines_is_sent_to_the_core", async () => {
+  vi.mocked(ctx.prompt).mockResolvedValue({ message: "# note" });
   await editMessageFlow(row, ctx);
-  expect(ctx.run).toHaveBeenCalledTimes(1);
+  expect(ctx.run).toHaveBeenCalledWith(
+    { kind: "EditCommit", sha: row.sha, edit: { type: "Reword", message: "# note" }, autostash: false },
+    { stream: true, label: "Edit message" },
+  );
+  expect(ctx.toast).not.toHaveBeenCalledWith("A commit message can't be empty.");
+  // An empty message still does nothing.
+  vi.mocked(ctx.run).mockClear();
+  vi.mocked(ctx.prompt).mockResolvedValue({ message: "" });
+  await editMessageFlow(row, ctx);
+  expect(ctx.run).not.toHaveBeenCalled();
 });
 
 test("a rebase onto that changes nothing says so", async () => {

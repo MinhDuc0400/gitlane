@@ -383,3 +383,47 @@ export interface OpOutputEvent {
   line: string;
   stderr: boolean;
 }
+
+/** One commit that touched a file; `path` is the file's name at that commit. */
+export interface FileCommit {
+  sha: string;
+  summary: string;
+  author: string;
+  /** Author time, seconds since the epoch. */
+  time: number;
+  path: string;
+  /** "A", "M", "D" or "R" (a rename sets `old_path`). */
+  status: string;
+  old_path: string | null;
+}
+
+export interface FileHistory {
+  commits: FileCommit[];
+  /** Another page follows this one. */
+  more: boolean;
+}
+
+/** Consecutive final lines `start..start + count` (1-based) from one commit. */
+export interface BlameChunk {
+  /** 40 zeros for lines that are not committed yet. */
+  sha: string;
+  start: number;
+  count: number;
+  author: string;
+  /** Author time, seconds since the epoch. */
+  time: number;
+  summary: string;
+  /** The file's name in that commit. */
+  path: string;
+  boundary: boolean;
+  uncommitted: boolean;
+}
+
+export interface Blame {
+  chunks: BlameChunk[];
+  lines: string[];
+  /** Too big to blame; `chunks` and `lines` are empty. */
+  too_large: boolean;
+  /** The content has a NUL byte; `chunks` and `lines` are empty. */
+  binary: boolean;
+}

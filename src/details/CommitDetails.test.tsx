@@ -132,3 +132,19 @@ test("file context menu offers open, reveal and copy path", async () => {
   items[2].action!();
   expect(writeText).toHaveBeenCalledWith("/r/src/a.ts");
 });
+
+test("with onFileView the file menu also offers File history and Blame at this commit", async () => {
+  vi.mocked(api.commitDetails).mockResolvedValue(details([P1]));
+  vi.mocked(api.commitFiles).mockResolvedValue(files);
+  vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  const onFileView = vi.fn();
+  render(<CommitDetails root="/r" sha={SHA} onOpenFile={vi.fn()} onFileView={onFileView} onJump={vi.fn()} onError={vi.fn()} />);
+  fireEvent.contextMenu(await screen.findByText("src/a.ts"));
+  await waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[0][0];
+  expect(items.map((i) => i.label)).toEqual(["Open in editor", "Reveal in Finder", "Copy path", "File history", "Blame"]);
+  items[3].action!();
+  expect(onFileView).toHaveBeenLastCalledWith({ path: "src/a.ts", rev: SHA, mode: "history" });
+  items[4].action!();
+  expect(onFileView).toHaveBeenLastCalledWith({ path: "src/a.ts", rev: SHA, mode: "blame" });
+});

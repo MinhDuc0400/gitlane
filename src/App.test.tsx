@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { GraphRow, TabsView, WorkingStatus } from "./types";
+import type { FileChange, GraphRow, TabsView, WorkingStatus } from "./types";
 import type { MenuEntry } from "./menu";
+import type { FileViewState } from "./fileview/FileView";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), ask: vi.fn(), save: vi.fn() }));
 const listeners: Record<string, (e?: { payload: unknown }) => void> = {};
@@ -41,18 +42,20 @@ vi.mock("./api", () => ({
   rebasePlan: vi.fn(),
   conflictFiles: vi.fn(),
   conflictDoc: vi.fn(),
+  fileHistory: vi.fn(),
+  fileBlame: vi.fn(),
 }));
 vi.mock("./menu", () => ({ showContextMenu: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 vi.mock("./details/CommitDetails", () => ({
-  CommitDetails: (props: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }) => {
+  CommitDetails: (props: (typeof detailsProps)[number]) => {
     detailsProps.push(props);
     return <div data-testid="details" />;
   },
 }));
-const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void }[] = [];
+const wipPanelProps: { onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void; onFileView?: (s: FileViewState) => void }[] = [];
 vi.mock("./wip/WipPanel", () => ({
-  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void }) => {
+  WipPanel: (props: { root: string; onOpenFile: (f: unknown, staged: boolean) => void; onOpenConflict: (f: unknown) => void; onFileView?: (s: FileViewState) => void }) => {
     wipPanelProps.push(props);
     return <div data-testid="wip-panel">{props.root}</div>;
   },
@@ -80,7 +83,7 @@ vi.mock("./conflicts/ConflictView", async () => {
     },
   };
 });
-const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void }[] = [];
+const detailsProps: { sha: string; onOpenFile: (f: unknown, p: number | null) => void; onJump: (s: string) => void; onFileView?: (s: FileViewState) => void }[] = [];
 
 type SideProps = {
   data: { local: unknown[] } | null;
@@ -1302,7 +1305,7 @@ test("a cancel after HEAD moved toasts that the change was made, with Restore", 
   expect(api.runOp).toHaveBeenLastCalledWith("/r", expect.any(Number), { kind: "Restore", point: resetPoint });
 });
 
-test("an op's error and toast name its repo when another tab is active", async () => {
+test("an op's toast names its repo when another tab is active; its error waits in that repo's banner", async () => {
   vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
   vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
   let failPull!: (e: unknown) => void;
@@ -1321,13 +1324,17 @@ test("an op's error and toast name its repo when another tab is active", async (
   await flushAll();
   await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
   await act(async () => failPull("fatal: no upstream"));
-  expect(screen.getByRole("alert")).toHaveTextContent("r: fatal: no upstream");
+  // /s is active: no banner, a toast names the failing repo.
+  expect(document.querySelector(".banner")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("r: fatal: no upstream");
 
-  // Back on /r a push is rejected after switching to /s again: the toast names r.
+  // Back on /r its banner shows the error as git said it, with no prefix.
   vi.mocked(api.setActiveTab).mockResolvedValueOnce(rAndS);
   fireEvent.click(screen.getByRole("tab", { name: /^r/ }));
   await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
   await flushAll();
+  expect(document.querySelector(".banner")).toHaveTextContent(/^fatal: no upstream/);
+  // A push is rejected after switching to /s again: the toast names r.
   fireEvent.click(screen.getByRole("button", { name: "Push" }));
   await flushAll();
   vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: 1 });
@@ -1393,4 +1400,335 @@ test("closing one of two tabs on the same repo keeps its running op and restore 
   expect(api.opCancel).not.toHaveBeenCalled();
   expect(screen.getByRole("region", { name: "Operation output" })).toBeInTheDocument();
   expect((await lastPane().rowMenu!(fRow)).map((i) => i.label)).toContain(restoreItem);
+});
+
+// Error banners belong to their repo: a failure shows only while its repo's tab is active.
+// The streamed op panel has its own alert; the banner is the one under the tab bar.
+const banner = () => document.querySelector<HTMLElement>(".banner");
+const withTwoRepos = async (active: 0 | 1) => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce({ ...rAndS, active });
+  vi.mocked(api.workingStatus).mockResolvedValue(wipStatus({ upstream: "origin/main" }));
+  vi.mocked(api.opCancel).mockReset().mockResolvedValue(true);
+  vi.mocked(ask).mockReset().mockResolvedValue(true);
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  await vi.waitFor(() => expect(lastPane().root).toBe(active === 0 ? "/r" : "/s"));
+  await flushAll();
+};
+const failableOps = () => {
+  const fails: ((e: unknown) => void)[] = [];
+  vi.mocked(api.runOp)
+    .mockReset()
+    .mockImplementation(() => new Promise((_, rej) => fails.push(rej)) as never);
+  return fails;
+};
+const pull = async () => {
+  fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+  await flushAll();
+};
+const switchTo = async (index: 0 | 1) => {
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...rAndS, active: index });
+  fireEvent.click(screen.getByRole("tab", { name: index === 0 ? /^r/ : /^s/ }));
+  await vi.waitFor(() => expect(lastPane().root).toBe(index === 0 ? "/r" : "/s"));
+  await flushAll();
+};
+
+test("an op error is shown only while its repo is active", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  await act(async () => fails[0]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+  // Active repo: the banner is enough, no extra toast.
+  expect(screen.queryByRole("status")).toBeNull();
+
+  await switchTo(1);
+  expect(banner()).toBeNull();
+  await switchTo(0);
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+  expect(banner()!).not.toHaveTextContent("r: fatal");
+});
+
+test("an op error of a background repo toasts its name and waits for its tab", async () => {
+  await withTwoRepos(1);
+  const fails = failableOps();
+  await pull(); // on /s
+  await switchTo(0);
+  await act(async () => fails[0]("fatal: boom s"));
+  expect(banner()).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("s: fatal: boom s");
+
+  await switchTo(1);
+  expect(banner()!).toHaveTextContent("fatal: boom s");
+});
+
+test("Dismiss clears only the shown repo's error", async () => {
+  await withTwoRepos(1);
+  const fails = failableOps();
+  await pull(); // on /s
+  await switchTo(0);
+  await pull(); // on /r
+  await act(async () => fails[0]("fatal: boom s"));
+  await act(async () => fails[1]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(banner()).toBeNull();
+  await switchTo(1);
+  expect(banner()!).toHaveTextContent("fatal: boom s");
+});
+
+test("a non-cancel op error that arrives after its tab closed is dropped", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  expect(api.opCancel).toHaveBeenCalledTimes(1);
+  await act(async () => fails[0]("fatal: late failure"));
+  await flushAll();
+  expect(banner()).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+test("closing a tab drops its error: reopening it shows no stale banner", async () => {
+  await withTwoRepos(0);
+  const fails = failableOps();
+  await pull();
+  await act(async () => fails[0]("fatal: boom r"));
+  expect(banner()!).toHaveTextContent("fatal: boom r");
+
+  vi.mocked(api.closeTab).mockReset().mockResolvedValueOnce({ tabs: [sTab], active: 0 });
+  fireEvent.click(screen.getByRole("button", { name: "Close r" }));
+  await flushAll();
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(rAndS);
+  await vi.waitFor(() => expect(listeners["tabs-changed"]).toBeDefined());
+  await act(async () => listeners["tabs-changed"]());
+  await vi.waitFor(() => expect(lastPane().root).toBe("/r"));
+  expect(banner()).toBeNull();
+});
+
+// File view: opened from the file menus, replaces the graph, closes after the diff.
+const fileCommit = (c: string, over: Record<string, unknown> = {}) => ({
+  sha: c.repeat(40), summary: `subject ${c}`, author: "Ada", time: 1_700_000_000, path: "src/a.ts", status: "M", old_path: null, ...over,
+});
+async function withFileView(state: FileViewState = { path: "src/a.ts", rev: "a".repeat(40), mode: "history" }, tabs: TabsView = repoTab) {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(tabs);
+  vi.mocked(showContextMenu).mockResolvedValue(undefined);
+  vi.mocked(api.fileHistory).mockReset().mockResolvedValue({ commits: [fileCommit("1"), fileCommit("2")], more: false });
+  vi.mocked(api.fileBlame).mockReset().mockResolvedValue({ chunks: [], lines: [], too_large: false, binary: false });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().onSelect("a".repeat(40)));
+  act(() => detailsProps[detailsProps.length - 1].onFileView!(state));
+}
+
+test("File history from the commit file menu shows the file view and hides the graph", async () => {
+  await withFileView();
+  expect(await screen.findByText("subject 1")).toBeInTheDocument();
+  expect(api.fileHistory).toHaveBeenCalledWith("/r", "src/a.ts", "a".repeat(40), 0);
+  expect(screen.getByText("src/a.ts")).toBeInTheDocument();
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
+  expect((lastPane() as { shortcuts?: boolean }).shortcuts).toBe(false);
+});
+
+test("the working copy's File history asks for rev null", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.fileHistory).mockReset().mockResolvedValue({ commits: [], more: false });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onFileView!({ path: "x.ts", rev: null, mode: "history" }));
+  expect(await screen.findByText("No history for this file.")).toBeInTheDocument();
+  expect(api.fileHistory).toHaveBeenCalledWith("/r", "x.ts", null, 0);
+});
+
+test("the Close button closes the file view", async () => {
+  await withFileView();
+  fireEvent.click(await screen.findByRole("button", { name: "Close file view" }));
+  expect(screen.queryByRole("button", { name: "Close file view" })).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("clicking a history row opens that commit's diff of the path; Esc closes the diff first, then the file view", async () => {
+  await withFileView();
+  const file: FileChange = { path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false };
+  vi.mocked(api.commitFiles).mockResolvedValue([{ ...file, path: "other.ts" }, file]);
+  fireEvent.click(await screen.findByText("subject 2"));
+  expect(await screen.findByTestId("diff")).toBeInTheDocument();
+  expect(api.commitFiles).toHaveBeenCalledWith("/r", "2".repeat(40), null);
+  expect(diffProps[diffProps.length - 1].source).toEqual({ kind: "commit", sha: "2".repeat(40), parent: null, file });
+  // The file view stays under the diff.
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByText("subject 2")).toBeInTheDocument();
+  expect(screen.getByTestId("graph-pane").parentElement).toHaveClass("hidden");
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(screen.queryByText("subject 2")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("a commit that does not list the file says so and opens no diff", async () => {
+  await withFileView();
+  vi.mocked(api.commitFiles).mockResolvedValue([{ path: "other.ts", old_path: null, status: "Modified", additions: 0, deletions: 0, binary: false } satisfies FileChange]);
+  fireEvent.click(await screen.findByText("subject 1"));
+  expect(await screen.findByRole("status")).toHaveTextContent("That commit does not change this file in its first-parent diff.");
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByText("subject 1")).toBeInTheDocument();
+});
+
+test("a failed commitFiles toasts the error", async () => {
+  await withFileView();
+  vi.mocked(api.commitFiles).mockRejectedValue("bad object");
+  fireEvent.click(await screen.findByText("subject 1"));
+  expect(await screen.findByRole("status")).toHaveTextContent("bad object");
+  expect(screen.queryByTestId("diff")).toBeNull();
+});
+
+test("Show in graph selects the commit, jumps to it and clears the file view", async () => {
+  await withFileView();
+  fireEvent.contextMenu(await screen.findByText("subject 2"));
+  await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
+  act(() => items.find((i) => i.label === "Show in graph")!.action!());
+  expect(screen.queryByText("subject 2")).toBeNull();
+  expect(detailsProps[detailsProps.length - 1].sha).toBe("2".repeat(40));
+  expect(lastPane().jumpTo?.sha).toBe("2".repeat(40));
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("Blame at this commit switches the view to blame with the row's path and commit", async () => {
+  await withFileView();
+    fireEvent.contextMenu(await screen.findByText("subject 2"));
+  await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
+  act(() => items.find((i) => i.label === "Blame at this commit")!.action!());
+  expect(await screen.findByText("This file is empty.")).toBeInTheDocument();
+  expect(api.fileBlame).toHaveBeenCalledWith("/r", "src/a.ts", "2".repeat(40));
+  expect(screen.getByText(/2222222/)).toBeInTheDocument();
+});
+
+test("the History | Blame switch changes the mode", async () => {
+  await withFileView();
+  await screen.findByText("subject 1");
+  fireEvent.click(screen.getByRole("button", { name: "Blame" }));
+  expect(await screen.findByText("This file is empty.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(await screen.findByText("subject 1")).toBeInTheDocument();
+});
+
+test("selecting another commit keeps the file view; changing repo clears it", async () => {
+  const twoTabs: TabsView = {
+    tabs: [
+      repoTab.tabs[0],
+      { path: "/s", repo: { root: "/s", git_dir: "/s/.git", name: "s", head: { kind: "Branch", name: "main" } }, error: null },
+    ],
+    active: 0,
+  };
+  await withFileView(undefined, twoTabs);
+  await screen.findByText("subject 1");
+  act(() => lastPane().onSelect("b".repeat(40)));
+  expect(screen.getByText("subject 1")).toBeInTheDocument();
+  vi.mocked(api.setActiveTab).mockResolvedValueOnce({ ...twoTabs, active: 1 });
+  fireEvent.click(screen.getByRole("tab", { name: /^s/ }));
+  await flushAll();
+  await vi.waitFor(() => expect(lastPane().root).toBe("/s"));
+  expect(screen.queryByText("subject 1")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Close file view" })).toBeNull();
+});
+
+test("opening a conflict replaces an open file view", async () => {
+  await withConflicts(null);
+  vi.mocked(api.fileHistory).mockReset().mockResolvedValue({ commits: [fileCommit("1")], more: false });
+  act(() => lastWip().onFileView!({ path: "a.txt", rev: null, mode: "history" }));
+  expect(await screen.findByText("subject 1")).toBeInTheDocument();
+  clickConflict("a.txt");
+  expect(screen.getByTestId("conflict")).toBeInTheDocument();
+  expect(screen.queryByText("subject 1")).toBeNull();
+});
+
+test("a commitFiles answer that arrives after the file view closed opens no diff", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.keyDown(document.body, { key: "Escape" }); // closes the file view
+  expect(screen.queryByText("subject 1")).toBeNull();
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("a commitFiles answer that arrives after Show in graph opens no diff", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.contextMenu(screen.getByText("subject 2"));
+  await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
+  act(() => items.find((i) => i.label === "Show in graph")!.action!());
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+});
+
+// Final fix wave: the menus' File history / Blame while a diff is open, and a fresh view per file.
+test("File history chosen while a diff is open closes the diff and shows the history", async () => {
+  await withFileView({ path: "other.ts", rev: "a".repeat(40), mode: "history" });
+  fireEvent.click(screen.getByRole("button", { name: "Close file view" }));
+  act(() => detailsProps[detailsProps.length - 1].onOpenFile({ path: "src/a.ts" }, null));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "src/a.ts", rev: "a".repeat(40), mode: "history" }));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  const row = await screen.findByText("subject 1");
+  expect(row.closest(".centre-file")).not.toHaveClass("hidden");
+});
+
+test("a working-copy file's Blame chosen while its diff is open shows the blame, not the diff", async () => {
+  vi.mocked(api.getTabs).mockReset().mockResolvedValueOnce(repoTab);
+  vi.mocked(api.fileBlame).mockReset().mockResolvedValue({ chunks: [], lines: [], too_large: false, binary: false });
+  render(<App />);
+  await screen.findByTestId("graph-pane");
+  act(() => lastPane().wip!.onSelect());
+  await screen.findByTestId("wip-panel");
+  act(() => wipPanelProps[wipPanelProps.length - 1].onOpenFile({ path: "x.ts", old_path: null, status: "Modified" }, false));
+  expect(screen.getByTestId("diff")).toBeInTheDocument();
+  act(() => wipPanelProps[wipPanelProps.length - 1].onFileView!({ path: "x.ts", rev: null, mode: "blame" }));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  await vi.waitFor(() => expect(api.fileBlame).toHaveBeenCalledWith("/r", "x.ts", null));
+});
+
+test("a history-row diff still on its way is dropped when another file view opens or the mode switches", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "a".repeat(40), mode: "history" }));
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+
+  const slow2 = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow2.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.click(screen.getByRole("button", { name: "Blame" })); // the view's own switch
+  await act(async () => slow2.resolve([{ path: "b.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByRole("button", { name: "Blame" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("opening another file or commit mounts a fresh file view; switching History and Blame keeps it", async () => {
+  await withFileView();
+  await screen.findByText("subject 1");
+  const first = document.querySelector(".fv-view");
+  expect(first).not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Blame" }));
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(document.querySelector(".fv-view")).toBe(first);
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "a".repeat(40), mode: "history" }));
+  const second = document.querySelector(".fv-view");
+  expect(second).not.toBe(first);
+  act(() => detailsProps[detailsProps.length - 1].onFileView!({ path: "b.ts", rev: "b".repeat(40), mode: "history" }));
+  expect(document.querySelector(".fv-view")).not.toBe(second);
 });

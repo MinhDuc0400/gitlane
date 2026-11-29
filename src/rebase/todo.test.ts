@@ -66,12 +66,14 @@ test("problem_empty_message", () => {
   expect(problem([row("a", "Reword", "ok")])).toBeNull();
 });
 
-test("problem_only_comment_lines", () => {
-  expect(problem([row("a", "Reword", "#123 fix")])).toBe("A commit message can't be empty.");
-  expect(problem([row("a", "Reword", "# a\n\n# b\n")])).toBe("A commit message can't be empty.");
-  expect(problem([row("b", "Squash"), row("a", "Pick", "#1\n#2")])).toBe("A commit message can't be empty.");
-  expect(problem([row("a", "Reword", "Real\n#123")])).toBeNull();
-  expect(problem([row("a", "Reword", " #indented")])).toBeNull();
+test("problem_leaves_comment_only_messages_to_the_core", () => {
+  // git's commit.cleanup and core.commentChar decide; the core checks with the real config.
+  expect(problem([row("a", "Reword", "# just a note\n")])).toBeNull();
+  expect(problem([row("a", "Reword", "# a\n\n# b\n")])).toBeNull();
+  expect(problem([row("b", "Squash"), row("a", "Pick", "#1\n#2")])).toBeNull();
+  // An empty or whitespace-only message is still refused.
+  expect(problem([row("a", "Reword", "")])).toBe("A commit message can't be empty.");
+  expect(problem([row("a", "Reword", "   \n")])).toBe("A commit message can't be empty.");
 });
 
 test("reconcile_resets_a_combined_message_when_the_group_changes", () => {
