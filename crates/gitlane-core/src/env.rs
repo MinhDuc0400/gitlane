@@ -4,19 +4,29 @@
 //! `SSH_AUTH_SOCK`, so we ask the login shell for its environment once.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 pub type Env = BTreeMap<String, String>;
 
+#[cfg(unix)]
 const START: &[u8] = b"__GITLANE_ENV_START__";
+#[cfg(unix)]
 const END: &[u8] = b"__GITLANE_ENV_END__";
+#[cfg(unix)]
 const FALLBACK_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 
+#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
     #[error("login shell timed out")]
@@ -27,6 +37,7 @@ pub enum EnvError {
     MarkersNotFound,
 }
 
+#[cfg(unix)]
 /// Run `<shell> -l -i -c '<print env between markers>'` and parse the result.
 /// The child is killed if it does not finish within `timeout`.
 pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, EnvError> {
@@ -119,6 +130,7 @@ pub fn capture_login_shell_env(shell: &Path, timeout: Duration) -> Result<Env, E
     }
 }
 
+#[cfg(unix)]
 fn complete(bytes: &[u8]) -> bool {
     match find(bytes, START) {
         Some(i) => find(&bytes[i + START.len()..], END).is_some(),
@@ -126,10 +138,12 @@ fn complete(bytes: &[u8]) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+#[cfg(unix)]
 fn parse_env_output(bytes: &[u8]) -> Option<Env> {
     let from = find(bytes, START)? + START.len();
     let rest = &bytes[from..];
@@ -146,6 +160,7 @@ fn parse_env_output(bytes: &[u8]) -> Option<Env> {
     Some(env)
 }
 
+#[cfg(unix)]
 /// The process environment with `PATH` prefixed by the standard locations.
 fn fallback_env(current: impl Iterator<Item = (String, String)>) -> Env {
     let mut env: Env = current.collect();
@@ -157,6 +172,7 @@ fn fallback_env(current: impl Iterator<Item = (String, String)>) -> Env {
     env
 }
 
+#[cfg(unix)]
 fn shell_or_default(shell: Option<String>) -> String {
     match shell {
         Some(s) if !s.is_empty() => s,
@@ -164,6 +180,7 @@ fn shell_or_default(shell: Option<String>) -> String {
     }
 }
 
+#[cfg(unix)]
 /// Environment used for every `git` call: the login shell's, or a fallback.
 pub fn launch_env() -> Env {
     let shell = shell_or_default(std::env::var("SHELL").ok());
@@ -176,7 +193,7 @@ pub fn launch_env() -> Env {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

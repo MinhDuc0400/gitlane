@@ -19,6 +19,7 @@ pub mod remote;
 pub mod repo;
 pub mod runner;
 pub mod status;
+pub mod sys;
 pub mod tabs;
 pub mod view;
 pub mod watch;
