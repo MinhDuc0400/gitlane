@@ -318,6 +318,54 @@ fn count_lines(bytes: &[u8]) -> usize {
     n + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
 }
 
+/// Git C-quotes a `filename` value whose name has a tab, a quote, a backslash, a newline or
+/// another control byte (`"t\tab \"q\".txt"`; escapes are `\n`-style or three-digit octal).
+/// Returns the real name; a value that is not quoted, or is malformed, comes back as it is.
+fn c_unquote(value: &[u8]) -> String {
+    let raw = || String::from_utf8_lossy(value).into_owned();
+    let Some(inner) = value.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")) else {
+        return raw();
+    };
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        let b = inner[i];
+        i += 1;
+        match b {
+            b'\\' => {
+                let Some(&e) = inner.get(i) else {
+                    return raw();
+                };
+                i += 1;
+                match e {
+                    b'a' => out.push(7),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(11),
+                    b'"' | b'\\' => out.push(e),
+                    b'0'..=b'3' => {
+                        // Exactly three octal digits.
+                        let digits = inner.get(i - 1..i + 2).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+                        let Some(d) = digits else {
+                            return raw();
+                        };
+                        out.push((d[0] - b'0') << 6 | (d[1] - b'0') << 3 | (d[2] - b'0'));
+                        i += 2;
+                    }
+                    _ => return raw(),
+                }
+            }
+            // A bare quote inside the quotes means this was not a single quoted name.
+            b'"' => return raw(),
+            _ => out.push(b),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// What the first appearance of a commit in `--porcelain` output tells.
 struct CommitInfo {
     author: String,
@@ -371,7 +419,7 @@ fn parse_blame(bytes: &[u8]) -> (Vec<BlameChunk>, Vec<String>) {
                 b"author" => info.author = text(value),
                 b"author-time" => info.time = text(value).parse().unwrap_or(0),
                 b"summary" => info.summary = text(value),
-                b"filename" => info.path = text(value),
+                b"filename" => info.path = c_unquote(value),
                 b"boundary" => info.boundary = true,
                 _ => {}
             }
@@ -943,6 +991,7 @@ mod tests {
             for rev in [None, Some(r.head())] {
                 let b = bl(&r, n, rev.as_deref());
                 assert_eq!(spans(&b), [(1, 1, format!("add {n}").as_str())], "{n}");
+                assert_eq!(b.chunks[0].path, n, "{n}");
             }
         }
         // A glob matches nothing.
@@ -990,5 +1039,25 @@ mod tests {
         // Orig lines 3,4 after the "b" row do not continue the earlier "a" group: a new chunk.
         assert_eq!(got, [("a", 1, 2, "A", 10, true), ("b", 3, 1, "B", 20, false), ("a", 4, 2, "A", 10, true)]);
         assert_eq!(parse_blame(b""), (vec![], vec![]));
+    }
+
+    #[test]
+    fn c_unquote_restores_quoted_names() {
+        let u = |s: &str| c_unquote(s.as_bytes());
+        assert_eq!(u("plain name.txt"), "plain name.txt");
+        assert_eq!(u("dir/ünï.txt"), "dir/ünï.txt");
+        assert_eq!(u(r#""a\tb""#), "a\tb");
+        assert_eq!(u(r#""q\"x""#), "q\"x");
+        assert_eq!(u(r#""back\\slash""#), "back\\slash");
+        assert_eq!(u(r#""nl\nname""#), "nl\nname");
+        assert_eq!(u(r#""d/\303\251.txt""#), "d/é.txt");
+        assert_eq!(u(r#""\a\b\f\r\v""#), "\u{7}\u{8}\u{c}\r\u{b}");
+        // Malformed input falls back to the raw text instead of panicking.
+        for bad in [r#""unterminated"#, r#"""#, r#""trailing\""#, r#""bad\q""#, r#""\30""#, r#""\389""#, r#""in"ner""#, r#""\4""#] {
+            assert_eq!(u(bad), bad, "{bad}");
+        }
+        assert_eq!(u(""), "");
+        // Lossy for bytes that are not UTF-8.
+        assert_eq!(u(r#""\377x""#), "\u{fffd}x");
     }
 }
