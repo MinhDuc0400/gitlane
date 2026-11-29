@@ -257,14 +257,18 @@ fn blame_capped(
                 return Err(plain_error("Nothing is committed yet, so there is nothing to blame."));
             }
             let file = root.join(path);
-            let meta = std::fs::metadata(&file).map_err(|_| missing())?;
-            if !meta.is_file() {
+            // Not following links: git blames the link's own text (a tiny line), whatever it
+            // points at, so a link to a huge file, a binary or a directory is still blamed.
+            let meta = std::fs::symlink_metadata(&file).map_err(|_| missing())?;
+            if meta.file_type().is_symlink() {
+                Vec::new()
+            } else if !meta.is_file() {
                 return Err(missing());
-            }
-            if meta.len() > max_bytes as u64 {
+            } else if meta.len() > max_bytes as u64 {
                 return Ok(Blame::empty(true, false));
+            } else {
+                std::fs::read(&file).map_err(|_| missing())?
             }
-            std::fs::read(&file).map_err(|_| missing())?
         }
     };
     if content.len() > max_bytes {
@@ -975,6 +979,30 @@ mod tests {
                 assert_eq!(spans(&b), [(1, 2, format!("add {n}").as_str())], "{n}");
                 assert_eq!(b.chunks[0].path, n);
             }
+        }
+    }
+
+    #[cfg(unix)] // creating symlinks needs a privilege on Windows
+    #[test]
+    fn blame_of_a_symlink_blames_the_link_not_its_target() {
+        let r = TestRepo::new();
+        r.commit("base", &[("big.txt", "0123456789\n0123456789\n"), ("d/x.txt", "x\n")]);
+        std::os::unix::fs::symlink("big.txt", r.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("d", r.path().join("dlink")).unwrap();
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-m", "links"]);
+        let run = runner();
+        // 8 bytes against a cap of 22 bytes: the target is over it, the link text is not.
+        for rev in [None, Some(r.head())] {
+            let big = blame_capped(&run, r.path(), "big.txt", rev.as_deref(), 10, 100).unwrap();
+            assert!(big.too_large, "the target itself is refused: {rev:?}");
+            let link = blame_capped(&run, r.path(), "link", rev.as_deref(), 10, 100).unwrap();
+            assert!(!link.too_large && !link.binary, "{rev:?}");
+            assert_eq!(link.lines, ["big.txt"], "{rev:?}");
+            assert_eq!(spans(&link), [(1, 1, "links")], "{rev:?}");
+            // A link to a directory is a one-line file as far as git is concerned.
+            let dir = blame_capped(&run, r.path(), "dlink", rev.as_deref(), 10, 100).unwrap();
+            assert_eq!(dir.lines, ["d"], "{rev:?}");
         }
     }
 
