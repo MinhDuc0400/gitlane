@@ -68,19 +68,21 @@ fn file_history_page(
             "HEAD".to_string()
         }
     };
-    let limit = format!("-n{}", page + 1);
-    let skip = format!("--skip={skip}");
+    // No `--skip`: --follow only switches to the old name when it diffs the rename commit, and
+    // commits dropped by --skip are never diffed, so the walk would lose the history before the
+    // rename. Fetch `skip + page + 1` rows and drop the first `skip` here.
+    let limit = format!("-n{}", skip.saturating_add(page).saturating_add(1));
     let out = runner.run(
         root,
         &[
             "--literal-pathspecs",
             "log",
+            "--no-show-signature",
             "--follow",
             "--name-status",
             "-z",
             LOG_FORMAT,
             &limit,
-            &skip,
             &rev,
             "--",
             path,
@@ -88,7 +90,8 @@ fn file_history_page(
         Access::Read,
     )?;
     let mut commits = parse_log(&out.stdout);
-    let more = commits.len() > page;
+    let more = commits.len() > skip.saturating_add(page);
+    commits.drain(..skip.min(commits.len()));
     commits.truncate(page);
     Ok(FileHistory { commits, more })
 }
@@ -110,24 +113,38 @@ fn has_head(runner: &GitRunner, root: &Path) -> Result<bool, GitError> {
 /// Parses `git log -z --name-status` output in [`LOG_FORMAT`]. After each header the NUL
 /// separated tokens are the status (`M`, `R100`, ... with a leading newline git adds) and its
 /// one path (two for a rename or copy: old, then new).
+/// The sha of a record header token (RS, with the newline git may put before it).
+fn header(tok: &[u8]) -> Option<&[u8]> {
+    tok.strip_prefix(b"\n").unwrap_or(tok).strip_prefix(b"\x1e")
+}
+
+/// The next token unless it starts the next record.
+fn take_field<'a, I: Iterator<Item = &'a [u8]>>(toks: &mut std::iter::Peekable<I>) -> Option<&'a [u8]> {
+    match toks.peek() {
+        Some(t) if header(t).is_none() => toks.next(),
+        _ => None,
+    }
+}
+
 fn parse_log(bytes: &[u8]) -> Vec<FileCommit> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let mut toks = bytes.split(|&b| b == 0).peekable();
     let mut commits = Vec::new();
     while let Some(tok) = toks.next() {
-        let Some(sha) = tok.strip_prefix(b"\n").unwrap_or(tok).strip_prefix(b"\x1e") else {
+        let Some(sha) = header(tok) else {
             continue;
         };
         let author = toks.next().unwrap_or_default();
         let time = toks.next().unwrap_or_default();
         let summary = toks.next().unwrap_or_default();
-        let status = toks.next().unwrap_or_default();
+        // A listed commit can have no name-status lines: the next token is then the next header.
+        let status = take_field(&mut toks).unwrap_or_default();
         let status = status.strip_prefix(b"\n").unwrap_or(status);
         let kind = status.first().copied().unwrap_or(b'M');
         let renamed = kind == b'R' || kind == b'C';
-        let first = text(toks.next().unwrap_or_default());
+        let first = text(take_field(&mut toks).unwrap_or_default());
         let (path, old_path) = if renamed {
-            (text(toks.next().unwrap_or_default()), Some(first))
+            (text(take_field(&mut toks).unwrap_or_default()), Some(first))
         } else {
             (first, None)
         };
@@ -370,5 +387,72 @@ mod tests {
         // A valid full id works, in either case.
         assert!(file_history(&run, r.path(), "a.txt", Some(&sha), 0).is_ok());
         assert!(file_history(&run, r.path(), "a.txt", Some(&sha.to_uppercase()), 0).is_ok());
+    }
+
+    #[test]
+    fn pages_across_a_rename() {
+        let r = TestRepo::new();
+        let body = "line one\nline two\nline three\nline four\n";
+        for i in 1..=3 {
+            r.commit_at(&format!("old{i}"), &[("old.txt", &format!("{body}{i}\n"))], 1000 + i);
+        }
+        r.git(&["mv", "old.txt", "new.txt"]);
+        r.git(&["commit", "-m", "rename"]);
+        for i in 1..=3 {
+            r.commit_at(&format!("new{i}"), &[("new.txt", &format!("{body}3\n{i}\n"))], 2000 + i);
+        }
+        let run = runner();
+        let all = file_history_page(&run, r.path(), "new.txt", None, 0, 50).unwrap();
+        let summaries: Vec<&str> = all.commits.iter().map(|c| c.summary.as_str()).collect();
+        assert_eq!(summaries, ["new3", "new2", "new1", "rename", "old3", "old2", "old1"]);
+        // Every page size and skip gives the matching slice, old-name rows included.
+        for page in 1..=4 {
+            let mut skip = 0;
+            loop {
+                let h = file_history_page(&run, r.path(), "new.txt", None, skip, page).unwrap();
+                let end = (skip + page).min(all.commits.len());
+                assert_eq!(h.commits, all.commits[skip.min(end)..end], "page {page} skip {skip}");
+                assert_eq!(h.more, skip + page < all.commits.len(), "page {page} skip {skip}");
+                if !h.more {
+                    break;
+                }
+                skip += page;
+            }
+        }
+        let p2 = file_history_page(&run, r.path(), "new.txt", None, 4, 3).unwrap();
+        assert_eq!(rows(&p2), [("M", "old.txt"), ("M", "old.txt"), ("A", "old.txt")]);
+        assert!(!p2.more);
+    }
+
+    #[test]
+    fn parse_log_keeps_a_record_without_status_lines() {
+        let sha1 = "1".repeat(40);
+        let sha2 = "2".repeat(40);
+        let sha3 = "3".repeat(40);
+        // Real -z output: records run on after the last path, status tokens carry a leading "\n".
+        // A record without any name-status lines is followed directly (or after a "\n") by the next header.
+        for sep in ["", "\n"] {
+            let raw = format!(
+                "\x1e{sha1}\0A B\0100\0empty merge\0{sep}\x1e{sha2}\0C D\0200\0real\0\nR100\0old.txt\0new.txt\0\x1e{sha3}\0E F\0300\0last\0\nM\0new.txt\0"
+            );
+            let c = parse_log(raw.as_bytes());
+            assert_eq!(c.len(), 3, "{sep:?}");
+            assert_eq!((c[0].sha.as_str(), c[0].summary.as_str(), c[0].time), (sha1.as_str(), "empty merge", 100));
+            assert_eq!(c[0].path, "");
+            assert_eq!(c[0].old_path, None);
+            assert_eq!((c[1].sha.as_str(), c[1].status.as_str(), c[1].path.as_str()), (sha2.as_str(), "R", "new.txt"));
+            assert_eq!(c[1].old_path.as_deref(), Some("old.txt"));
+            assert_eq!((c[2].sha.as_str(), c[2].author.as_str(), c[2].status.as_str()), (sha3.as_str(), "E F", "M"));
+        }
+    }
+
+    #[test]
+    fn unknown_or_tree_rev_is_an_error() {
+        let r = TestRepo::new();
+        r.commit("base", &[("a.txt", "1\n")]);
+        let run = runner();
+        assert!(file_history(&run, r.path(), "a.txt", Some(&"a".repeat(40)), 0).is_err());
+        let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
+        let _ = file_history(&run, r.path(), "a.txt", Some(tree.trim()), 0);
     }
 }
