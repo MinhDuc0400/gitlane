@@ -1,10 +1,10 @@
 # Gitlane
 
-Gitlane is a personal Git GUI for macOS (Apple Silicon), built to replace GitKraken for everyday work: commit graph, staging (file, hunk and line), commit, fetch, pull, push, branches, stashes, tags, worktrees, interactive rebase, conflicts, and a keyboard-driven workflow. It is built with Tauri 2, React and TypeScript, with all Git logic in a Rust core crate (`crates/gitlane-core`). It runs your system `git`, so your existing SSH keys and credential helpers are used unchanged.
+Gitlane is a personal Git GUI for macOS (Apple Silicon and Intel), built to replace GitKraken for everyday work: commit graph, staging (file, hunk and line), commit, fetch, pull, push, branches, stashes, tags, worktrees, interactive rebase, conflicts, and a keyboard-driven workflow. It is built with Tauri 2, React and TypeScript, with all Git logic in a Rust core crate (`crates/gitlane-core`). It runs your system `git`, so your existing SSH keys and credential helpers are used unchanged.
 
 ## Requirements
 
-- macOS on Apple Silicon (arm64)
+- macOS on Apple Silicon (arm64) or Intel (x86_64). Each Mac builds its own app; there is no universal build yet.
 - Git (Xcode Command Line Tools is enough)
 - Rust, installed with Homebrew: `brew install rustup`, then `rustup-init -y`
 - Node 22: `brew install node@22`
