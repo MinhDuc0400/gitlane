@@ -1,15 +1,14 @@
 //! A HEAD-moving op cancelled after HEAD moved still hands back its restore point.
 
-use gitlane_core::env::Env;
 use gitlane_core::git_bin::find_git;
 use gitlane_core::ops::{run_op, Op, OpResult, ResetMode};
 use gitlane_core::runner::{CancelToken, GitError, GitRunner};
-use gitlane_core::testutil::{make_executable, TestRepo};
+use gitlane_core::testutil::{make_executable, process_env, TestRepo};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn rn() -> GitRunner {
-    let mut env: Env = std::env::vars().collect();
+    let mut env = process_env();
     env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
     env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
     GitRunner::new(find_git(&env).expect("git"), env)

@@ -274,15 +274,14 @@ pub fn format_patch(runner: &GitRunner, root: &Path, sha: &str) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
     use crate::ops::{run_op, Op, OpClass, OpResult, ResetMode, RestorePoint};
     use crate::runner::{CancelToken, GitError, GitRunner};
     use crate::status::{git_dir, operation, OperationKind};
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn rn() -> GitRunner {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         GitRunner::new(find_git(&env).expect("git"), env)

@@ -344,12 +344,11 @@ pub(crate) fn build_file_diff(
 mod tests {
     use super::*;
     use crate::diff_parse::LineKind;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 

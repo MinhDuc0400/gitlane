@@ -267,13 +267,12 @@ pub fn refs_fingerprint(runner: &GitRunner, root: &Path) -> Result<u64, GitError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
     use crate::runner::GitRunner;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 

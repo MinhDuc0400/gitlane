@@ -1,9 +1,17 @@
 //! Throwaway-repo helpers for tests. Uses `std::process::Command` directly so
 //! the harness does not depend on the code under test.
 
+use crate::env::{normalize_env_keys, Env};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
+
+/// The test process's environment with its keys normalized (`Path` -> `PATH`
+/// on Windows), so `find_git` and friends see what production's `launch_env`
+/// would give them. Every test that needs an `Env` starts from this.
+pub fn process_env() -> Env {
+    normalize_env_keys(std::env::vars().collect())
+}
 
 /// Marks a file executable so git can run it as a hook: `chmod 0o755` on unix.
 /// On Windows files have no mode bit and git runs hooks through its bundled

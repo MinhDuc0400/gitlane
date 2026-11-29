@@ -149,12 +149,11 @@ pub fn apply_cli_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitlane_core::env::Env;
     use gitlane_core::git_bin::find_git;
-    use gitlane_core::testutil::TestRepo;
+    use gitlane_core::testutil::{process_env, TestRepo};
 
     fn real_runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 

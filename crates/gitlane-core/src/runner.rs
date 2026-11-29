@@ -372,11 +372,7 @@ mod tests {
     use super::*;
     use crate::env::Env;
     use crate::git_bin::{find_git, GitBinary};
-    use crate::testutil::TestRepo;
-
-    fn process_env() -> Env {
-        std::env::vars().collect()
-    }
+    use crate::testutil::{process_env, TestRepo};
 
     fn real_runner() -> GitRunner {
         let env = process_env();

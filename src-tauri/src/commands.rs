@@ -604,11 +604,11 @@ pub fn perf_diff_target() -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitlane_core::testutil::{make_executable, TestRepo};
+    use gitlane_core::testutil::{make_executable, process_env, TestRepo};
     use std::time::Duration;
 
     fn test_runner() -> GitRunner {
-        let env: gitlane_core::env::Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 

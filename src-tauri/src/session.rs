@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use gitlane_core::ops::{self, Op};
     use gitlane_core::runner::CancelToken;
-    use gitlane_core::testutil::TestRepo;
+    use gitlane_core::testutil::{process_env, TestRepo};
     use std::time::{Duration, Instant};
 
     const ANY: &dyn Fn(&Path) -> bool = &|_| true;
@@ -660,7 +660,7 @@ mod tests {
 
     fn test_runner() -> Option<&'static GitRunner> {
         static RUNNER: std::sync::LazyLock<GitRunner> = std::sync::LazyLock::new(|| {
-            let env: gitlane_core::env::Env = std::env::vars().collect();
+            let env = process_env();
             GitRunner::new(gitlane_core::git_bin::find_git(&env).expect("git"), env)
         });
         Some(&RUNNER)

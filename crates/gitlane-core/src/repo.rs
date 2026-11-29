@@ -116,12 +116,11 @@ pub fn open_repo(runner: &GitRunner, path: &Path) -> Result<RepoInfo, RepoError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn real_runner() -> GitRunner {
-        let env: Env = std::env::vars().collect();
+        let env = process_env();
         GitRunner::new(find_git(&env).expect("git"), env)
     }
 
@@ -185,7 +184,7 @@ mod tests {
 
     #[test]
     fn not_a_repo_under_foreign_locale() {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("LANG".into(), "vi_VN.UTF-8".into());
         env.insert("LC_ALL".into(), "de_DE.UTF-8".into());
         let runner = GitRunner::new(find_git(&env).expect("git"), env);

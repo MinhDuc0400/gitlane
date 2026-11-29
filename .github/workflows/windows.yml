@@ -34,10 +34,11 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Select stable Rust with clippy
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
+      - name: Install stable Rust with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Select stable Rust
+        run: rustup default stable
 
       - name: Check requirements
         run: pwsh scripts/install.ps1 -CheckOnly
@@ -46,7 +47,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

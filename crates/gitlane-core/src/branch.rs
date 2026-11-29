@@ -245,13 +245,12 @@ pub fn delete_tag(runner: &GitRunner, root: &Path, name: &str) -> Result<(), Git
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::Env;
     use crate::git_bin::find_git;
     use crate::ops::{run_op, Op};
-    use crate::testutil::TestRepo;
+    use crate::testutil::{process_env, TestRepo};
 
     fn rn() -> GitRunner {
-        let mut env: Env = std::env::vars().collect();
+        let mut env = process_env();
         env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         GitRunner::new(find_git(&env).expect("git"), env)
