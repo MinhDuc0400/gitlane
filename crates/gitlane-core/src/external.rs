@@ -1,8 +1,6 @@
 //! Opening files in the user's editor and revealing them in Finder.
 
 use crate::env::Env;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -10,13 +8,31 @@ fn lossy(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// First `PATH` entry holding an executable file named `code`.
+/// Whether `meta` describes something we can run: an executable file on Unix, any file on
+/// Windows (where the extension decides).
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// First `PATH` entry holding an executable `code` launcher (`code.cmd` / `code.exe` on
+/// Windows, where `code` itself is a batch file).
 fn code_on_path(env: &Env) -> Option<String> {
+    let names: &[&str] = if cfg!(windows) { &["code.cmd", "code.exe"] } else { &["code"] };
     let path = env.get("PATH")?;
-    path.split(':').filter(|d| !d.is_empty()).find_map(|d| {
-        let candidate = Path::new(d).join("code");
-        let meta = std::fs::metadata(&candidate).ok()?;
-        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then(|| lossy(&candidate))
+    std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty()).find_map(|d| {
+        names.iter().find_map(|name| {
+            let candidate = d.join(name);
+            let meta = std::fs::metadata(&candidate).ok()?;
+            is_executable(&meta).then(|| lossy(&candidate))
+        })
     })
 }
 
@@ -30,16 +46,22 @@ pub fn editor_argv(env: &Env, target: &Path) -> Vec<String> {
     if let Some(code) = code_on_path(env) {
         return vec![code, target_s];
     }
-    if target.is_dir() {
+    if cfg!(windows) {
+        vec!["explorer".into(), target_s]
+    } else if target.is_dir() {
         vec!["open".into(), target_s]
     } else {
         vec!["open".into(), "-t".into(), target_s]
     }
 }
 
-/// Command line that shows `target` selected in Finder.
+/// Command line that shows `target` selected in Finder (Explorer on Windows).
 pub fn reveal_argv(target: &Path) -> Vec<String> {
-    vec!["open".into(), "-R".into(), lossy(target)]
+    if cfg!(windows) {
+        vec!["explorer".into(), format!("/select,{}", lossy(target))]
+    } else {
+        vec!["open".into(), "-R".into(), lossy(target)]
+    }
 }
 
 /// Starts `argv` with exactly `env`, detached from our stdio and process group; the child is
@@ -48,15 +70,10 @@ pub fn spawn_detached(argv: &[String], env: &Env) -> std::io::Result<()> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command"))?;
-    let mut child = Command::new(program)
-        .args(args)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::sys::detach(&mut cmd);
+    let mut child = cmd.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -66,15 +83,25 @@ pub fn spawn_detached(argv: &[String], env: &Env) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     fn env_with(pairs: &[(&str, &str)]) -> Env {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_and_reveal_argv() {
+        let d = tempfile::tempdir().unwrap(); // no `code` in it
+        let env = env_with(&[("PATH", d.path().to_str().unwrap())]);
+        assert_eq!(editor_argv(&env, Path::new(r"C:\a\b.txt"))[0], "explorer");
+        assert_eq!(reveal_argv(Path::new(r"C:\a\b.txt")), vec!["explorer", r"/select,C:\a\b.txt"]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn editor_prefers_env_override() {
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let code = d.path().join("code");
         std::fs::write(&code, "#!/bin/sh\n").unwrap();
@@ -89,8 +116,10 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn editor_uses_code_on_path() {
+        use std::os::unix::fs::PermissionsExt;
         let empty = tempfile::tempdir().unwrap();
         let d = tempfile::tempdir().unwrap();
         let code = d.path().join("code");
@@ -104,6 +133,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn editor_falls_back_to_open_t_for_files_and_open_for_dirs() {
         let d = tempfile::tempdir().unwrap(); // no `code` in it
@@ -120,11 +150,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn reveal_uses_open_r() {
         assert_eq!(reveal_argv(Path::new("/a/b")), vec!["open", "-R", "/a/b"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawn_detached_runs_with_given_env() {
         let d = tempfile::tempdir().unwrap();

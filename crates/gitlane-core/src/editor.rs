@@ -95,15 +95,23 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// `\` replaced by `/`. Git runs `GIT_EDITOR` through its bundled `sh` on Windows, which
+/// would otherwise take the backslashes in the paths as escapes.
+pub fn forward_slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 /// A shell command string running `helper` in `mode` with `arg`; git appends the file to edit.
 pub fn editor_command(helper: &Path, mode: &str, arg: &Path) -> String {
-    format!(
-        "{} {} {} {}",
-        quote(&helper.to_string_lossy()),
-        quote(HELPER_FLAG),
-        quote(mode),
-        quote(&arg.to_string_lossy())
-    )
+    let path = |p: &Path| {
+        let s = p.to_string_lossy();
+        if cfg!(windows) {
+            forward_slashes(&s)
+        } else {
+            s.into_owned()
+        }
+    };
+    format!("{} {} {} {}", quote(&path(helper)), quote(HELPER_FLAG), quote(mode), quote(&path(arg)))
 }
 
 #[cfg(test)]
@@ -202,6 +210,27 @@ mod tests {
         assert_eq!(helper_main(&args("message", &d.path().join("gitlane-rebase"), &file)), Some(1));
     }
 
+    #[test]
+    fn forward_slashes_converts_backslashes() {
+        assert_eq!(
+            forward_slashes(r"C:\Users\Đức Nguyễn\g l.exe"),
+            "C:/Users/Đức Nguyễn/g l.exe"
+        );
+        assert_eq!(forward_slashes("/a b/c"), "/a b/c");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_command_quotes_spaces_and_non_ascii() {
+        let cmd = editor_command(
+            Path::new(r"C:\Users\Đức Nguyễn\g l.exe"),
+            "message",
+            Path::new(r"C:\a b\marker"),
+        );
+        assert_eq!(cmd, "'C:/Users/Đức Nguyễn/g l.exe' '--gitlane-editor' 'message' 'C:/a b/marker'");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn editor_command_quotes_paths() {
         let helper = Path::new("/A B/it's/gitlane");
