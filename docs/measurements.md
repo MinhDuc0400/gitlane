@@ -432,11 +432,11 @@ Needs a Windows 10 (1809+) or Windows 11 x64 PC with Git for Windows. CI (the ne
 
 Workflow `.github/workflows/windows.yml` on `windows-latest`, run [46226859446](https://github.com/MinhDuc0400/gitlane/actions/runs/46226859446) (commit `e0323f2`), all green: requirements check (`install.ps1 -CheckOnly`), `pnpm install`, Rust tests (`cargo test --workspace --no-fail-fast`), clippy (`-D warnings`), frontend tests, frontend build, and the NSIS installer build with upload. Artifact: `gitlane-windows-installer` (3.7 MB).
 
-Coverage gap: 35 tests are gated with `#[cfg(unix)]` and do not run on Windows (`crates/gitlane-core/src/`: runner.rs 15, wip.rs 6, external.rs 5, git_bin.rs 3, diff.rs 2, editor.rs 1, sys.rs 1, testutil.rs 1; `crates/gitlane-core/tests/conflicts.rs` 1; none in `src-tauri/`). They fall into these classes:
+Coverage gap: 38 tests are gated with `#[cfg(unix)]` and do not run on Windows (`crates/gitlane-core/src/`: runner.rs 15, wip.rs 6, external.rs 5, git_bin.rs 3, filehist.rs 3, diff.rs 2, editor.rs 1, sys.rs 1, testutil.rs 1; `crates/gitlane-core/tests/conflicts.rs` 1; none in `src-tauri/`). They fall into these classes:
 
 - Fake-program and script tests: a shell script stands in for `git`, the editor, `open` or `code` (runner, git_bin, external, `add -p` comparisons in wip, the process-tree kill in sys, POSIX editor-command quoting in editor.rs).
-- Symlink tests: the symlink conflict that must never be written through (creating symlinks needs privileges on Windows).
-- Tests that write Windows-invalid file names (tab, quote, newline, backslash) in diff.rs and wip.rs; Windows-valid variants of these run on Windows.
+- Symlink tests: the symlink conflict that must never be written through, and blame of a symlink (creating symlinks needs privileges on Windows).
+- Tests that write Windows-invalid file names (tab, quote, newline, backslash) in diff.rs, wip.rs and filehist.rs (history and blame); Windows-valid variants of these run on Windows.
 - Unix file-mode tests (exec bit) in wip.rs and testutil.rs, and the unix-only "git not found" message.
 
 Still unverified, so they stay on the owner checklist below: running the installed app, Ctrl shortcuts and the blocked browser keys in the real window, SmartScreen, credentials and ssh, cancel of a push, Explorer selecting the file, and the `code`/Notepad editor fallbacks.
