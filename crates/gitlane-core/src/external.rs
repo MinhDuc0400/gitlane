@@ -37,7 +37,10 @@ fn code_on_path(env: &Env) -> Option<String> {
 }
 
 /// Command line that opens `target` in an editor: `$GITLANE_EDITOR` (one program path, no
-/// argument splitting), else `code` on `PATH`, else the system default via `open`.
+/// argument splitting), else `code` on `PATH`, else a plain editor: `open` on macOS, Notepad
+/// for files and Explorer for folders on Windows. The Windows fallback is deliberately not
+/// `explorer <file>`: that runs the file's shell association, so "open in editor" on a
+/// `.bat`, `.cmd`, `.exe`, `.vbs` or `.js` file from an untrusted repo would execute it.
 pub fn editor_argv(env: &Env, target: &Path) -> Vec<String> {
     let target_s = lossy(target);
     if let Some(editor) = env.get("GITLANE_EDITOR").filter(|e| !e.is_empty()) {
@@ -46,12 +49,11 @@ pub fn editor_argv(env: &Env, target: &Path) -> Vec<String> {
     if let Some(code) = code_on_path(env) {
         return vec![code, target_s];
     }
-    if cfg!(windows) {
-        vec!["explorer".into(), target_s]
-    } else if target.is_dir() {
-        vec!["open".into(), target_s]
-    } else {
-        vec!["open".into(), "-t".into(), target_s]
+    match (cfg!(windows), target.is_dir()) {
+        (true, true) => vec!["explorer".into(), target_s],
+        (true, false) => vec!["notepad.exe".into(), target_s],
+        (false, true) => vec!["open".into(), target_s],
+        (false, false) => vec!["open".into(), "-t".into(), target_s],
     }
 }
 
@@ -94,7 +96,10 @@ mod tests {
     fn windows_editor_and_reveal_argv() {
         let d = tempfile::tempdir().unwrap(); // no `code` in it
         let env = env_with(&[("PATH", d.path().to_str().unwrap())]);
-        assert_eq!(editor_argv(&env, Path::new(r"C:\a\b.txt"))[0], "explorer");
+        let file = d.path().join("f.bat");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(editor_argv(&env, &file)[0], "notepad.exe");
+        assert_eq!(editor_argv(&env, d.path())[0], "explorer");
         assert_eq!(reveal_argv(Path::new(r"C:\a\b.txt")), vec!["explorer", r"/select,C:\a\b.txt"]);
     }
 
