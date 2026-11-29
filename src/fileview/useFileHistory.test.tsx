@@ -119,3 +119,17 @@ test("an error surfaces as text; a failed loadMore keeps the rows", async () => 
   expect(result.current.commits).toHaveLength(1);
   expect(result.current.loading).toBe(false);
 });
+
+test("two synchronous loadMore calls ask for the next page once", async () => {
+  const next = deferred<FileHistory>();
+  vi.mocked(api.fileHistory).mockResolvedValueOnce(page([commit(1), commit(2)], true)).mockReturnValueOnce(next.promise);
+  const { result } = renderHook(() => useFileHistory("/r", "a.ts", null));
+  await waitFor(() => expect(result.current.more).toBe(true));
+  act(() => {
+    result.current.loadMore();
+    result.current.loadMore();
+  });
+  expect(api.fileHistory).toHaveBeenCalledTimes(2);
+  await act(async () => next.resolve(page([commit(3)])));
+  expect(result.current.commits).toHaveLength(3);
+});

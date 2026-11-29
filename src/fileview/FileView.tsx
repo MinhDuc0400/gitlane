@@ -26,12 +26,12 @@ const MODES = [
 /** The centre view of one file's history (and blame), in place of the graph. */
 export function FileView({ root, state, onMode, onClose, onShowCommit, onOpenDiff }: Props) {
   return (
-    <div className="file-view">
-      <div className="file-toolbar">
-        <span className="file-path" title={state.path}>
+    <div className="fv-view">
+      <div className="fv-toolbar">
+        <span className="fv-path" title={state.path}>
           {state.path}
         </span>
-        <span className="file-rev">{state.rev === null ? "working copy" : `at ${state.rev.slice(0, 7)}`}</span>
+        <span className="fv-rev">{state.rev === null ? "working copy" : `at ${state.rev.slice(0, 7)}`}</span>
         <div className="diff-modes">
           {MODES.map(({ mode, label }) => (
             <button key={mode} aria-pressed={state.mode === mode} onClick={() => onMode({ ...state, mode })}>

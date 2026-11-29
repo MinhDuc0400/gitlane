@@ -103,6 +103,8 @@ export default function App() {
   const [conflict, setConflict] = useState<ConflictFile | null>(null);
   // The file whose history (or blame) replaces the graph while no diff is open; it stays under a diff.
   const [fileView, setFileView] = useState<FileViewState | null>(null);
+  // Counts file-view closes and history-row diff requests; see `closeFileView`.
+  const fileDiffSeq = useRef(0);
   // Bumped on every open, so re-opening the same file remounts its view and reloads it.
   const [conflictNonce, setConflictNonce] = useState(0);
 
@@ -325,7 +327,10 @@ export default function App() {
   // A conflict belongs to its repo; opening a diff replaces it.
   useEffect(() => setConflict(null), [root]);
   // A file view belongs to its repo, not to the selected commit.
-  useEffect(() => setFileView(null), [root]);
+  useEffect(() => {
+    fileDiffSeq.current++;
+    setFileView(null);
+  }, [root]);
   useEffect(() => {
     if (diff) setConflict(null);
   }, [diff]);
@@ -465,21 +470,26 @@ export default function App() {
     setConflict(null);
     setFileView(state);
   };
+  // A history row opens that commit's diff of the row's file (its name in that commit). Closing
+  // the file view bumps the sequence, so a `commitFiles` answer that is still on its way cannot
+  // open a diff over the graph afterwards.
+  const closeFileView = () => {
+    fileDiffSeq.current++;
+    setFileView(null);
+  };
   // Show in graph: select the commit, scroll to it and leave the file view.
   const showInGraph = (sha: string) => {
-    setFileView(null);
+    closeFileView();
     selectCommit(sha);
     jump(sha);
   };
-  // A history row opens that commit's diff of the row's file (its name in that commit).
-  const fileDiffSeq = useRef(0);
   const openFileDiff = async (sha: string, path: string) => {
     if (!root) return;
     const mine = ++fileDiffSeq.current;
     try {
       const file = (await commitFiles(root, sha, null)).find((f) => f.path === path);
       if (mine !== fileDiffSeq.current || root !== activeRoot.current) return;
-      if (!file) return rootToast("That commit does not change this file");
+      if (!file) return rootToast("That commit does not change this file in its first-parent diff.");
       setDiff({ source: { kind: "commit", sha, parent: null, file } });
     } catch (e) {
       if (mine === fileDiffSeq.current) rootToast(message(e));
@@ -491,7 +501,7 @@ export default function App() {
       return;
     }
     setDiff(null);
-    setFileView(null);
+    closeFileView();
     setConflict(file);
     setConflictNonce((n) => n + 1);
   };
@@ -576,7 +586,7 @@ export default function App() {
     : diff
       ? () => setDiff(null)
       : fileView
-        ? () => setFileView(null)
+        ? closeFileView
         : conflict
           ? () => setConflict(null)
           : undefined;
@@ -735,7 +745,7 @@ export default function App() {
                     root={root}
                     state={fileView}
                     onMode={setFileView}
-                    onClose={() => setFileView(null)}
+                    onClose={closeFileView}
                     onShowCommit={showInGraph}
                     onOpenDiff={(sha, path) => void openFileDiff(sha, path)}
                   />

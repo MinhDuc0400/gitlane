@@ -44,9 +44,11 @@ export function useFileHistory(root: string, path: string, rev: string | null) {
 
   const loadMore = useCallback(() => {
     const cur = latest.current;
-    if (cur.key !== key || !cur.more) return;
+    if (cur.key !== key || !cur.more || cur.loading) return;
     const mine = ++seq.current;
-    setState({ ...cur, loading: true, error: null });
+    const next = { ...cur, loading: true, error: null };
+    latest.current = next; // a second call before the next render must see it
+    setState(next);
     fileHistory(root, path, rev, cur.commits.length).then(
       (page) => {
         if (mine === seq.current) setState({ key, commits: [...cur.commits, ...page.commits], more: page.more, loading: false, error: null });

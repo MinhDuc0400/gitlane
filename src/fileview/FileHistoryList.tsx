@@ -33,20 +33,20 @@ export function FileHistoryList({ root, path, rev, onOpenDiff, onShowCommit, onM
 
   const shown = error ?? menuError;
   return (
-    <div className="file-history">
+    <div className="fh-list">
       {shown && (
-        <div className="file-error" role="alert">
+        <div className="fh-error" role="alert">
           {shown}
         </div>
       )}
-      <div className="file-history-scroll" role="listbox" aria-label="File history">
+      <div className="fh-scroll" role="listbox" aria-label="File history">
         {commits.map((c) => (
           <div
             key={c.sha}
             role="option"
             aria-selected={false}
             tabIndex={0}
-            className="file-row"
+            className="fh-row"
             onClick={() => onOpenDiff(c.sha, c.path)}
             onKeyDown={(e) => {
               if (e.key === "Enter") onOpenDiff(c.sha, c.path);
@@ -56,30 +56,30 @@ export function FileHistoryList({ root, path, rev, onOpenDiff, onShowCommit, onM
               menu(c);
             }}
           >
-            <span className="file-author">
+            <span className="fh-author">
               <Avatar name={c.author} />
-              <span className="file-author-name">{c.author}</span>
+              <span className="fh-author-name">{c.author}</span>
             </span>
-            <span className="file-summary" title={c.summary}>
+            <span className="fh-summary" title={c.summary}>
               {c.summary}
               {c.status === "R" && c.old_path && (
                 <>
-                  <span className="file-badge" role="img" aria-label={`Renamed from ${c.old_path}`}>
+                  <span className="fh-badge" role="img" aria-label={`Renamed from ${c.old_path}`}>
                     R
                   </span>
-                  <span className="file-old-path">{c.old_path}</span>
+                  <span className="fh-old-path">{c.old_path}</span>
                 </>
               )}
             </span>
-            <span className="file-date">{formatTime(c.time)}</span>
-            <span className="file-sha">{c.sha.slice(0, 7)}</span>
+            <span className="fh-date">{formatTime(c.time)}</span>
+            <span className="fh-sha">{c.sha.slice(0, 7)}</span>
           </div>
         ))}
-        {!loading && !error && commits.length === 0 && <div className="file-empty">No history for this file.</div>}
-        {loading && commits.length === 0 && <div className="file-empty">Loading…</div>}
+        {!loading && !error && commits.length === 0 && <div className="fh-empty">No history for this file.</div>}
+        {loading && commits.length === 0 && <div className="fh-empty">Loading…</div>}
       </div>
       {more && (
-        <button className="file-more" disabled={loading} onClick={loadMore}>
+        <button className="fh-more" disabled={loading} onClick={loadMore}>
           Load more
         </button>
       )}

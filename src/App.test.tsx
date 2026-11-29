@@ -1572,7 +1572,7 @@ test("a commit that does not list the file says so and opens no diff", async () 
   await withFileView();
   vi.mocked(api.commitFiles).mockResolvedValue([{ path: "other.ts", old_path: null, status: "Modified", additions: 0, deletions: 0, binary: false } satisfies FileChange]);
   fireEvent.click(await screen.findByText("subject 1"));
-  expect(await screen.findByRole("status")).toHaveTextContent("That commit does not change this file");
+  expect(await screen.findByRole("status")).toHaveTextContent("That commit does not change this file in its first-parent diff.");
   expect(screen.queryByTestId("diff")).toBeNull();
   expect(screen.getByText("subject 1")).toBeInTheDocument();
 });
@@ -1644,4 +1644,29 @@ test("opening a conflict replaces an open file view", async () => {
   clickConflict("a.txt");
   expect(screen.getByTestId("conflict")).toBeInTheDocument();
   expect(screen.queryByText("subject 1")).toBeNull();
+});
+
+test("a commitFiles answer that arrives after the file view closed opens no diff", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.keyDown(document.body, { key: "Escape" }); // closes the file view
+  expect(screen.queryByText("subject 1")).toBeNull();
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
+  expect(screen.getByTestId("graph-pane").parentElement).not.toHaveClass("hidden");
+});
+
+test("a commitFiles answer that arrives after Show in graph opens no diff", async () => {
+  await withFileView();
+  const slow = deferred<FileChange[]>();
+  vi.mocked(api.commitFiles).mockReturnValue(slow.promise);
+  fireEvent.click(await screen.findByText("subject 1"));
+  fireEvent.contextMenu(screen.getByText("subject 2"));
+  await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalled());
+  const items = vi.mocked(showContextMenu).mock.calls[vi.mocked(showContextMenu).mock.calls.length - 1][0];
+  act(() => items.find((i) => i.label === "Show in graph")!.action!());
+  await act(async () => slow.resolve([{ path: "src/a.ts", old_path: null, status: "Modified", additions: 1, deletions: 0, binary: false }]));
+  expect(screen.queryByTestId("diff")).toBeNull();
 });
