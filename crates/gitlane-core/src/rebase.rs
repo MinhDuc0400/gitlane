@@ -710,21 +710,44 @@ fn preflight(
 /// What git prints (and exits 0) when the autostash it re-applies after a rebase conflicts.
 const AUTOSTASH_CONFLICT_GIT: &str = "Applying autostash resulted in conflicts";
 
-/// Runs `f` with `on_line` teed; also returns whether git said the autostash conflicted.
+/// Whether the autostash conflicted: only with an autostash, and either git said so or the
+/// stash list grew (git drops the autostash on a clean re-apply and keeps it on a conflict,
+/// whatever language or stream its message came in).
+fn autostash_conflicted(text_seen: bool, autostash: bool, stash_before: usize, stash_after: usize) -> bool {
+    autostash && (text_seen || stash_after > stash_before)
+}
+
+/// How many entries `git stash list` shows; None when git can't say.
+fn stash_count(runner: &GitRunner, root: &Path) -> Option<usize> {
+    read(runner, root, &["stash", "list"]).ok().map(|out| out.lines().count())
+}
+
+/// Runs `f` with `on_line` teed; also returns whether the autostash (`autostash`: the operation
+/// was started with one) conflicted. That is decided by git's message and, independently of its
+/// wording and streams, by the stash list having grown while `f` ran.
 pub(crate) fn watch_autostash<T>(
+    runner: &GitRunner,
+    root: &Path,
+    autostash: bool,
     on_line: &mut dyn FnMut(StreamLine),
     f: impl FnOnce(&mut dyn FnMut(StreamLine)) -> T,
 ) -> (T, bool) {
-    let mut conflict = false;
+    let before = if autostash { stash_count(runner, root) } else { None };
+    let mut text_seen = false;
     let out = {
         let mut tee = |l: StreamLine| {
             let (StreamLine::Stdout(text) | StreamLine::Stderr(text)) = &l;
-            conflict |= text.contains(AUTOSTASH_CONFLICT_GIT);
+            text_seen |= text.contains(AUTOSTASH_CONFLICT_GIT);
             on_line(l);
         };
         f(&mut tee)
     };
-    (out, conflict)
+    // When either count is unknown, only git's message counts.
+    let (before, after) = match (before, if autostash { stash_count(runner, root) } else { None }) {
+        (Some(b), Some(a)) => (b, a),
+        _ => (0, 0),
+    };
+    (out, autostash_conflicted(text_seen, autostash, before, after))
 }
 
 /// Appends `AUTOSTASH_CONFLICT` to the result message when the autostash conflicted.
@@ -749,11 +772,13 @@ fn run_marked(
     marker: &Marker,
     args: &[&str],
     env: &[(&str, &str)],
+    autostash: bool,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(StreamLine),
 ) -> Result<OpResult, GitError> {
-    let (res, autostash_conflict) =
-        watch_autostash(on_line, |on_line| history::write_streamed(runner, root, args, Some(cancel), env, on_line));
+    let (res, autostash_conflict) = watch_autostash(runner, root, autostash, on_line, |on_line| {
+        history::write_streamed(runner, root, args, Some(cancel), env, on_line)
+    });
     if operation(git_dir).is_some_and(|o| o.kind == OperationKind::Rebase) {
         // Stopped (conflict, empty commit, cancel): the marker stays for continue / abort.
         return res.map(|()| OpResult::default());
@@ -836,7 +861,7 @@ fn rewrite(
         args.push("--autostash");
     }
     args.push(plan.base.as_deref().unwrap_or("--root"));
-    run_marked(runner, root, &git_dir, &marker, &args, &env, cancel, on_line)
+    run_marked(runner, root, &git_dir, &marker, &args, &env, req.autostash, cancel, on_line)
 }
 
 /// The comment prefix git strips from messages: `core.commentChar` (or `core.commentString`,
@@ -988,7 +1013,7 @@ pub fn rebase_onto(
         args.push("--autostash");
     }
     args.push(&onto_sha);
-    run_marked(runner, root, &git_dir, &marker, &args, &[], cancel, on_line)
+    run_marked(runner, root, &git_dir, &marker, &args, &[], autostash, cancel, on_line)
 }
 
 /// `git merge --no-edit <name>` (the repo's config decides fast-forward); `name` must be a
@@ -1337,6 +1362,36 @@ mod tests {
         let res = m.finish(&broken, r.path(), &gd);
         assert_eq!(res, OpResult { message: Some("Rebased main.".into()), ..OpResult::default() });
         assert!(!Marker::dir(&gd).exists());
+    }
+
+    #[test]
+    fn autostash_conflict_decision() {
+        // Git's message alone, or the stash list growing alone, is enough.
+        assert!(autostash_conflicted(true, true, 0, 0));
+        assert!(autostash_conflicted(false, true, 0, 1));
+        assert!(autostash_conflicted(false, true, 2, 3));
+        // A clean re-apply: nothing said, the list is as it was (or shorter).
+        assert!(!autostash_conflicted(false, true, 0, 0));
+        assert!(!autostash_conflicted(false, true, 2, 2));
+        assert!(!autostash_conflicted(false, true, 2, 1));
+        // No autostash: never a conflict, whatever the list or the text does.
+        assert!(!autostash_conflicted(false, false, 0, 1));
+        assert!(!autostash_conflicted(true, false, 0, 1));
+        assert!(!autostash_conflicted(true, false, 0, 0));
+    }
+
+    #[test]
+    fn stash_count_counts_entries() {
+        let r = TestRepo::new();
+        r.commit("A", &[("a", "1")]);
+        assert_eq!(stash_count(&rn(), r.path()), Some(0));
+        r.write(&[("a", "2")]);
+        r.git(&["stash"]);
+        r.write(&[("a", "3")]);
+        r.git(&["stash"]);
+        assert_eq!(stash_count(&rn(), r.path()), Some(2));
+        let bin = crate::git_bin::GitBinary { path: "/nonexistent/git".into(), version: (2, 51, 0) };
+        assert_eq!(stash_count(&GitRunner::new(bin, Env::new()), r.path()), None);
     }
 
     #[test]

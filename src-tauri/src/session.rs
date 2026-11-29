@@ -839,7 +839,18 @@ mod tests {
         })
         .unwrap();
         let before: Vec<_> = rx.try_iter().collect();
-        assert_eq!(before.len(), 1, "{before:?}");
+        if cfg!(windows) {
+            // The watcher is live again while the op's own refresh runs (see `write_op`). Git's
+            // index write is reported 300 ms after its last change; a refresh that spans that
+            // moment (several slow git calls on Windows) sees the report land first, so the
+            // worktree-only event is sent twice. That costs one extra status read, never a wrong
+            // state: both events are identical, worktree-only and carry the unchanged generation.
+            assert!((1..=2).contains(&before.len()), "{before:?}");
+            let same = |e: &RepoChangedEvent| e.root == before[0].root && e.generation == 0 && !e.refs && e.worktree;
+            assert!(before.iter().all(same), "{before:?}");
+        } else {
+            assert_eq!(before.len(), 1, "{before:?}");
+        }
         assert!(!before[0].refs && before[0].worktree, "{:?}", before[0]);
         assert_eq!(before[0].generation, 0);
         assert_eq!(generation(&sess), 0);

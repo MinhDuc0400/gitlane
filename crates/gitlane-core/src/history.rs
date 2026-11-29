@@ -216,8 +216,13 @@ pub fn step_operation(
         _ => None,
     };
     let env: Vec<(&str, &str)> = editor.iter().map(|e| ("GIT_EDITOR", e.as_str())).collect();
-    let (res, autostash_conflict) =
-        watch_autostash(on_line, |on_line| write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line));
+    // A rebase started with an autostash keeps it in its state dir until it ends; this fresh git
+    // process measures the stash list itself.
+    let autostash = kind == OperationKind::Rebase
+        && ["rebase-merge", "rebase-apply"].iter().any(|d| dir.join(d).join("autostash").is_file());
+    let (res, autostash_conflict) = watch_autostash(runner, root, autostash, on_line, |on_line| {
+        write_streamed(runner, root, &[cmd, flag], cancel, &env, on_line)
+    });
     let Some(marker) = marker else {
         return res.map(|()| note_autostash(OpResult::default(), autostash_conflict));
     };
