@@ -18,7 +18,7 @@ Each release also has a `SHA256SUMS.txt` with the checksums. You still need Git 
 The apps are not signed, so the system warns once:
 
 - **Windows:** SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**. The installer installs for the current user only (no administrator rights). The portable version is a single `Gitlane.exe`: unzip it anywhere and run it. It needs the Microsoft Edge WebView2 runtime, which Windows 10/11 normally already have.
-- **macOS:** open the `.dmg` and drag Gitlane to Applications. If macOS says the app "cannot be opened" or "is damaged", open **System Settings**, **Privacy & Security**, and choose **Open Anyway** next to Gitlane; or run `xattr -dr com.apple.quarantine /Applications/Gitlane.app` once.
+- **macOS:** open the `.dmg` and drag Gitlane to Applications, then open it from Applications (not from the `.dmg` window). The first time, macOS says it cannot verify that Gitlane is free of malware: choose **Done**, open **System Settings**, **Privacy & Security**, scroll down and choose **Open Anyway** next to Gitlane, then confirm. You only do this once. Instead of those steps you can run `xattr -dr com.apple.quarantine /Applications/Gitlane.app` in Terminal. If macOS says Gitlane "is damaged", your download is from before that was fixed in v0.1.0: download the `.dmg` again.
 
 To build it yourself instead, follow the sections below.
 
