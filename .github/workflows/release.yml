@@ -1,0 +1,138 @@
+name: release
+
+# Builds the downloadable apps and publishes them as a GitHub Release.
+# Push a tag such as v0.1.0 (it must match the version in src-tauri/tauri.conf.json),
+# or run the workflow by hand with an existing tag.
+# Asset names carry no version, so the README can link to
+# https://github.com/<owner>/<repo>/releases/latest/download/<asset>.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, for example v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - name: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Tag matches the app version
+        shell: bash
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match the app version $version in src-tauri/tauri.conf.json"
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles nsis
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles app,dmg
+
+      - name: Collect files (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rel = "target/${{ matrix.target }}/release"
+          New-Item -ItemType Directory -Force out, portable | Out-Null
+          $setup = Get-ChildItem "$rel/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName "out/Gitlane-windows-x64-setup.exe"
+          Copy-Item "$rel/gitlane.exe" "portable/Gitlane.exe"
+          Compress-Archive -Path portable/Gitlane.exe -DestinationPath "out/Gitlane-windows-x64-portable.zip"
+
+      - name: Collect files (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          rel="target/${{ matrix.target }}/release/bundle"
+          mkdir -p out
+          cp "$(ls "$rel"/dmg/*.dmg | head -n 1)" "out/Gitlane-${{ matrix.name }}.dmg"
+          ditto -c -k --keepParent "$rel/macos/Gitlane.app" "out/Gitlane-${{ matrix.name }}.app.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gitlane-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="Prebuilt Gitlane $TAG. The apps are not signed: see the README (Download) for the one-time steps on first launch."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Gitlane $TAG" --notes "$notes" --verify-tag
+          fi
