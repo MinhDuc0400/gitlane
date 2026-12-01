@@ -43,6 +43,11 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    },
+    "macOS": {
+      "files": {
+        "Resources/Assets.car": "./icons/Assets.car"
+      }
     }
   }
 }
