@@ -13,7 +13,7 @@ Prebuilt apps of the latest release (all releases: [Releases](https://github.com
 | macOS, Apple Silicon | [Gitlane-macos-arm64.dmg](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-macos-arm64.dmg) |
 | macOS, Intel | [Gitlane-macos-x64.dmg](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-macos-x64.dmg) |
 
-Each release also has the macOS apps as `.app.zip` files and a `SHA256SUMS.txt`. You still need Git installed (Git for Windows, or the Xcode Command Line Tools on a Mac).
+Each release also has a `SHA256SUMS.txt` with the checksums. You still need Git installed (Git for Windows, or the Xcode Command Line Tools on a Mac).
 
 The apps are not signed, so the system warns once:
 

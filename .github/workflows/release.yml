@@ -102,7 +102,6 @@ jobs:
           rel="target/${{ matrix.target }}/release/bundle"
           mkdir -p out
           cp "$(ls "$rel"/dmg/*.dmg | head -n 1)" "out/Gitlane-${{ matrix.name }}.dmg"
-          ditto -c -k --keepParent "$rel/macos/Gitlane.app" "out/Gitlane-${{ matrix.name }}.app.zip"
 
       - uses: actions/upload-artifact@v4
         with:
