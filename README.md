@@ -2,6 +2,26 @@
 
 Gitlane is a personal Git GUI for macOS (Apple Silicon and Intel) and Windows 10/11 (x64), built to replace GitKraken for everyday work: commit graph, staging (file, hunk and line), commit, fetch, pull, push, branches, stashes, tags, worktrees, interactive rebase, conflicts, and a keyboard-driven workflow. It is built with Tauri 2, React and TypeScript, with all Git logic in a Rust core crate (`crates/gitlane-core`). It runs your system `git`, so your existing SSH keys and credential helpers are used unchanged.
 
+## Download
+
+Prebuilt apps of the latest release (all releases: [Releases](https://github.com/MinhDuc0400/gitlane/releases)):
+
+| System | Download |
+|---|---|
+| Windows 10/11 (x64), installer | [Gitlane-windows-x64-setup.exe](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-windows-x64-setup.exe) |
+| Windows 10/11 (x64), portable (no install) | [Gitlane-windows-x64-portable.zip](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-windows-x64-portable.zip) |
+| macOS, Apple Silicon | [Gitlane-macos-arm64.dmg](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-macos-arm64.dmg) |
+| macOS, Intel | [Gitlane-macos-x64.dmg](https://github.com/MinhDuc0400/gitlane/releases/latest/download/Gitlane-macos-x64.dmg) |
+
+Each release also has the macOS apps as `.app.zip` files and a `SHA256SUMS.txt`. You still need Git installed (Git for Windows, or the Xcode Command Line Tools on a Mac).
+
+The apps are not signed, so the system warns once:
+
+- **Windows:** SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**. The installer installs for the current user only (no administrator rights). The portable version is a single `Gitlane.exe`: unzip it anywhere and run it. It needs the Microsoft Edge WebView2 runtime, which Windows 10/11 normally already have.
+- **macOS:** open the `.dmg` and drag Gitlane to Applications. If macOS says the app "cannot be opened" or "is damaged", open **System Settings**, **Privacy & Security**, and choose **Open Anyway** next to Gitlane; or run `xattr -dr com.apple.quarantine /Applications/Gitlane.app` once.
+
+To build it yourself instead, follow the sections below.
+
 ## Requirements on a Mac
 
 - macOS on Apple Silicon (arm64) or Intel (x86_64). Each Mac builds its own app; there is no universal build yet.
@@ -79,4 +99,4 @@ Press **⌘/** (**Ctrl+/** on Windows) in the app to see every shortcut. Shortcu
 
 ## Status
 
-Phases 0 to 5 of the design spec are implemented. macOS (Apple Silicon and Intel) and Windows 10/11 x86_64 are supported. Windows is built and tested by the CI workflow `.github/workflows/windows.yml` on every push to `windows-*` branches and on pull requests, and can be built locally with `scripts\install.ps1`. The owner's checks that need the real app are listed in `docs/measurements.md` (one checklist per phase, and a Windows native one). Known open items are listed at the end of the Phase 5 section there.
+Phases 0 to 5 of the design spec are implemented. macOS (Apple Silicon and Intel) and Windows 10/11 x86_64 are supported. Windows is built and tested by the CI workflow `.github/workflows/windows.yml` on every push to `windows-*` branches and on pull requests, and can be built locally with `scripts\install.ps1`. Pushing a tag such as `v0.1.0` (matching the version in `src-tauri/tauri.conf.json`) runs `.github/workflows/release.yml`, which builds the Windows installer and portable exe and both macOS apps and publishes them as a GitHub Release. The owner's checks that need the real app are listed in `docs/measurements.md` (one checklist per phase, and a Windows native one). Known open items are listed at the end of the Phase 5 section there.
